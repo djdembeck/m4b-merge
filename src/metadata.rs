@@ -46,6 +46,17 @@ pub struct BookMetadata {
     /// catalog-authenticated); empty when the caller has none, in which case
     /// the `{book_id}` template token contributes no segment.
     pub book_id: String,
+    /// The book's Audible ASIN. A supplied job carries it as-is (never
+    /// catalog-authenticated); in provider mode audnexus sets it from the
+    /// response and audiobookdb sets it only when the external-ASIN endpoint
+    /// resolved the book. Kept distinct from [`Self::metadata_id`] and
+    /// [`Self::book_id`]; absent means the `{asin}` token contributes no
+    /// segment.
+    pub asin: Option<String>,
+    /// The selected AudiobookDB release id: an explicit pin, else the
+    /// matched/first-release fallback. Kept distinct from the other ids;
+    /// absent means the `{release_id}` token contributes no segment.
+    pub release_id: Option<String>,
     pub title: String,
     pub subtitle: Option<String>,
     pub authors: Vec<String>,
@@ -69,6 +80,8 @@ impl BookMetadata {
         Self {
             metadata_id: metadata_id.into(),
             book_id: String::new(),
+            asin: None,
+            release_id: None,
             title: title.into(),
             subtitle: None,
             authors: Vec::new(),
