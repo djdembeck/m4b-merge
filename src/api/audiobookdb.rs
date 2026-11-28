@@ -511,7 +511,10 @@ impl AudiobookdbClient {
                 .map(str::to_string),
             // The selected release id, kept even when its detail fetch failed
             // nonfatally (a book with no releases has no selected one).
-            release_id: selected_release_id.filter(|s| !s.is_empty()).map(str::to_string),
+            release_id: selected_release_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             title,
             subtitle,
             authors,
@@ -1574,13 +1577,13 @@ mod tests {
             "id": "abc123def456",
             "title": "T",
             "matchedReleaseId": "relMmm3333",
-            "releases": [{"id": "relMmm3333"}, {"id": "relAaa1111"}]
+            "releases": [{"id": "relAaa1111"}, {"id": "relMmm3333"}]
         }"#;
         let external_book = r#"{
             "id": "abc123def456",
             "title": "T",
             "matchedReleaseId": "relMmm3333",
-            "releases": [{"id": "relMmm3333"}, {"id": "relAaa1111"}]
+            "releases": [{"id": "relAaa1111"}, {"id": "relMmm3333"}]
         }"#;
         let responses: std::collections::HashMap<String, (u16, String)> = [
             (
@@ -1625,7 +1628,7 @@ mod tests {
         assert_eq!(meta.asin, None);
 
         // (3) The external-ASIN endpoint verified this book: its ASIN
-        // populates `{asin}`, and the matched release is selected.
+        // populates `{asin}`, and the explicit pin is selected.
         let meta = client
             .fetch_book_with_release("B08XYZ1236", Some("relAaa1111"))
             .await

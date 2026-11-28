@@ -267,7 +267,7 @@ every setup and run-level failure of a machine-accepted invocation
 (`--machine --job` without `--dry-run`) emits a `failed` document:
 
 ```json
-{ "schema_version": 1, "resolver_version": "1",
+{ "schema_version": 1, "resolver_version": "2",
   "status": "succeeded | partial_failure | failed",
   "groups": [{ "group": "job", "outcome": "succeeded", "input_files": ["track1.m4b"],
     "artifacts": [ { "relative_path": "Author/Title.m4b", "kind": "audio", "exists": true },
