@@ -334,6 +334,16 @@ pub struct SuppliedInput {
     /// authenticated against a catalog. Blank is treated as absent.
     #[serde(default)]
     pub book_id: Option<String>,
+    /// The book's Audible ASIN, when the caller already knows it. Naming
+    /// data for the `{asin}` token only: used as-is, never looked up.
+    /// Blank is treated as absent.
+    #[serde(default)]
+    pub asin: Option<String>,
+    /// The selected AudiobookDB release id, when the caller already knows it.
+    /// Naming data for the `{release_id}` token only: used as-is, never
+    /// looked up. Blank is treated as absent.
+    #[serde(default)]
+    pub release_id: Option<String>,
 }
 
 /// Manual override layer; legal on both bases.
@@ -624,6 +634,21 @@ impl Job {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_default(),
+            // Supplied identifiers are naming data, not lookup instructions:
+            // used as-is, never catalog-authenticated. Blank means absent, so
+            // the token contributes no segment.
+            asin: supplied
+                .asin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            release_id: supplied
+                .release_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             title: supplied.title.clone(),
             subtitle: supplied.subtitle.clone(),
             authors: supplied.authors.clone(),
@@ -1491,6 +1516,69 @@ mod tests {
         )
         .unwrap();
         assert_eq!(path, "575/T.m4b");
+    }
+
+    #[tokio::test]
+    async fn supplied_asin_and_release_id_populate_metadata_and_tokens() {
+        // Supplied identifiers are naming data: they populate `BookMetadata`
+        // (so `{asin}` and `{release_id}` resolve them) while `metadata_id`
+        // stays empty — the ids remain distinct, and no catalog lookup runs.
+        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+            "input_supplied": { "title": "T", "authors": ["A"], "asin": " B08XYZ1234 ", "release_id": "rel123abc456" },
+            "path_format": "{author}/{asin}/{release_id}/{title}",
+            "output_root": "/o" }"#;
+        let job: Job = serde_json::from_str(raw).unwrap();
+        job.validate().unwrap();
+        let effective = job.resolve(None).await.unwrap();
+        assert_eq!(effective.metadata.asin.as_deref(), Some("B08XYZ1234"));
+        assert_eq!(effective.metadata.release_id.as_deref(), Some("rel123abc456"));
+        assert_eq!(effective.metadata.metadata_id, "");
+        assert_eq!(
+            crate::path_resolver::PathResolver::resolve_output(
+                effective.template(),
+                &effective.metadata,
+            )
+            .unwrap(),
+            "A/B08XYZ1234/rel123abc456/T.m4b"
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_absent_asin_and_release_id_yield_no_segment() {
+        // Blank is absent, matching the `book_id` convention: each token
+        // contributes no segment, and surrounding literal text remains.
+        for asin in [Some(r#""asin": "   ", "#), None] {
+            let asin = asin.unwrap_or("");
+            let raw = format!(
+                r#"{{ "schema_version": 1, "inputs": ["in.m4b"],
+                    "input_supplied": {{ "title": "T", "authors": ["A"], {asin}"release_id": "  " }},
+                    "path_format": "{{author}}/{{asin}}/{{title}} ({{release_id}})",
+                    "output_root": "/o" }}"#
+            );
+            let job: Job = serde_json::from_str(&raw).unwrap();
+            let effective = job.resolve(None).await.unwrap();
+            assert_eq!(effective.metadata.asin, None);
+            assert_eq!(effective.metadata.release_id, None);
+            assert_eq!(
+                crate::path_resolver::PathResolver::resolve_output(
+                    effective.template(),
+                    &effective.metadata,
+                )
+                .unwrap(),
+                "A/T ().m4b"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_supplied_field_is_rejected() {
+        // `deny_unknown_fields` is unchanged: a misspelled identifier field
+        // is rejected, never silently dropped.
+        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+            "input_supplied": { "title": "T", "asim": "B08XYZ1234" },
+            "output_root": "/o" }"#;
+        let err: serde_json::Error = serde_json::from_str::<Job>(raw).unwrap_err();
+        assert!(err.to_string().contains("asim"), "{}", err.to_string());
     }
 
     #[tokio::test]

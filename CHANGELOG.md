@@ -6,6 +6,21 @@ All notable changes to this project will be documented in this file. See [standa
 
 
 ### Added
+- `{asin}` (restored) and `{release_id}` (new) job-resolver tokens, with
+  `resolver_version` bumped to `"2"` (`schema_version` stays 1). `{asin}` is
+  the book's Audible ASIN — the supplied `asin` in supplied mode (used as-is,
+  never looked up), the response ASIN for audnexus, and the
+  external-ASIN-resolved id for audiobookdb (absent when an ASIN-shaped id
+  fell through to the internal book endpoint) — and is distinct from
+  `{metadata_id}` and `{book_id}`. `{release_id}` is the selected
+  AudiobookDB release id: an explicit `release_id` pin, else the
+  matched/first-release fallback in `audiobookdb` provider mode (kept even
+  when the release detail fetch fails nonfatally), else the supplied
+  `release_id` in supplied mode. Absent values contribute no path segment,
+  and the legacy `-p`/`--path-format` path is unchanged.
+- Optional `asin` and `release_id` on `input_supplied` for `--job` runs:
+  naming data for the `{asin}` and `{release_id}` tokens, used as-is with no
+  catalog lookup and no authentication; a blank value is treated as absent.
 - Optional `book_id` on `input_supplied` (and the `overrides` layer) for
   `--job` runs: the caller's canonical AudiobookDB book id, used as-is and
   never catalog-authenticated, populates the `{book_id}` token in supplied

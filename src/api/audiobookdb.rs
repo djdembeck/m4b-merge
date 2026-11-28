@@ -294,12 +294,14 @@ impl AudiobookdbClient {
             return Err(AudiobookdbError::ReleaseIdBlank { release_id: rid.to_string() });
         }
         let endpoint = Self::resolve_endpoint(book_id);
-        let book = match endpoint {
+        let (book, via_external) = match endpoint {
             BookEndpoint::ExternalAsin => match self.resolve_external(book_id).await {
-                Ok(b) => b,
-                // ASIN not in the catalog; the 10-char id might be an internal ID.
+                Ok(b) => (b, true),
+                // ASIN not in the catalog; the 10-char id might be an internal
+                // ID. A book resolved this way has no verified ASIN, so
+                // `via_external` stays false.
                 Err(AudiobookdbError::NotFound(_)) => match self.get_book(book_id).await {
-                    Ok(b) => b,
+                    Ok(b) => (b, false),
                     Err(AudiobookdbError::NotFound(_)) => {
                         return Err(AudiobookdbError::IdNotFound(book_id.to_string()));
                     }
@@ -308,7 +310,7 @@ impl AudiobookdbClient {
                 Err(e) => return Err(e),
             },
             BookEndpoint::InternalBook => match self.get_book(book_id).await {
-                Ok(b) => b,
+                Ok(b) => (b, false),
                 // No search fallback: an id absent from the catalog is an error.
                 Err(AudiobookdbError::NotFound(_)) => {
                     return Err(AudiobookdbError::IdNotFound(book_id.to_string()));
@@ -317,12 +319,12 @@ impl AudiobookdbClient {
             },
         };
 
-        // Fetch release data. Missing release data is not fatal in the
+        // Select the release. Missing release data is not fatal in the
         // matched/first fallback (many books lack chapter metadata) but is
         // fatal with an explicit id, because the caller chose that edition
         // deliberately. A blank pin is rejected at the entry, so `Some` here
         // is always a non-blank explicit selection.
-        let (release_id, explicit) = match release_id {
+        let (selected_release_id, explicit) = match release_id {
             Some(rid) => {
                 // An explicit pin must be verified as a member of the book's
                 // releases. A book whose release list is empty carries no
@@ -338,11 +340,13 @@ impl AudiobookdbClient {
             }
             None => (Self::release_id_for(&book, book.matched_release_id.as_deref()), false),
         };
-        let release_data = match release_id {
-            Some(rid) => match self.get_release(&rid).await {
+        let release_data = match selected_release_id.as_ref() {
+            Some(rid) => match self.get_release(rid).await {
                 Ok(data) => Some(data),
                 // Fallback mode (matched/first release): many books lack
-                // chapter metadata, so a missing release is not fatal.
+                // chapter metadata, so a missing release is not fatal. The
+                // selected id is still the one the caller asked for, so it
+                // survives a nonfatal fetch failure.
                 Err(e) if !explicit => {
                     tracing::debug!(
                         "Release fetch for fallback id {rid} failed ({}); continuing without it",
@@ -357,7 +361,13 @@ impl AudiobookdbClient {
             None => None,
         };
 
-        Ok(Self::map_book(book_id, &book, release_data.as_ref()))
+        Ok(Self::map_book(
+            book_id,
+            &book,
+            release_data.as_ref(),
+            via_external,
+            selected_release_id.as_deref(),
+        ))
     }
 
     /// Map a book (and optional release) to metadata: authors/narrators from `people`,
@@ -371,10 +381,19 @@ impl AudiobookdbClient {
     /// `caller_id` is the identifier the caller supplied; when the resolved book
     /// carries its own canonical id it wins for `metadata_id` (e.g. an ASIN that
     /// resolved to an internal book), falling back to `caller_id` when absent.
+    ///
+    /// `via_external` is true only when the external-ASIN endpoint resolved the
+    /// book; in that case `caller_id` is the book's ASIN and populates
+    /// `asin`. A book reached through the internal book endpoint (including an
+    /// ASIN-shaped id that 404'd externally) has no verified ASIN.
+    /// `selected_release_id` is the selected release (explicit pin, else the
+    /// matched/first fallback); it survives a nonfatal release-detail failure.
     fn map_book(
         caller_id: &str,
         book: &AudiobookdbBook,
         release_data: Option<&AudiobookdbRelease>,
+        via_external: bool,
+        selected_release_id: Option<&str>,
     ) -> BookMetadata {
         let has_role = |role: &str, target: &str| role.eq_ignore_ascii_case(target);
 
@@ -484,6 +503,15 @@ impl AudiobookdbClient {
             // The book's own canonical id when the catalog carries one; an
             // ASIN-shaped caller id is not a canonical book id.
             book_id: book.id.as_deref().filter(|id| !id.is_empty()).unwrap_or_default().to_string(),
+            // Only a book the external-ASIN endpoint verified carries an
+            // ASIN; an id that fell through to the internal endpoint does not.
+            asin: via_external
+                .then(|| caller_id.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            // The selected release id, kept even when its detail fetch failed
+            // nonfatally (a book with no releases has no selected one).
+            release_id: selected_release_id.filter(|s| !s.is_empty()).map(str::to_string),
             title,
             subtitle,
             authors,
@@ -825,7 +853,7 @@ mod tests {
         // All release fields present: they win.
         let rel: AudiobookdbRelease =
             serde_json::from_value(json(r#"{"title": "Release Title", "subtitle": "Release Subtitle", "releaseDate": "2021-05-01"}"#)).unwrap();
-        let meta = AudiobookdbClient::map_book("abc123def456", &book, Some(&rel));
+        let meta = AudiobookdbClient::map_book("abc123def456", &book, Some(&rel), false, None);
         assert_eq!(meta.title, "Release Title");
         assert_eq!(meta.subtitle.as_deref(), Some("Release Subtitle"));
         assert_eq!(meta.year, Some(2021));
@@ -834,7 +862,7 @@ mod tests {
         // copyright year.
         let rel: AudiobookdbRelease =
             serde_json::from_value(json(r#"{"title": "", "subtitle": ""}"#)).unwrap();
-        let meta = AudiobookdbClient::map_book("abc123def456", &book, Some(&rel));
+        let meta = AudiobookdbClient::map_book("abc123def456", &book, Some(&rel), false, None);
         assert_eq!(meta.title, "Book Title");
         assert_eq!(meta.subtitle.as_deref(), Some("Book Subtitle"));
         assert_eq!(meta.year, Some(1999));
@@ -843,7 +871,7 @@ mod tests {
             r#"{"id": "abc123def456", "title": "T", "originallyPublishedAt": "1987-03-14"}"#,
         ))
         .unwrap();
-        let meta = AudiobookdbClient::map_book("abc123def456", &no_copyright, None);
+        let meta = AudiobookdbClient::map_book("abc123def456", &no_copyright, None, false, None);
         assert_eq!(meta.year, Some(1987));
     }
 
@@ -885,7 +913,7 @@ mod tests {
                 "people": [{"role": {"name": "Narrator"}, "person": {"id": "p2", "name": "N. Narrator"}}]
             }"#,
         )).unwrap();
-        let meta = AudiobookdbClient::map_book("abc123def456", &book, Some(&release));
+        let meta = AudiobookdbClient::map_book("abc123def456", &book, Some(&release), false, None);
         assert_eq!(meta.narrators, vec!["N. Narrator".to_string()]);
         assert_eq!(meta.authors, vec!["A. Author".to_string()]);
 
@@ -912,7 +940,8 @@ mod tests {
             }"#,
         ))
         .unwrap();
-        let meta2 = AudiobookdbClient::map_book("abc123def456", &book2, Some(&release2));
+        let meta2 =
+            AudiobookdbClient::map_book("abc123def456", &book2, Some(&release2), false, None);
         assert_eq!(meta2.narrators, vec!["N. Narrator".to_string(), "M. Second".to_string()]);
         // Release authors are not treated as authors.
         assert!(meta2.authors.is_empty());
@@ -944,7 +973,7 @@ mod tests {
                 "coverImage": {"url": "img/base", "sourceUrl": "https://cdn.example/source.jpg:book"}
             }"#,
         )).unwrap();
-        let meta = AudiobookdbClient::map_book("B000000000", &book, None);
+        let meta = AudiobookdbClient::map_book("B000000000", &book, None, false, None);
         // The resolved book's canonical id wins over the caller's identifier.
         assert_eq!(meta.metadata_id, "abc123def456");
         assert_eq!(meta.title, "The Name of the Wind");
@@ -972,7 +1001,7 @@ mod tests {
             }"#,
         ))
         .unwrap();
-        let meta = AudiobookdbClient::map_book("abc123def456", &book, None);
+        let meta = AudiobookdbClient::map_book("abc123def456", &book, None, false, None);
         assert_eq!(meta.year, Some(1993));
     }
 
@@ -992,7 +1021,7 @@ mod tests {
             }"#,
         )).unwrap();
         assert_eq!(
-            AudiobookdbClient::map_book("abc123def456", &with_value, None)
+            AudiobookdbClient::map_book("abc123def456", &with_value, None, false, None)
                 .series_position
                 .as_deref(),
             Some("1.5")
@@ -1013,7 +1042,7 @@ mod tests {
             }"#,
         )).unwrap();
         assert_eq!(
-            AudiobookdbClient::map_book("abc123def456", &null_value, None)
+            AudiobookdbClient::map_book("abc123def456", &null_value, None, false, None)
                 .series_position
                 .as_deref(),
             Some("Collection")
@@ -1034,7 +1063,7 @@ mod tests {
             }"#,
         )).unwrap();
         assert_eq!(
-            AudiobookdbClient::map_book("abc123def456", &absent, None).series_position,
+            AudiobookdbClient::map_book("abc123def456", &absent, None, false, None).series_position,
             None
         );
     }
@@ -1056,7 +1085,9 @@ mod tests {
             )))
             .unwrap();
             assert_eq!(
-                AudiobookdbClient::map_book("abc123def456", &book, None).subtitle.as_deref(),
+                AudiobookdbClient::map_book("abc123def456", &book, None, false, None)
+                    .subtitle
+                    .as_deref(),
                 expected,
                 "{fields}"
             );
@@ -1084,6 +1115,8 @@ mod tests {
             "abc123def456",
             &serde_json::from_value(json(r#"{"id": "abc123def456", "title": "T"}"#)).unwrap(),
             Some(&release),
+            false,
+            None,
         );
         // Out-of-order ordinals are sorted; the negative offset and negative
         // length are dropped.
@@ -1107,7 +1140,9 @@ mod tests {
             }"#,
         )).unwrap();
         assert_eq!(
-            AudiobookdbClient::map_book("abc123def456", &with_source, None).cover_url.as_deref(),
+            AudiobookdbClient::map_book("abc123def456", &with_source, None, false, None)
+                .cover_url
+                .as_deref(),
             Some("https://cdn.example/source.jpg:book")
         );
 
@@ -1122,13 +1157,18 @@ mod tests {
         .unwrap();
         // No coverImage and no sourceUrl → documented 768px derivative of the key.
         assert_eq!(
-            AudiobookdbClient::map_book("abc123def456", &without_source, None).cover_url.as_deref(),
+            AudiobookdbClient::map_book("abc123def456", &without_source, None, false, None)
+                .cover_url
+                .as_deref(),
             Some("img/base/large.jpg")
         );
 
         let no_images: AudiobookdbBook =
             serde_json::from_value(json(r#"{"id": "abc123def456", "title": "T"}"#)).unwrap();
-        assert_eq!(AudiobookdbClient::map_book("abc123def456", &no_images, None).cover_url, None);
+        assert_eq!(
+            AudiobookdbClient::map_book("abc123def456", &no_images, None, false, None).cover_url,
+            None
+        );
 
         // An empty sourceUrl string is treated as absent and falls back to the
         // 768px derivative of the base key.
@@ -1141,7 +1181,9 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            AudiobookdbClient::map_book("abc123def456", &empty_source, None).cover_url.as_deref(),
+            AudiobookdbClient::map_book("abc123def456", &empty_source, None, false, None)
+                .cover_url
+                .as_deref(),
             Some("img/base/large.jpg")
         );
     }
@@ -1168,13 +1210,13 @@ mod tests {
         // A book response without an id keeps the caller's identifier.
         let no_id: AudiobookdbBook =
             serde_json::from_value(json(r#"{"title": "No ID Book"}"#)).unwrap();
-        let meta = AudiobookdbClient::map_book("B000000000", &no_id, None);
+        let meta = AudiobookdbClient::map_book("B000000000", &no_id, None, false, None);
         assert_eq!(meta.metadata_id, "B000000000");
 
         // An empty-string id is treated as absent too.
         let empty_id: AudiobookdbBook =
             serde_json::from_value(json(r#"{"id": "", "title": "Empty ID Book"}"#)).unwrap();
-        let meta = AudiobookdbClient::map_book("caller-1", &empty_id, None);
+        let meta = AudiobookdbClient::map_book("caller-1", &empty_id, None, false, None);
         assert_eq!(meta.metadata_id, "caller-1");
     }
 
@@ -1184,7 +1226,7 @@ mod tests {
         // and metadata_id prefers it over the caller's identifier.
         let with_id: AudiobookdbBook =
             serde_json::from_value(json(r#"{"id": "575", "title": "Book 575"}"#)).unwrap();
-        let meta = AudiobookdbClient::map_book("B08XYZ1234", &with_id, None);
+        let meta = AudiobookdbClient::map_book("B08XYZ1234", &with_id, None, false, None);
         assert_eq!(meta.book_id, "575");
         assert_eq!(meta.metadata_id, "575");
 
@@ -1192,14 +1234,14 @@ mod tests {
         // metadata_id keeps the caller's identifier.
         let no_id: AudiobookdbBook =
             serde_json::from_value(json(r#"{"title": "No ID Book"}"#)).unwrap();
-        let meta = AudiobookdbClient::map_book("B08XYZ1234", &no_id, None);
+        let meta = AudiobookdbClient::map_book("B08XYZ1234", &no_id, None, false, None);
         assert!(meta.book_id.is_empty());
         assert_eq!(meta.metadata_id, "B08XYZ1234");
 
         // Empty-string id is treated as absent too.
         let empty_id: AudiobookdbBook =
             serde_json::from_value(json(r#"{"id": "", "title": "Empty ID Book"}"#)).unwrap();
-        let meta = AudiobookdbClient::map_book("B08XYZ1234", &empty_id, None);
+        let meta = AudiobookdbClient::map_book("B08XYZ1234", &empty_id, None, false, None);
         assert!(meta.book_id.is_empty());
         assert_eq!(meta.metadata_id, "B08XYZ1234");
     }
@@ -1381,6 +1423,11 @@ mod tests {
         );
         assert_eq!(meta.metadata_id, "int123def456");
         assert_eq!(meta.chapters.len(), 1);
+        // The ASIN 404'd externally and resolved through the internal book
+        // endpoint, so it is not a verified ASIN: `{asin}` stays absent.
+        // The first release was selected, so `{release_id}` carries it.
+        assert_eq!(meta.asin, None);
+        assert_eq!(meta.release_id.as_deref(), Some("rel123abc456"));
 
         // (b) A 12-char (non-ASIN) id that the book endpoint does not know is
         // an IdNotFound carrying the id — and the request list proves `/search`
@@ -1409,6 +1456,11 @@ mod tests {
         let meta = client.fetch_book("B08XYZ1235").await.expect("the ASIN 200 resolves directly");
         assert_eq!(meta.metadata_id, "int123def456");
         assert_eq!(meta.chapters.len(), 1, "matched release chapters are mapped");
+        // The external-ASIN endpoint verified this book, so its ASIN
+        // populates `{asin}`, and the matched release populates
+        // `{release_id}`.
+        assert_eq!(meta.asin.as_deref(), Some("B08XYZ1235"));
+        assert_eq!(meta.release_id.as_deref(), Some("rel123abc456"));
         assert_eq!(meta.authors, vec!["Author A".to_string()]);
         assert_eq!(meta.narrators, vec!["Narrator N".to_string()]);
         assert_eq!(
@@ -1512,6 +1564,95 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_release_selection_and_asin_over_loopback() {
+        // `release_id` is the selected release: an explicit pin (verified as
+        // a member and fetched), the matched/first fallback, and it survives
+        // a nonfatal fallback release-detail failure. `asin` is present only
+        // when the external-ASIN endpoint verified the book.
+        let book = r#"{
+            "id": "abc123def456",
+            "title": "T",
+            "matchedReleaseId": "relMmm3333",
+            "releases": [{"id": "relMmm3333"}, {"id": "relAaa1111"}]
+        }"#;
+        let external_book = r#"{
+            "id": "abc123def456",
+            "title": "T",
+            "matchedReleaseId": "relMmm3333",
+            "releases": [{"id": "relMmm3333"}, {"id": "relAaa1111"}]
+        }"#;
+        let responses: std::collections::HashMap<String, (u16, String)> = [
+            (
+                "/books/abc123def456?include=people,releases,series,genres,images".to_string(),
+                (200, book.to_string()),
+            ),
+            (
+                "/audiobooks/external/audible/B08XYZ1236".to_string(),
+                (200, external_book.to_string()),
+            ),
+            // The explicit pin's fetch succeeds; the matched/first fallback
+            // (relMmm3333) fetches for the unpinned lookups and 404s — a
+            // nonfatal failure in fallback mode.
+            ("/releases/relAaa1111".to_string(), (200, r#"{"id": "relAaa1111"}"#.to_string())),
+            ("/releases/relMmm3333".to_string(), (404, String::new())),
+        ]
+        .into_iter()
+        .collect();
+        let (base, _requests): (String, Arc<std::sync::Mutex<Vec<String>>>) =
+            mock_book_api(responses).await;
+        let client = AudiobookdbClient::with_base_url(&base).expect("client should build");
+
+        // (1) An explicit pin is selected for `{release_id}`, after passing
+        // the membership and fetch checks.
+        let meta = client
+            .fetch_book_with_release("abc123def456", Some("relAaa1111"))
+            .await
+            .expect("a member release resolves");
+        assert_eq!(meta.release_id.as_deref(), Some("relAaa1111"));
+        // An internal book id has no verified ASIN.
+        assert_eq!(meta.asin, None);
+
+        // (2) Without a pin, the matched release is selected; its detail
+        // fetch 404s nonfatally and the selected id survives.
+        let meta = client.fetch_book("abc123def456").await.expect("the book resolves");
+        assert_eq!(
+            meta.release_id.as_deref(),
+            Some("relMmm3333"),
+            "a nonfatal release-detail failure keeps the selected fallback id"
+        );
+        assert!(meta.chapters.is_empty(), "the failed fetch maps no chapters");
+        assert_eq!(meta.asin, None);
+
+        // (3) The external-ASIN endpoint verified this book: its ASIN
+        // populates `{asin}`, and the matched release is selected.
+        let meta = client
+            .fetch_book_with_release("B08XYZ1236", Some("relAaa1111"))
+            .await
+            .expect("the ASIN resolves via the external endpoint");
+        assert_eq!(meta.asin.as_deref(), Some("B08XYZ1236"));
+        assert_eq!(meta.release_id.as_deref(), Some("relAaa1111"));
+    }
+
+    #[test]
+    fn test_map_book_asin_only_for_external_resolution() {
+        let book: AudiobookdbBook =
+            serde_json::from_value(json(r#"{"id": "abc123def456", "title": "T"}"#)).unwrap();
+        // External resolution: the caller id is the verified ASIN.
+        let meta =
+            AudiobookdbClient::map_book("B08XYZ1234", &book, None, true, Some("rel123abc456"));
+        assert_eq!(meta.asin.as_deref(), Some("B08XYZ1234"));
+        assert_eq!(meta.release_id.as_deref(), Some("rel123abc456"));
+        // Internal resolution (including an ASIN-shaped id that fell through
+        // the external 404): no verified ASIN, no selected release.
+        let meta = AudiobookdbClient::map_book("B08XYZ1234", &book, None, false, None);
+        assert_eq!(meta.asin, None);
+        assert_eq!(meta.release_id, None);
+        // metadata_id/book_id behavior is unchanged by the new parameters.
+        assert_eq!(meta.metadata_id, "abc123def456");
+        assert_eq!(meta.book_id, "abc123def456");
+    }
+
     #[test]
     fn test_release_cover_wins_over_book_cover() {
         // A release that ships its own edition cover wins over the book's.
@@ -1530,7 +1671,9 @@ mod tests {
             }"#,
         )).unwrap();
         assert_eq!(
-            AudiobookdbClient::map_book("abc123def456", &book, Some(&release)).cover_url.as_deref(),
+            AudiobookdbClient::map_book("abc123def456", &book, Some(&release), false, None)
+                .cover_url
+                .as_deref(),
             Some("https://cdn.example/edition-cover.jpg")
         );
     }
@@ -1554,7 +1697,9 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            AudiobookdbClient::map_book("abc123def456", &book, Some(&release)).cover_url.as_deref(),
+            AudiobookdbClient::map_book("abc123def456", &book, Some(&release), false, None)
+                .cover_url
+                .as_deref(),
             Some("img/release-base/large.jpg")
         );
     }
@@ -1573,7 +1718,9 @@ mod tests {
         let release: AudiobookdbRelease =
             serde_json::from_value(json(r#"{"id": "rel123abc456"}"#)).unwrap();
         assert_eq!(
-            AudiobookdbClient::map_book("abc123def456", &book, Some(&release)).cover_url.as_deref(),
+            AudiobookdbClient::map_book("abc123def456", &book, Some(&release), false, None)
+                .cover_url
+                .as_deref(),
             Some("https://cdn.example/book-cover.jpg")
         );
     }
@@ -1585,10 +1732,14 @@ mod tests {
         let release: AudiobookdbRelease =
             serde_json::from_value(json(r#"{"id": "rel123abc456"}"#)).unwrap();
         assert_eq!(
-            AudiobookdbClient::map_book("abc123def456", &book, Some(&release)).cover_url,
+            AudiobookdbClient::map_book("abc123def456", &book, Some(&release), false, None)
+                .cover_url,
             None
         );
-        assert_eq!(AudiobookdbClient::map_book("abc123def456", &book, None).cover_url, None);
+        assert_eq!(
+            AudiobookdbClient::map_book("abc123def456", &book, None, false, None).cover_url,
+            None
+        );
     }
 
     #[test]

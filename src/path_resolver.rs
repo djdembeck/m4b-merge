@@ -22,7 +22,7 @@ use crate::metadata::BookMetadata;
 /// implements. Bump when a token is added, removed, renamed, or a
 /// substitution rule changes; the value appears in the `--capabilities`
 /// output and is meant to be compared by callers across runs.
-pub const RESOLVER_VERSION: &str = "1";
+pub const RESOLVER_VERSION: &str = "2";
 
 /// Default template when a job omits `path_format`.
 pub const DEFAULT_TEMPLATE: &str = "{author}/{title}";
@@ -57,6 +57,8 @@ pub enum TokenKind {
     Genre,
     MetadataId,
     BookId,
+    Asin,
+    ReleaseId,
 }
 
 impl TokenKind {
@@ -75,6 +77,8 @@ impl TokenKind {
             Self::Genre => "genre",
             Self::MetadataId => "metadata_id",
             Self::BookId => "book_id",
+            Self::Asin => "asin",
+            Self::ReleaseId => "release_id",
         }
     }
 }
@@ -325,6 +329,24 @@ fn token_value(kind: TokenKind, metadata: &BookMetadata) -> String {
         // job carries none, so the token contributes no segment — it is
         // never a relabeling of the provider-dependent `metadata_id`.
         TokenKind::BookId => metadata.book_id.trim().to_string(),
+        // The Audible ASIN, kept distinct from `metadata_id` (which is
+        // provider-dependent) and `book_id` (the catalog id). Absent
+        // contributes no segment.
+        TokenKind::Asin => metadata
+            .asin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+            .to_string(),
+        // The selected AudiobookDB release id. Absent contributes no segment.
+        TokenKind::ReleaseId => metadata
+            .release_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+            .to_string(),
     }
 }
 
@@ -348,6 +370,8 @@ impl TokenKind {
             Self::Genre,
             Self::MetadataId,
             Self::BookId,
+            Self::Asin,
+            Self::ReleaseId,
         ]
     }
 
@@ -397,6 +421,39 @@ mod tests {
             result,
             "The Author/The Series/The Book - A Subtitle (2021)/The Narrator/The Author, Second Author/575/B08XYZ1234"
         );
+    }
+
+    #[test]
+    fn asin_and_release_id_resolve_as_components() {
+        let mut m = meta();
+        m.asin = Some("B08XYZ1234".to_string());
+        m.release_id = Some("rel123abc456".to_string());
+        let result = PathResolver::resolve("{author}/{asin}/{release_id}/{title}", &m).unwrap();
+        assert_eq!(result, "The Author/B08XYZ1234/rel123abc456/The Book");
+    }
+
+    #[test]
+    fn missing_asin_and_release_id_contribute_no_segments() {
+        let m = meta();
+        assert!(m.asin.is_none() && m.release_id.is_none());
+        let result = PathResolver::resolve("{author}/{asin}/{release_id}/{title}", &m).unwrap();
+        assert_eq!(result, "The Author/The Book");
+        // A missing value contributes no characters, but surrounding literal
+        // text remains: `({release_id})` can produce `()`.
+        let result = PathResolver::resolve("{title} ({release_id})", &m).unwrap();
+        assert_eq!(result, "The Book ()");
+    }
+
+    #[test]
+    fn asin_and_release_id_values_cannot_introduce_directories() {
+        let mut m = meta();
+        m.asin = Some("B08/X.YZ".to_string());
+        m.release_id = Some("../rel".to_string());
+        let result = PathResolver::resolve("{author}/{asin}/{release_id}", &m).unwrap();
+        // Two components: separators in the values are component data (a
+        // single dot survives, a `..` run and the leading dot of `../rel`
+        // do not).
+        assert_eq!(result, "The Author/B08X.YZ/rel");
     }
 
     #[test]
