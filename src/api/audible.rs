@@ -356,11 +356,17 @@ impl ApiBookResponse {
             .and_then(|s| s.position.clone())
             .filter(|position| !position.is_empty());
 
+        // The response's own ASIN is the book's ASIN (trimmed; a blank value
+        // is treated as absent). It is kept distinct from `metadata_id`,
+        // which stays the raw response value exactly as before.
+        let asin = self.asin.trim().to_string();
         BookMetadata {
             metadata_id: self.asin,
             // Audnexus identifies books by ASIN; there is no canonical
             // AudiobookDB book id to carry.
             book_id: String::new(),
+            asin: (!asin.is_empty()).then_some(asin),
+            release_id: None,
             title: self.title,
             subtitle: self.subtitle,
             authors: self.authors.into_iter().map(|a| a.name).collect(),
@@ -654,6 +660,10 @@ mod tests {
         // Audnexus identifies books by ASIN; there is no canonical
         // AudiobookDB book id, so `{book_id}` stays empty for audnexus.
         assert!(metadata.book_id.is_empty());
+        // The response ASIN populates the distinct `{asin}` token; audnexus
+        // has no releases, so `{release_id}` stays absent.
+        assert_eq!(metadata.asin.as_deref(), Some("B08XYZ1234"));
+        assert_eq!(metadata.release_id, None);
         // The book endpoint does not carry chapters; they come from `/chapters`.
         assert!(metadata.chapters.is_empty());
     }

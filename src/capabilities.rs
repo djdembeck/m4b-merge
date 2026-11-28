@@ -138,6 +138,19 @@ fn token_capabilities() -> Vec<TokenCapability> {
                  catalog-authenticated); no segment when absent",
                     "575",
                 ),
+                TokenKind::Asin => (
+                    "Audible ASIN, distinct from metadata_id and book_id; the supplied value \
+                 in supplied mode (used as-is, never looked up), the response ASIN for \
+                 audnexus, and the external-ASIN-resolved id for audiobookdb; no segment \
+                 when absent",
+                    "B08XYZ1234",
+                ),
+                TokenKind::ReleaseId => (
+                    "selected AudiobookDB release id (an explicit pin, else the matched/first \
+                 release fallback in provider mode, else the supplied value in supplied \
+                 mode, used as-is); no segment when absent",
+                    "rel123abc456",
+                ),
             };
             TokenCapability { name: kind.spelling(), value, example }
         })
@@ -155,6 +168,9 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["resolver_version"], RESOLVER_VERSION);
+        // Two resolver tokens exist without a schema change: the version
+        // bump is what tells callers the token set grew.
+        assert_eq!(parsed["resolver_version"], "2");
         assert_eq!(parsed["default_path_format"], "{author}/{title}");
         // Every token the resolver accepts is advertised, and nothing else.
         let advertised: Vec<String> = parsed["path_tokens"]
