@@ -329,6 +329,11 @@ pub struct SuppliedInput {
     pub genres: Vec<String>,
     #[serde(default)]
     pub year: Option<u32>,
+    /// The id the caller uses to name the book, when it has one. Naming data
+    /// for the `{metadata_id}` token only: used as-is, never looked up or
+    /// catalog-authenticated. Blank is treated as absent.
+    #[serde(default)]
+    pub metadata_id: Option<String>,
     /// The canonical AudiobookDB book id, when the caller already knows it.
     /// Supplied mode stays offline: the value is used as-is, never
     /// authenticated against a catalog. Blank is treated as absent.
@@ -622,11 +627,20 @@ impl Job {
     /// twice.
     fn base_from_supplied(&self, supplied: &SuppliedInput) -> Result<BookMetadata> {
         Ok(BookMetadata {
-            metadata_id: String::new(),
+            // The caller's naming id, when supplied: no catalog lookup
+            // authenticates it. Blank means absent, so the `{metadata_id}`
+            // token contributes no segment.
+            metadata_id: supplied
+                .metadata_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_default(),
             // The caller's canonical catalog book id, when supplied: no
             // catalog lookup authenticates it. Blank means absent, so the
-            // `{book_id}` token contributes no segment. `metadata_id` stays
-            // empty: supplied mode has no looked-up id.
+            // `{book_id}` token contributes no segment. It stays distinct
+            // from a supplied `metadata_id`.
             book_id: supplied
                 .book_id
                 .as_deref()
@@ -1499,8 +1513,8 @@ mod tests {
     #[tokio::test]
     async fn supplied_book_id_populates_metadata_and_token() {
         // A supplied book_id is the caller's canonical id: it populates
-        // `BookMetadata.book_id` (so `{book_id}` resolves it) while
-        // `metadata_id` stays empty — the two ids remain distinct.
+        // `BookMetadata.book_id` (so `{book_id}` resolves it) and does not
+        // populate `metadata_id` — the two ids remain distinct.
         let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
             "input_supplied": { "title": "T", "authors": ["A"], "book_id": " 575 " },
             "path_format": "{book_id}/{title}",
@@ -1519,10 +1533,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn supplied_metadata_id_populates_token() {
+        // Supplied mode has no catalog lookup, so the caller's naming id is
+        // used as-is: `{metadata_id}` resolves it in the output path.
+        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+            "input_supplied": { "title": "T", "authors": ["A"], "metadata_id": " B08XYZ1234 " },
+            "path_format": "{author}/({metadata_id})/{title}",
+            "output_root": "/o" }"#;
+        let job: Job = serde_json::from_str(raw).unwrap();
+        job.validate().unwrap();
+        let effective = job.resolve(None).await.unwrap();
+        assert_eq!(effective.metadata.metadata_id, "B08XYZ1234");
+        assert_eq!(effective.metadata.book_id, "", "metadata_id is not a book_id");
+        assert_eq!(
+            crate::path_resolver::PathResolver::resolve_output(
+                effective.template(),
+                &effective.metadata,
+            )
+            .unwrap(),
+            "A/(B08XYZ1234)/T.m4b"
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_supplied_metadata_id_is_absent() {
+        // Blank is absent, matching the other supplied ids: the token's
+        // segment is dropped instead of becoming `()`.
+        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+            "input_supplied": { "title": "T", "authors": ["A"], "metadata_id": "   " },
+            "path_format": "{author}/({metadata_id})/{title}",
+            "output_root": "/o" }"#;
+        let job: Job = serde_json::from_str(raw).unwrap();
+        job.validate().unwrap();
+        let effective = job.resolve(None).await.unwrap();
+        assert_eq!(effective.metadata.metadata_id, "");
+        assert_eq!(
+            crate::path_resolver::PathResolver::resolve_output(
+                effective.template(),
+                &effective.metadata,
+            )
+            .unwrap(),
+            "A/T.m4b"
+        );
+    }
+
+    #[tokio::test]
+    async fn separator_only_supplied_metadata_id_drops_its_segment() {
+        // The supplied id is used as-is and the resolver sanitizes it as
+        // component data. Separators sanitize to nothing, so the decorated
+        // segment disappears instead of becoming `()`.
+        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+            "input_supplied": { "title": "T", "authors": ["A"], "metadata_id": "///" },
+            "path_format": "{author}/({metadata_id})/{title}",
+            "output_root": "/o" }"#;
+        let job: Job = serde_json::from_str(raw).unwrap();
+        job.validate().unwrap();
+        let effective = job.resolve(None).await.unwrap();
+        assert_eq!(effective.metadata.metadata_id, "///");
+        assert_eq!(
+            crate::path_resolver::PathResolver::resolve_output(
+                effective.template(),
+                &effective.metadata,
+            )
+            .unwrap(),
+            "A/T.m4b"
+        );
+    }
+
+    #[tokio::test]
     async fn supplied_asin_and_release_id_populate_metadata_and_tokens() {
         // Supplied identifiers are naming data: they populate `BookMetadata`
-        // (so `{asin}` and `{release_id}` resolve them) while `metadata_id`
-        // stays empty — the ids remain distinct, and no catalog lookup runs.
+        // (so `{asin}` and `{release_id}` resolve them) and do not populate
+        // `metadata_id` — the ids remain distinct, and no catalog lookup runs.
         let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
             "input_supplied": { "title": "T", "authors": ["A"], "asin": " B08XYZ1234 ", "release_id": "rel123abc456" },
             "path_format": "{author}/{asin}/{release_id}/{title}",

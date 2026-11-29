@@ -127,8 +127,10 @@ fn token_capabilities() -> Vec<TokenCapability> {
                 TokenKind::Year => ("release year when present", "2021"),
                 TokenKind::Genre => ("first genre when present", "Mystery"),
                 TokenKind::MetadataId => (
-                    "provider-dependent id the book was looked up by (ASIN for audnexus, resolved \
-                 catalog id for audiobookdb); no segment when absent",
+                    "the id the book is named by: the provider-dependent id it was looked up \
+                 by (ASIN for audnexus, resolved catalog id for audiobookdb), or the supplied \
+                 metadata_id in supplied mode (used as-is, never looked up); no segment \
+                 when absent",
                     "B08XYZ1234",
                 ),
                 TokenKind::BookId => (
@@ -168,9 +170,9 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["resolver_version"], RESOLVER_VERSION);
-        // Two resolver tokens exist without a schema change: the version
-        // bump is what tells callers the token set grew.
-        assert_eq!(parsed["resolver_version"], "2");
+        // The resolver version is the compatibility identity callers compare
+        // across runs; bump it whenever a token or substitution rule changes.
+        assert_eq!(parsed["resolver_version"], "3");
         assert_eq!(parsed["default_path_format"], "{author}/{title}");
         // Every token the resolver accepts is advertised, and nothing else.
         let advertised: Vec<String> = parsed["path_tokens"]
