@@ -131,12 +131,12 @@ The job selects its metadata base exactly one of two ways:
   is attempted and the job runs fully offline. An optional `book_id` names
   the canonical AudiobookDB book id for the `{book_id}` token when the caller
   already knows it; it is used as-is, never authenticated against a catalog,
-  and a blank value is treated as absent. Optional `asin` and `release_id`
-  work the same way: they name the book's Audible ASIN and the selected
-  AudiobookDB release id for the `{asin}` and `{release_id}` tokens. They
-  are naming data only — used as-is, never looked up, with no authentication
-  — and a blank value is treated as absent (the token contributes no path
-  segment).
+  and a blank value is treated as absent. Optional `asin`, `release_id`, and
+  `metadata_id` work the same way: they name the book's Audible ASIN, the
+  selected AudiobookDB release id, and the book's identifier for the
+  `{asin}`, `{release_id}`, and `{metadata_id}` tokens. They are naming data
+  only — used as-is, never looked up, with no authentication — and a blank
+  value is treated as absent (the token contributes no path segment).
 
 On top of the base, an optional `overrides` object replaces individual
 fields; present non-blank values win over the base. `overrides.book_id`
@@ -387,7 +387,7 @@ The output path is generated from a template. Two template conventions exist:
 | `{series_position}` | Series position number    |
 | `{year}`     | Release year                    |
 | `{genre}`      | First genre                     |
-| `{metadata_id}` | Provider-dependent looked-up ID (ASIN for audnexus, resolved catalog ID for audiobookdb); empty in supplied mode |
+| `{metadata_id}` | Provider-dependent looked-up ID (ASIN for audnexus, resolved catalog ID for audiobookdb), or the supplied `metadata_id` in supplied mode (used as-is, never looked up); empty when neither is present |
 | `{book_id}`   | Canonical AudiobookDB catalog book ID; from the catalog-resolved id in `audiobookdb` provider mode (a conflicting override is ignored), or from a supplied/override `book_id` in supplied mode (used as-is, never catalog-authenticated). Distinct from `{metadata_id}`; job-resolver-only |
 | `{asin}`      | The book's Audible ASIN; the supplied `asin` in supplied mode (used as-is, never looked up), the response ASIN for audnexus, and the external-ASIN-resolved id for audiobookdb (absent when the id fell through to the internal book endpoint). Distinct from `{metadata_id}` and `{book_id}`; job-resolver-only |
 | `{release_id}` | The selected AudiobookDB release ID: an explicit `release_id` pin, else the matched/first-release fallback in `audiobookdb` provider mode, else the supplied `release_id` in supplied mode (used as-is). Job-resolver-only |

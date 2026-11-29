@@ -127,8 +127,10 @@ fn token_capabilities() -> Vec<TokenCapability> {
                 TokenKind::Year => ("release year when present", "2021"),
                 TokenKind::Genre => ("first genre when present", "Mystery"),
                 TokenKind::MetadataId => (
-                    "provider-dependent id the book was looked up by (ASIN for audnexus, resolved \
-                 catalog id for audiobookdb); no segment when absent",
+                    "the id the book is named by: the provider-dependent id it was looked up \
+                 by (ASIN for audnexus, resolved catalog id for audiobookdb), or the supplied \
+                 metadata_id in supplied mode (used as-is, never looked up); no segment \
+                 when absent",
                     "B08XYZ1234",
                 ),
                 TokenKind::BookId => (

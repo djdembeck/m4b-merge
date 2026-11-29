@@ -21,6 +21,12 @@ All notable changes to this project will be documented in this file. See [standa
 - Optional `asin` and `release_id` on `input_supplied` for `--job` runs:
   naming data for the `{asin}` and `{release_id}` tokens, used as-is with no
   catalog lookup and no authentication; a blank value is treated as absent.
+- Optional `metadata_id` on `input_supplied` for `--job` runs: the caller's
+  naming id for the `{metadata_id}` token, used as-is with no catalog lookup
+  and no authentication; a blank value is treated as absent. Supplied mode
+  no longer leaves `{metadata_id}` always empty, and the id stays distinct
+  from `{book_id}`, `{asin}`, and `{release_id}`. In provider mode the
+  looked-up id stays authoritative.
 - Optional `book_id` on `input_supplied` (and the `overrides` layer) for
   `--job` runs: the caller's canonical AudiobookDB book id, used as-is and
   never catalog-authenticated, populates the `{book_id}` token in supplied

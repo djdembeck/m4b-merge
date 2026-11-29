@@ -36,9 +36,11 @@ impl Chapter {
 /// Complete metadata for an audiobook
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct BookMetadata {
-    /// The provider-dependent id the book was looked up by (an ASIN for
-    /// audnexus, the resolved catalog id for audiobookdb). Empty for supplied
-    /// metadata.
+    /// The id the book is named by: in provider mode the id it was looked up
+    /// by (an ASIN for audnexus, the resolved catalog id for audiobookdb); in
+    /// supplied mode the caller's `metadata_id`, used as-is. Empty when the
+    /// caller supplied none, in which case the `{metadata_id}` token
+    /// contributes no segment.
     pub metadata_id: String,
     /// The canonical AudiobookDB book id, kept distinct from
     /// [`Self::metadata_id`]. Set from a catalog-resolved provider lookup or
