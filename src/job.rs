@@ -1578,6 +1578,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn separator_only_supplied_metadata_id_drops_its_segment() {
+        // The supplied id is used as-is and the resolver sanitizes it as
+        // component data. Separators sanitize to nothing, so the decorated
+        // segment disappears instead of becoming `()`.
+        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+            "input_supplied": { "title": "T", "authors": ["A"], "metadata_id": "///" },
+            "path_format": "{author}/({metadata_id})/{title}",
+            "output_root": "/o" }"#;
+        let job: Job = serde_json::from_str(raw).unwrap();
+        job.validate().unwrap();
+        let effective = job.resolve(None).await.unwrap();
+        assert_eq!(effective.metadata.metadata_id, "///");
+        assert_eq!(
+            crate::path_resolver::PathResolver::resolve_output(
+                effective.template(),
+                &effective.metadata,
+            )
+            .unwrap(),
+            "A/T.m4b"
+        );
+    }
+
+    #[tokio::test]
     async fn supplied_asin_and_release_id_populate_metadata_and_tokens() {
         // Supplied identifiers are naming data: they populate `BookMetadata`
         // (so `{asin}` and `{release_id}` resolve them) and do not populate

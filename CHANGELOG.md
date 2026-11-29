@@ -26,7 +26,9 @@ All notable changes to this project will be documented in this file. See [standa
   and no authentication; a blank value is treated as absent. Supplied mode
   no longer leaves `{metadata_id}` always empty, and the id stays distinct
   from `{book_id}`, `{asin}`, and `{release_id}`. In provider mode the
-  looked-up id stays authoritative.
+  looked-up id stays authoritative. The public field also breaks exhaustive
+  Rust `SuppliedInput` struct literals: set `metadata_id` or use
+  `..Default::default()`. Existing JSON jobs can omit the field.
 - Optional `book_id` on `input_supplied` (and the `overrides` layer) for
   `--job` runs: the caller's canonical AudiobookDB book id, used as-is and
   never catalog-authenticated, populates the `{book_id}` token in supplied

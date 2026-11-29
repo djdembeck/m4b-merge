@@ -176,7 +176,8 @@ struct Segment {
     text: String,
     /// Whether the segment contains any token.
     has_token: bool,
-    /// Whether any token in the segment produced a non-empty value.
+    /// Whether any token in the segment produced a value that survives
+    /// component sanitization.
     has_value: bool,
 }
 
@@ -187,7 +188,11 @@ impl Segment {
 
     fn push_token(&mut self, value: &str) {
         self.has_token = true;
-        self.has_value |= !value.is_empty();
+        // Judge the contribution after component sanitization: a value that
+        // sanitizes to nothing contributes no segment, even when it was a
+        // non-empty string such as a path separator. The assembled segment is
+        // sanitized again on flush; only the drop decision needs this.
+        self.has_value |= !sanitize_component(value).is_empty();
         self.text.push_str(value);
     }
 
@@ -496,6 +501,23 @@ mod tests {
         assert!(m.metadata_id.is_empty());
         let result = PathResolver::resolve("{author}/{title}/({metadata_id})/{title}", &m).unwrap();
         assert_eq!(result, "The Author/The Book/The Book");
+    }
+
+    #[test]
+    fn separator_only_token_values_drop_their_segment() {
+        // A supplied id made of path separators sanitizes to nothing. Its
+        // decorated segment must drop, not survive as `()`.
+        let mut m = supplied_meta();
+        for value in ["/", "///", "\\"] {
+            m.metadata_id = value.to_string();
+            let result = PathResolver::resolve("{author}/({metadata_id})/{title}", &m).unwrap();
+            assert_eq!(result, "The Author/The Book", "value {value:?} left a segment");
+        }
+        // A value that keeps usable characters after sanitization still
+        // fills the segment.
+        m.metadata_id = "A/B".to_string();
+        let result = PathResolver::resolve("{author}/({metadata_id})/{title}", &m).unwrap();
+        assert_eq!(result, "The Author/(AB)/The Book");
     }
 
     #[test]
