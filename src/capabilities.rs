@@ -168,9 +168,9 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["resolver_version"], RESOLVER_VERSION);
-        // Two resolver tokens exist without a schema change: the version
-        // bump is what tells callers the token set grew.
-        assert_eq!(parsed["resolver_version"], "2");
+        // The resolver version is the compatibility identity callers compare
+        // across runs; bump it whenever a token or substitution rule changes.
+        assert_eq!(parsed["resolver_version"], "3");
         assert_eq!(parsed["default_path_format"], "{author}/{title}");
         // Every token the resolver accepts is advertised, and nothing else.
         let advertised: Vec<String> = parsed["path_tokens"]

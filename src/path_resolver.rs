@@ -9,6 +9,10 @@
 //!   escape the output root.
 //! - Substituted values are sanitized as component data. A value that
 //!   sanitizes to nothing contributes no segment.
+//! - A segment that exists only for its tokens — literal text plus tokens
+//!   that all resolve empty — contributes no segment either, so
+//!   `({metadata_id})` disappears instead of becoming `()`. Literal text in a
+//!   segment that another token fills is kept.
 //! - Unknown tokens are rejected with an actionable diagnostic naming the
 //!   token; there is no silent-ignore path.
 //! - The resolved relative path is the exact same string in preview and in
@@ -22,7 +26,7 @@ use crate::metadata::BookMetadata;
 /// implements. Bump when a token is added, removed, renamed, or a
 /// substitution rule changes; the value appears in the `--capabilities`
 /// output and is meant to be compared by callers across runs.
-pub const RESOLVER_VERSION: &str = "2";
+pub const RESOLVER_VERSION: &str = "3";
 
 /// Default template when a job omits `path_format`.
 pub const DEFAULT_TEMPLATE: &str = "{author}/{title}";
@@ -166,6 +170,39 @@ impl Template {
     }
 }
 
+/// One path component being assembled from literal text and token values.
+#[derive(Debug, Default)]
+struct Segment {
+    text: String,
+    /// Whether the segment contains any token.
+    has_token: bool,
+    /// Whether any token in the segment produced a non-empty value.
+    has_value: bool,
+}
+
+impl Segment {
+    fn push_literal(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    fn push_token(&mut self, value: &str) {
+        self.has_token = true;
+        self.has_value |= !value.is_empty();
+        self.text.push_str(value);
+    }
+
+    /// Emit the segment, unless it only exists for tokens that all resolved
+    /// empty: `({metadata_id})` must not become `()`.
+    fn flush(self, components: &mut Vec<String>) {
+        if self.has_token && !self.has_value {
+            return;
+        }
+        if !self.text.is_empty() {
+            components.push(sanitize_component(&self.text));
+        }
+    }
+}
+
 /// The resolver: parse once, substitute values as component data, join.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PathResolver;
@@ -183,17 +220,12 @@ impl PathResolver {
     /// Only template separators create directories. A token's value joins
     /// the surrounding literal text in the same segment, so the value's own
     /// content (slashes, token spellings, dots) is component data, never
-    /// syntax.
+    /// syntax. A segment whose tokens all resolve empty is dropped whole, so
+    /// literal text wrapped around an empty token never becomes a segment.
     pub fn resolve(template: &str, metadata: &BookMetadata) -> Result<String, PathResolutionError> {
         let parsed = Template::parse(template)?;
         let mut components: Vec<String> = Vec::new();
-        let mut current = String::new();
-        let flush = |components: &mut Vec<String>, current: &mut String| {
-            if !current.is_empty() {
-                components.push(sanitize_component(current));
-                current.clear();
-            }
-        };
+        let mut current = Segment::default();
         for part in &parsed.parts {
             match part {
                 // Only template separators create directories: each `/` in
@@ -201,19 +233,19 @@ impl PathResolver {
                 TemplatePart::Literal(text) => {
                     for (index, segment) in text.split('/').enumerate() {
                         if index > 0 {
-                            flush(&mut components, &mut current);
+                            std::mem::take(&mut current).flush(&mut components);
                         }
-                        current.push_str(segment);
+                        current.push_literal(segment);
                     }
                 }
                 // A token's value substitutes into the segment it appears in;
                 // the value is component data, never syntax.
                 TemplatePart::Token(kind) => {
-                    current.push_str(&token_value(*kind, metadata));
+                    current.push_token(&token_value(*kind, metadata));
                 }
             }
         }
-        flush(&mut components, &mut current);
+        current.flush(&mut components);
         // Empty segments (empty token values, double separators, leading and
         // trailing separators) are stripped, matching the documented
         // legacy behavior.
@@ -406,6 +438,12 @@ mod tests {
         m
     }
 
+    /// Metadata shaped like a supplied job's base: no provider-dependent
+    /// `metadata_id`, no series, no optional ids.
+    fn supplied_meta() -> BookMetadata {
+        BookMetadata::new("", "The Book", "").add_author("The Author")
+    }
+
     #[test]
     fn resolves_full_template_in_order() {
         let m = meta_with_book_id(meta());
@@ -438,10 +476,54 @@ mod tests {
         assert!(m.asin.is_none() && m.release_id.is_none());
         let result = PathResolver::resolve("{author}/{asin}/{release_id}/{title}", &m).unwrap();
         assert_eq!(result, "The Author/The Book");
-        // A missing value contributes no characters, but surrounding literal
-        // text remains: `({release_id})` can produce `()`.
+        // A missing value contributes no characters, but literal text in a
+        // segment another token fills remains: `({release_id})` can produce
+        // `()`.
         let result = PathResolver::resolve("{title} ({release_id})", &m).unwrap();
         assert_eq!(result, "The Book ()");
+        // A segment that exists only for the empty token is dropped whole:
+        // the literal parentheses never become a `()` segment.
+        let result = PathResolver::resolve("{author}/({release_id})/{title}", &m).unwrap();
+        assert_eq!(result, "The Author/The Book");
+        assert!(!result.contains("()"), "empty-token segment survived: {result}");
+    }
+
+    #[test]
+    fn empty_metadata_id_segment_is_dropped_in_supplied_style_metadata() {
+        // Supplied-metadata jobs have no provider-dependent `metadata_id`;
+        // the token's segment disappears instead of becoming `()`.
+        let m = supplied_meta();
+        assert!(m.metadata_id.is_empty());
+        let result = PathResolver::resolve("{author}/{title}/({metadata_id})/{title}", &m).unwrap();
+        assert_eq!(result, "The Author/The Book/The Book");
+    }
+
+    #[test]
+    fn literal_only_segments_survive_an_empty_token() {
+        let m = supplied_meta();
+        assert!(m.book_id.is_empty());
+        // A segment without tokens is user-authored structure, not token
+        // decoration: it stays even when a neighboring token is empty.
+        let result = PathResolver::resolve("Audiobooks/{book_id}/{title}", &m).unwrap();
+        assert_eq!(result, "Audiobooks/The Book");
+        // A literal-only prefix in the token's own segment goes with it.
+        let result = PathResolver::resolve("{author}/Disc {series_position}/{title}", &m).unwrap();
+        assert_eq!(result, "The Author/The Book");
+        let mut positioned = m;
+        positioned.series_position = Some("2".to_string());
+        let result =
+            PathResolver::resolve("{author}/Disc {series_position}/{title}", &positioned).unwrap();
+        assert_eq!(result, "The Author/Disc 2/The Book");
+    }
+
+    #[test]
+    fn an_empty_token_only_template_is_an_empty_path() {
+        let m = supplied_meta();
+        assert!(m.metadata_id.is_empty());
+        assert!(matches!(
+            PathResolver::resolve("({metadata_id})", &m),
+            Err(PathResolutionError::EmptyPath { .. })
+        ));
     }
 
     #[test]

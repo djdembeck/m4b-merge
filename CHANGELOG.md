@@ -123,6 +123,14 @@ All notable changes to this project will be documented in this file. See [standa
   - Retry logic honors the `Retry-After` header on 429s
 
 ### Fixed
+- A job `path_format` segment that exists only for empty tokens no longer
+  becomes a path component: if every token in a segment resolves empty, the
+  literal text around them leaves no segment, so `({metadata_id})` in supplied
+  mode writes no `()` directory. Literal text in a segment that another token
+  fills stays, and a segment with no tokens is unchanged. This is a
+  substitution-rule change, so `resolver_version` moves to `"3"`;
+  `schema_version` stays 1 and the legacy `-p`/`--path-format` path is
+  unchanged.
 - A `--job` that writes the title while preserving the subtitle no longer
   fails on files whose `©alb` is a decorated form of the title, for example
   `"Title (Unabridged)"` or a series-bracketed album. The decorated-base

@@ -267,7 +267,7 @@ every setup and run-level failure of a machine-accepted invocation
 (`--machine --job` without `--dry-run`) emits a `failed` document:
 
 ```json
-{ "schema_version": 1, "resolver_version": "2",
+{ "schema_version": 1, "resolver_version": "3",
   "status": "succeeded | partial_failure | failed",
   "groups": [{ "group": "job", "outcome": "succeeded", "input_files": ["track1.m4b"],
     "artifacts": [ { "relative_path": "Author/Title.m4b", "kind": "audio", "exists": true },
@@ -398,14 +398,18 @@ does not substitute them (an unmatched placeholder is left as literal text by
 the legacy path). All other tokens are shared by both conventions.
 
 A token whose value is missing or empty does not contribute a path segment
-(empty segments are stripped). The only exceptions are `{author}`,
-`{authors}`, `{narrator}`, and `{narrators}`, which substitute `Unknown` when
-no person is known. Unknown tokens in a job `path_format` are rejected with
-an actionable diagnostic (the token, its position, and the supported list)
-before any file is touched. A job `path_format` that resolves to no
-components at all (for example `{subtitle}` on a book with no subtitle) fails
-the group with an `EmptyPath` error before any file is touched; the legacy CLI
-path has no such case because it falls back to `output.m4b`.
+(empty segments are stripped). A segment that exists only for its tokens is
+dropped as well. If every token in a segment resolves empty, the literal text
+around them leaves no segment either, so `({metadata_id})` does not become
+`()`. Literal text in a segment that another token fills stays. The only
+exceptions are `{author}`, `{authors}`, `{narrator}`, and `{narrators}`, which
+substitute `Unknown` when no person is known. Unknown tokens in a job
+`path_format` are rejected with an actionable diagnostic (the token, its
+position, and the supported list) before any file is touched. A job
+`path_format` that resolves to no components at all (for example `{subtitle}`
+on a book with no subtitle) fails the group with an `EmptyPath` error before
+any file is touched; the legacy CLI path has no such case because it falls
+back to `output.m4b`.
 
 **Default:** `{author}/{title}`
 
