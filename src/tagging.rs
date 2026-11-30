@@ -1637,8 +1637,10 @@ impl Tagger {
                 // The pinned descriptor's own procfs entry is the
                 // prerequisite. A directory that can be statted but is
                 // masked or empty has no entry, so the cover-specific
-                // failure would misdiagnose procfs.
-                if std::fs::metadata(&proc_path).is_err() {
+                // failure would misdiagnose procfs. `symlink_metadata`
+                // checks the entry without following it to the cover,
+                // whose stat may itself be denied by policy.
+                if std::fs::symlink_metadata(&proc_path).is_err() {
                     return Err(Self::procfs_required_error(cover_path));
                 }
                 return Err(TaggingError::CoverDownload(format!(
@@ -1845,8 +1847,10 @@ impl Tagger {
                 // The pinned descriptor's own procfs entry is the
                 // prerequisite. A directory that can be statted but is
                 // masked or empty has no entry, so the cover-specific
-                // failure would misdiagnose procfs.
-                if std::fs::metadata(&proc_path).is_err() {
+                // failure would misdiagnose procfs. `symlink_metadata`
+                // checks the entry without following it to the cover,
+                // whose stat may itself be denied by policy.
+                if std::fs::symlink_metadata(&proc_path).is_err() {
                     return Err(Self::procfs_required_error(cover_path));
                 }
                 return Err(TaggingError::CoverDownload(format!(
