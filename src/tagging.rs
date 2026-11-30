@@ -1177,19 +1177,19 @@ impl Tagger {
     /// a seccomp profile refuses it, a per-component `openat` walk beneath
     /// the root descriptor enforces the same symlink and `..` refusals,
     /// pins the final entry, and checks its location through `/proc/self/fd`
-    /// before opening it for reading. Both Linux paths reopen the verified
-    /// descriptor through `/proc/self/fd`, so local covers require an
-    /// accessible procfs there. That walk is not atomic: a directory renamed
-    /// and restored before the check is not detected, so it fails closed
-    /// unless every directory whose entries it resolves is owned by the
-    /// effective user or root and writable only by them. Other Unix targets
-    /// use one `openat` with `O_NOFOLLOW` on the final component, whose
-    /// residual exposure to symlinked intermediate components is closed by
-    /// verifying the opened descriptor's canonical location stays under the
-    /// root, see `fd_canonical`. A path swap, symlink install, FIFO, device
-    /// node, or non-regular file between validation and the read is a
-    /// diagnosed refusal, never attacker-chosen bytes and never a blocking
-    /// open.
+    /// before opening it for reading. The compatibility walk reopens the
+    /// verified descriptor through `/proc/self/fd`, so it requires an
+    /// accessible procfs; the `openat2` path returns its readable descriptor
+    /// directly. That walk is not atomic: a directory renamed and restored
+    /// before the check is not detected, so it fails closed unless every
+    /// directory whose entries it resolves is owned by the effective user
+    /// or root and writable only by them. Other Unix targets use one
+    /// `openat` with `O_NOFOLLOW` on the final component, whose residual
+    /// exposure to symlinked intermediate components is closed by verifying
+    /// the opened descriptor's canonical location stays under the root, see
+    /// `fd_canonical`. A path swap, symlink install, FIFO, device node, or
+    /// non-regular file between validation and the read is a diagnosed
+    /// refusal, never attacker-chosen bytes and never a blocking open.
     pub fn embed_cover_local<P: AsRef<Path>, A: AsRef<Path>>(
         &self,
         file_path: P,
@@ -1424,11 +1424,12 @@ impl Tagger {
             // The syscall is atomic: there is no window between validation
             // and the open.
             match Self::open_cover_beneath(root_fd.as_raw_fd(), relative) {
-                Ok(pinned) => {
+                Ok(file) => {
                     drop(root_fd);
-                    // `O_PATH` pins the entry without opening a device or
-                    // FIFO; only a regular file is reopened for reading.
-                    let meta = pinned.metadata().map_err(|e| {
+                    // v2.3.1 behavior: use the readable descriptor the
+                    // syscall returned, after requiring it to name a
+                    // regular file. This path does not touch procfs.
+                    let meta = file.metadata().map_err(|e| {
                         TaggingError::CoverDownload(format!(
                             "Failed to stat local cover {}: {e}",
                             cover_path.display()
@@ -1440,7 +1441,7 @@ impl Tagger {
                             cover_path.display()
                         )));
                     }
-                    Self::reopen_regular_cover(cover_path, &pinned, &meta)
+                    Ok(file)
                 }
                 Err(error) => match error.raw_os_error() {
                     // `openat2` unavailable (pre-5.6 kernel) or refused by a
@@ -1555,9 +1556,10 @@ impl Tagger {
         // SAFETY: open_how is a plain-struct syscall argument; zeroed
         // initialization is the kernel-documented form.
         let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-        // `O_PATH` pins the entry without invoking a device or FIFO open;
-        // the caller checks the type and reopens a regular file for reading.
-        how.flags = libc::O_PATH as u64 | libc::O_CLOEXEC as u64;
+        // The syscall returns the readable descriptor, as in v2.3.1; the
+        // caller checks that it names a regular file before any byte is
+        // read. `O_NONBLOCK` keeps a FIFO from blocking the open.
+        how.flags = libc::O_RDONLY as u64 | libc::O_CLOEXEC as u64 | libc::O_NONBLOCK as u64;
         how.mode = 0;
         how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
         // SAFETY: SYS_openat2 takes (dirfd, path, how, size); root_fd is a
@@ -1618,10 +1620,10 @@ impl Tagger {
     }
 
     /// Reopen a pinned (`O_PATH`) descriptor for reading through procfs and
-    /// require the readable descriptor to name the same inode. The caller
-    /// has already established the type and, for the compatibility walk,
-    /// the location, so the read-only open happens only for a verified
-    /// regular file.
+    /// require the readable descriptor to name the same inode. Used by the
+    /// compatibility walk after it established the entry's type and
+    /// location, so the read-only open happens only for a verified regular
+    /// file.
     #[cfg(target_os = "linux")]
     fn reopen_regular_cover(
         cover_path: &Path,
@@ -4922,12 +4924,12 @@ mod tests {
         assert_eq!(tag.album(), Some("New Title"));
     }
 
-    /// Run `f` on a thread whose `openat2` syscall returns `ENOSYS`, the way
-    /// a pre-5.6 Linux kernel (or a seccomp profile that refuses the syscall)
-    /// behaves. The filter is thread-local and the thread exits with the
-    /// closure, so it cannot leak into other tests.
+    /// Run `f` on a thread whose `openat2` syscall fails with `errno`, the
+    /// way a pre-5.6 kernel (`ENOSYS`) or a seccomp profile that refuses the
+    /// syscall (`EPERM`) behaves. The filter is thread-local and the thread
+    /// exits with the closure, so it cannot leak into other tests.
     #[cfg(target_os = "linux")]
-    fn with_openat2_enosys<T, F>(f: F) -> T
+    fn with_openat2_errno<T, F>(errno: i32, f: F) -> T
     where
         T: Send,
         F: FnOnce() -> T + Send,
@@ -4935,7 +4937,7 @@ mod tests {
         std::thread::scope(|scope| {
             scope
                 .spawn(move || {
-                    // BPF: load the syscall number; return ENOSYS when it is
+                    // BPF: load the syscall number; return `errno` when it is
                     // `openat2`, allow everything else.
                     const BPF_LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
                     const BPF_JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
@@ -4955,7 +4957,7 @@ mod tests {
                             code: BPF_RET_K,
                             jt: 0,
                             jf: 0,
-                            k: SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+                            k: SECCOMP_RET_ERRNO | errno as u32,
                         },
                         libc::sock_filter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
                     ];
@@ -4982,6 +4984,16 @@ mod tests {
                 .join()
                 .unwrap()
         })
+    }
+
+    /// `with_openat2_errno` for the pre-5.6 `ENOSYS` case.
+    #[cfg(target_os = "linux")]
+    fn with_openat2_enosys<T, F>(f: F) -> T
+    where
+        T: Send,
+        F: FnOnce() -> T + Send,
+    {
+        with_openat2_errno(libc::ENOSYS, f)
     }
 
     #[test]
@@ -5015,8 +5027,8 @@ mod tests {
             .unwrap();
         assert_eq!(data, b"cover-bytes");
 
-        // The primary path (openat2 when the host provides it) pins the
-        // entry and reopens the same inode for reading.
+        // The primary path (openat2 when the host provides it) returns the
+        // readable descriptor directly and does not use procfs.
         let mut primary = Vec::new();
         Tagger::open_cover_in_root(
             &root.join("cover.png"),
@@ -5027,6 +5039,66 @@ mod tests {
         .read_to_end(&mut primary)
         .unwrap();
         assert_eq!(primary, b"cover-bytes");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn local_cover_opens_when_openat2_returns_eperm() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A seccomp profile that refuses `openat2` with EPERM must dispatch
+        // to the compatibility walk, like the pre-5.6 ENOSYS case.
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("assets");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("cover.png"), b"cover-bytes").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+
+        let opened = with_openat2_errno(libc::EPERM, || {
+            Tagger::open_cover_in_root(
+                &root.join("cover.png"),
+                Path::new("cover.png"),
+                &canonical_root,
+            )
+        });
+        let mut data = Vec::new();
+        opened
+            .expect("EPERM must dispatch to the compatibility walk")
+            .read_to_end(&mut data)
+            .unwrap();
+        assert_eq!(data, b"cover-bytes");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn local_cover_opens_through_openat2() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+
+        // The primary path must open the cover without procfs. Skip hosts
+        // where `openat2` itself is unavailable.
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("assets");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("cover.png"), b"cover-bytes").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+        let root_file = std::fs::File::open(&canonical_root).unwrap();
+        if Tagger::open_cover_beneath(root_file.as_raw_fd(), Path::new("cover.png")).is_err() {
+            eprintln!("openat2 unavailable on this host; skipping the primary-path test");
+            return;
+        }
+        let mut data = Vec::new();
+        Tagger::open_cover_in_root(
+            &root.join("cover.png"),
+            Path::new("cover.png"),
+            &canonical_root,
+        )
+        .unwrap()
+        .read_to_end(&mut data)
+        .unwrap();
+        assert_eq!(data, b"cover-bytes");
     }
 
     #[test]

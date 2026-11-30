@@ -139,15 +139,16 @@ All notable changes to this project will be documented in this file. See [standa
   RESOLVE_NO_SYMLINKS` refusals, resolves `..` through the kernel so its
   search-permission check applies, pins the final entry with `O_PATH`, and
   checks its location through `/proc/self/fd` before opening it for
-  reading. Both Linux paths reopen the verified descriptor through
-  `/proc/self/fd`, so local covers require an accessible procfs; a chroot
-  or container that hides or masks it fails with a diagnostic that says
-  so. The walk fails closed unless every directory whose entries it
-  resolves is owned by the effective user or root and writable only by
-  them: a directory renamed out of the root and restored before that check
-  is not detected, so another principal must not be able to rename the
-  tree. Ancestors above the asset root are not checked because the root is
-  pinned by descriptor. `openat2` remains the first choice.
+  reading. The compatibility walk reopens the verified descriptor through
+  `/proc/self/fd`, so it requires an accessible procfs; a chroot or
+  container that hides or masks it fails with a diagnostic that says so.
+  The `openat2` path returns its readable descriptor directly. The walk
+  fails closed unless every directory whose entries it resolves is owned
+  by the effective user or root and writable only by them: a directory
+  renamed out of the root and restored before that check is not detected,
+  so another principal must not be able to rename the tree. Ancestors
+  above the asset root are not checked because the root is pinned by
+  descriptor. `openat2` remains the first choice.
 - A job `path_format` segment that exists only for empty tokens no longer
   becomes a path component: if every token in a segment resolves empty, the
   literal text around them leaves no segment, so `({metadata_id})` in supplied
