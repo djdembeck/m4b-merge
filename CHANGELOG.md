@@ -131,6 +131,15 @@ All notable changes to this project will be documented in this file. See [standa
   - Retry logic honors the `Retry-After` header on 429s
 
 ### Fixed
+- Local cover embedding now works on Linux kernels without the `openat2` syscall
+  (pre-5.6, for example Synology DSM 7 on 4.4) and where a seccomp profile
+  refuses it with `EPERM`. When `openat2` fails with `ENOSYS` or `EPERM`, the
+  cover is opened by a component walk beneath the asset root that refuses
+  symlinks at every level, `..` above the root, and non-regular files. It is
+  not identical to `RESOLVE_BENEATH`: a walked directory renamed out of the
+  asset root mid-walk is refused only best-effort, by comparing the opened
+  file's `/proc/self/fd` link with its expected location. The fallback
+  requires `/proc`.
 - A job `path_format` segment that exists only for empty tokens no longer
   becomes a path component: if every token in a segment resolves empty, the
   literal text around them leaves no segment, so `({metadata_id})` in supplied
