@@ -754,7 +754,7 @@ dependencies = [
 [[package]]
 name = "mp4ameta"
 version = "0.13.0"
-source = "git+https://github.com/djdembeck/mp4ameta?rev=f0a86397c8f6b82fc72c850761b32760a3b17491#f0a86397c8f6b82fc72c850761b32760a3b17491"
+source = "git+https://github.com/thack501/mp4ameta?rev=024e9c748c534ab9468ede9f741c8f575902279b#024e9c748c534ab9468ede9f741c8f575902279b"
 
 [[package]]
 name = "natord"
