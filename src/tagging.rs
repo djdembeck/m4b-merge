@@ -1177,16 +1177,19 @@ impl Tagger {
     /// a seccomp profile refuses it, a per-component `openat` walk beneath
     /// the root descriptor enforces the same symlink and `..` refusals,
     /// pins the final entry, and checks its location through `/proc/self/fd`
-    /// before opening it for reading. That walk is not atomic: a directory
-    /// renamed and restored before the check is not detected, so it fails
-    /// closed unless every directory whose entries it resolves is writable
-    /// only by its owner and root. Other Unix targets use one `openat` with
-    /// `O_NOFOLLOW` on the final component, whose residual exposure to
-    /// symlinked intermediate components is closed by verifying the opened
-    /// descriptor's canonical location stays under the root, see
-    /// `fd_canonical`. A path swap, symlink install, FIFO, device node, or
-    /// non-regular file between validation and the read is a diagnosed
-    /// refusal, never attacker-chosen bytes and never a blocking open.
+    /// before opening it for reading. Both Linux paths reopen the verified
+    /// descriptor through `/proc/self/fd`, so local covers require an
+    /// accessible procfs there. That walk is not atomic: a directory renamed
+    /// and restored before the check is not detected, so it fails closed
+    /// unless every directory whose entries it resolves is owned by the
+    /// effective user or root and writable only by them. Other Unix targets
+    /// use one `openat` with `O_NOFOLLOW` on the final component, whose
+    /// residual exposure to symlinked intermediate components is closed by
+    /// verifying the opened descriptor's canonical location stays under the
+    /// root, see `fd_canonical`. A path swap, symlink install, FIFO, device
+    /// node, or non-regular file between validation and the read is a
+    /// diagnosed refusal, never attacker-chosen bytes and never a blocking
+    /// open.
     pub fn embed_cover_local<P: AsRef<Path>, A: AsRef<Path>>(
         &self,
         file_path: P,
@@ -1600,6 +1603,18 @@ impl Tagger {
         }
     }
 
+    /// Diagnostic for a missing or inaccessible procfs. Linux local covers
+    /// reopen a verified `O_PATH` descriptor through `/proc/self/fd` so the
+    /// read cannot be redirected to a different entry.
+    #[cfg(target_os = "linux")]
+    fn procfs_required_error(cover_path: &Path) -> TaggingError {
+        TaggingError::CoverDownload(format!(
+            "Local cover validation requires an accessible /proc/self/fd to reopen the verified \
+             descriptor for {}; mount procfs at /proc or run outside a chroot that hides it",
+            cover_path.display()
+        ))
+    }
+
     /// Reopen a pinned (`O_PATH`) descriptor for reading through procfs and
     /// require the readable descriptor to name the same inode. The caller
     /// has already established the type and, for the compatibility walk,
@@ -1614,12 +1629,18 @@ impl Tagger {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::MetadataExt;
         let proc_path = format!("/proc/self/fd/{}", pinned.as_raw_fd());
-        let readable = std::fs::File::open(&proc_path).map_err(|e| {
-            TaggingError::CoverDownload(format!(
-                "Local cover {} could not be opened for reading after verification: {e}",
-                cover_path.display()
-            ))
-        })?;
+        let readable = match std::fs::File::open(&proc_path) {
+            Ok(file) => file,
+            Err(e) => {
+                if std::fs::metadata("/proc/self/fd").is_err() {
+                    return Err(Self::procfs_required_error(cover_path));
+                }
+                return Err(TaggingError::CoverDownload(format!(
+                    "Local cover {} could not be opened for reading after verification: {e}",
+                    cover_path.display()
+                )));
+            }
+        };
         let read_meta = readable.metadata().map_err(|e| {
             TaggingError::CoverDownload(format!(
                 "Failed to stat local cover {}: {e}",
@@ -1638,22 +1659,30 @@ impl Tagger {
 
     /// The compatibility walk's containment proof assumes the tree cannot be
     /// renamed under it. Fail closed unless a directory whose entries the
-    /// walk resolves is writable only by its owner and root. Ancestors above
-    /// the asset root are not checked: the root is pinned by descriptor, so
-    /// renaming an ancestor cannot redirect resolution beneath it.
+    /// walk resolves is owned by the effective user or root and writable only
+    /// by its owner and root. Ancestors above the asset root are not checked:
+    /// the root is pinned by descriptor, so renaming an ancestor cannot
+    /// redirect resolution beneath it.
     #[cfg(target_os = "linux")]
     fn require_rename_stable(dir: &std::fs::File, expected: &Path) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
-        let mode = dir
-            .metadata()
-            .map_err(|e| {
-                TaggingError::CoverDownload(format!(
-                    "Failed to stat local cover directory {}: {e}",
-                    expected.display()
-                ))
-            })?
-            .mode();
-        if mode & 0o022 != 0 {
+        let meta = dir.metadata().map_err(|e| {
+            TaggingError::CoverDownload(format!(
+                "Failed to stat local cover directory {}: {e}",
+                expected.display()
+            ))
+        })?;
+        // SAFETY: `geteuid` has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != 0 && meta.uid() != euid {
+            return Err(TaggingError::CoverDownload(format!(
+                "Local cover validation on kernels without openat2 requires a rename-stable \
+                 asset tree: {} is owned by uid {}, not the effective user ({euid}) or root",
+                expected.display(),
+                meta.uid()
+            )));
+        }
+        if meta.mode() & 0o022 != 0 {
             return Err(TaggingError::CoverDownload(format!(
                 "Local cover validation on kernels without openat2 requires a rename-stable \
                  asset tree: {} is writable by group or others",
@@ -1678,10 +1707,11 @@ impl Tagger {
     /// The walk is not atomic: a directory renamed out of the root and
     /// restored before the `/proc` check is not detected. It therefore
     /// fails closed unless every directory whose entries it resolves is
-    /// writable only by its owner and root, so another local principal
-    /// cannot rename the tree under it. Ancestors above the asset root are
-    /// not checked, because the root is pinned by descriptor. `openat2`
-    /// remains the first choice and provides the atomic guarantee.
+    /// owned by the effective user or root and writable only by them, so
+    /// another local principal cannot rename the tree under it. Ancestors
+    /// above the asset root are not checked, because the root is pinned by
+    /// descriptor. `openat2` remains the first choice and provides the
+    /// atomic guarantee.
     #[cfg(target_os = "linux")]
     fn open_cover_walk(
         cover_path: &Path,
@@ -1803,12 +1833,18 @@ impl Tagger {
         // here; a rename restored before the check cannot, which is why this
         // mode requires a rename-stable tree.
         let proc_path = format!("/proc/self/fd/{}", pinned.as_raw_fd());
-        let resolved = std::fs::read_link(&proc_path).map_err(|e| {
-            TaggingError::CoverDownload(format!(
-                "Local cover {} could not be verified after opening: {e}",
-                cover_path.display()
-            ))
-        })?;
+        let resolved = match std::fs::read_link(&proc_path) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                if std::fs::metadata("/proc/self/fd").is_err() {
+                    return Err(Self::procfs_required_error(cover_path));
+                }
+                return Err(TaggingError::CoverDownload(format!(
+                    "Local cover {} could not be verified after opening: {e}",
+                    cover_path.display()
+                )));
+            }
+        };
         if resolved != expected {
             return Err(TaggingError::CoverDownload(format!(
                 "Local cover {} could not be verified after opening: descriptor resolves to {}, \
