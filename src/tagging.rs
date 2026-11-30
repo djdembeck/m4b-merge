@@ -1603,14 +1603,16 @@ impl Tagger {
         }
     }
 
-    /// Diagnostic for a missing or inaccessible procfs. Linux local covers
-    /// reopen a verified `O_PATH` descriptor through `/proc/self/fd` so the
-    /// read cannot be redirected to a different entry.
+    /// Diagnostic for a procfs that is missing, masked, or not searchable.
+    /// Linux local covers reopen a verified `O_PATH` descriptor through
+    /// `/proc/self/fd`, so the pinned descriptor's own procfs entry must
+    /// exist.
     #[cfg(target_os = "linux")]
     fn procfs_required_error(cover_path: &Path) -> TaggingError {
         TaggingError::CoverDownload(format!(
-            "Local cover validation requires an accessible /proc/self/fd to reopen the verified \
-             descriptor for {}; mount procfs at /proc or run outside a chroot that hides it",
+            "Local cover validation requires an accessible /proc/self/fd entry for the verified \
+             descriptor of {}; procfs is missing, masked, or not searchable. Mount procfs at \
+             /proc or run outside a chroot that hides it",
             cover_path.display()
         ))
     }
@@ -1632,7 +1634,11 @@ impl Tagger {
         let readable = match std::fs::File::open(&proc_path) {
             Ok(file) => file,
             Err(e) => {
-                if std::fs::metadata("/proc/self/fd").is_err() {
+                // The pinned descriptor's own procfs entry is the
+                // prerequisite. A directory that can be statted but is
+                // masked or empty has no entry, so the cover-specific
+                // failure would misdiagnose procfs.
+                if std::fs::metadata(&proc_path).is_err() {
                     return Err(Self::procfs_required_error(cover_path));
                 }
                 return Err(TaggingError::CoverDownload(format!(
@@ -1836,7 +1842,11 @@ impl Tagger {
         let resolved = match std::fs::read_link(&proc_path) {
             Ok(resolved) => resolved,
             Err(e) => {
-                if std::fs::metadata("/proc/self/fd").is_err() {
+                // The pinned descriptor's own procfs entry is the
+                // prerequisite. A directory that can be statted but is
+                // masked or empty has no entry, so the cover-specific
+                // failure would misdiagnose procfs.
+                if std::fs::metadata(&proc_path).is_err() {
                     return Err(Self::procfs_required_error(cover_path));
                 }
                 return Err(TaggingError::CoverDownload(format!(
