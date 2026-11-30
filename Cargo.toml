@@ -33,11 +33,14 @@ httpdate = "=1.0.3"
 [dev-dependencies]
 tracing-test = "0.2"
 
-# mp4ameta 0.13.0 writes a chapter track's sample table in the movie timescale
-# while leaving the track's own media timescale untouched, so every write
-# rescales chapter times. Pin the upstream fix (PR Saecki/rust-mp4ameta#43) by
-# full commit SHA. Note: cargo audit does not match git-sourced packages, so
-# this patch stops advisory coverage for mp4ameta; replace it with a released
-# version as soon as one contains the fix.
+# mp4ameta 0.13.0 has two chapter-track write defects: its sample table uses
+# the movie timescale while the track's own media timescale stays untouched, so
+# every write rescales chapter times (PR Saecki/rust-mp4ameta#43); and it applies
+# chapter-track mdat length changes to the last top-level mdat, which corrupts
+# files that carry a second, empty trailing mdat (PR Saecki/rust-mp4ameta#44).
+# Pin djdembeck/mp4ameta's fix/combined-chapter-writes by full commit SHA; it is
+# 0.13.0 with both fixes applied. Note: cargo audit does not match git-sourced
+# packages, so this patch stops advisory coverage for mp4ameta; replace it with
+# a released version as soon as one contains both fixes.
 [patch.crates-io]
-mp4ameta = { git = "https://github.com/djdembeck/mp4ameta", rev = "f0a86397c8f6b82fc72c850761b32760a3b17491" }
+mp4ameta = { git = "https://github.com/djdembeck/mp4ameta", rev = "024e9c748c534ab9468ede9f741c8f575902279b" }
