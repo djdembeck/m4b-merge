@@ -19,6 +19,14 @@ const CHAPTER_TITLE_MAX_BYTES: usize = 255;
 /// The atom stores the entry count in a single byte; larger counts wrap around.
 pub(crate) const CHAPTER_LIST_MAX_CHAPTERS: usize = u8::MAX as usize;
 
+#[cfg(test)]
+thread_local! {
+    /// Counts compatibility-walk descriptor reopens on this thread, so the
+    /// primary-path test can assert that the `openat2` path never reopens
+    /// through procfs.
+    static COVER_REOPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Errors that can occur during tagging operations
 #[derive(Error, Debug)]
 pub enum TaggingError {
@@ -1630,6 +1638,8 @@ impl Tagger {
         pinned: &std::fs::File,
         meta: &std::fs::Metadata,
     ) -> Result<std::fs::File> {
+        #[cfg(test)]
+        COVER_REOPENS.with(|count| count.set(count.get() + 1));
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::MetadataExt;
         let proc_path = format!("/proc/self/fd/{}", pinned.as_raw_fd());
@@ -5076,8 +5086,10 @@ mod tests {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
 
-        // The primary path must open the cover without procfs. Skip hosts
-        // where `openat2` itself is unavailable.
+        // The primary path must read the fixture without reopening the
+        // descriptor through procfs; that reopen is the only procfs step and
+        // follows only the compatibility walk. Skip only when the syscall
+        // itself is unavailable.
         let temp_dir = TempDir::new().unwrap();
         let root = temp_dir.path().join("assets");
         std::fs::create_dir_all(&root).unwrap();
@@ -5085,10 +5097,20 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         let canonical_root = root.canonicalize().unwrap();
         let root_file = std::fs::File::open(&canonical_root).unwrap();
-        if Tagger::open_cover_beneath(root_file.as_raw_fd(), Path::new("cover.png")).is_err() {
-            eprintln!("openat2 unavailable on this host; skipping the primary-path test");
-            return;
+        match Tagger::open_cover_beneath(root_file.as_raw_fd(), Path::new("cover.png")) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(code) if code == libc::ENOSYS || code == libc::EPERM
+                ) =>
+            {
+                eprintln!("openat2 unavailable on this host; skipping the primary-path test");
+                return;
+            }
+            Err(e) => panic!("unexpected openat2 probe error: {e}"),
         }
+        let before = super::COVER_REOPENS.with(|count| count.get());
         let mut data = Vec::new();
         Tagger::open_cover_in_root(
             &root.join("cover.png"),
@@ -5099,6 +5121,11 @@ mod tests {
         .read_to_end(&mut data)
         .unwrap();
         assert_eq!(data, b"cover-bytes");
+        assert_eq!(
+            super::COVER_REOPENS.with(|count| count.get()),
+            before,
+            "the openat2 path must not reopen the descriptor through procfs"
+        );
     }
 
     #[test]
