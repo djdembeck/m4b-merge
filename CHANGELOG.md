@@ -139,10 +139,12 @@ All notable changes to this project will be documented in this file. See [standa
   RESOLVE_NO_SYMLINKS` refusals, resolves `..` through the kernel so its
   search-permission check applies, pins the final entry with `O_PATH`, and
   checks its location through `/proc/self/fd` before opening it for
-  reading. The walk is not atomic: a directory renamed out of the root and
-  restored before that check is not detected, so this mode requires the
-  job-owned asset tree to have no concurrent renames by another principal.
-  `openat2` remains the first choice.
+  reading. The walk fails closed unless every directory whose entries it
+  resolves is writable only by its owner and root: a directory renamed out
+  of the root and restored before that check is not detected, so another
+  principal must not be able to rename the tree. Ancestors above the asset
+  root are not checked because the root is pinned by descriptor. `openat2`
+  remains the first choice.
 - A job `path_format` segment that exists only for empty tokens no longer
   becomes a path component: if every token in a segment resolves empty, the
   literal text around them leaves no segment, so `({metadata_id})` in supplied
