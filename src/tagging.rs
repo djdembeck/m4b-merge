@@ -21,10 +21,10 @@ pub(crate) const CHAPTER_LIST_MAX_CHAPTERS: usize = u8::MAX as usize;
 
 #[cfg(test)]
 thread_local! {
-    /// Counts compatibility-walk descriptor reopens on this thread, so the
-    /// primary-path test can assert that the `openat2` path never reopens
-    /// through procfs.
-    static COVER_REOPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Counts compatibility-walk procfs operations on this thread: the
+    /// descriptor-path lookup and the readable reopen. The primary-path test
+    /// asserts the `openat2` path uses neither.
+    static COVER_PROCFS_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Errors that can occur during tagging operations
@@ -1639,7 +1639,7 @@ impl Tagger {
         meta: &std::fs::Metadata,
     ) -> Result<std::fs::File> {
         #[cfg(test)]
-        COVER_REOPENS.with(|count| count.set(count.get() + 1));
+        COVER_PROCFS_OPS.with(|count| count.set(count.get() + 1));
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::MetadataExt;
         let proc_path = format!("/proc/self/fd/{}", pinned.as_raw_fd());
@@ -1853,6 +1853,8 @@ impl Tagger {
         // here; a rename restored before the check cannot, which is why this
         // mode requires a rename-stable tree.
         let proc_path = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+        #[cfg(test)]
+        COVER_PROCFS_OPS.with(|count| count.set(count.get() + 1));
         let resolved = match std::fs::read_link(&proc_path) {
             Ok(resolved) => resolved,
             Err(e) => {
@@ -5086,10 +5088,10 @@ mod tests {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
 
-        // The primary path must read the fixture without reopening the
-        // descriptor through procfs; that reopen is the only procfs step and
-        // follows only the compatibility walk. Skip only when the syscall
-        // itself is unavailable.
+        // The primary path must read the fixture without any procfs
+        // operation: neither the walk's descriptor-path lookup nor the
+        // readable reopen may run. Both increment `COVER_PROCFS_OPS`. Skip
+        // only when the syscall itself is unavailable.
         let temp_dir = TempDir::new().unwrap();
         let root = temp_dir.path().join("assets");
         std::fs::create_dir_all(&root).unwrap();
@@ -5110,7 +5112,7 @@ mod tests {
             }
             Err(e) => panic!("unexpected openat2 probe error: {e}"),
         }
-        let before = super::COVER_REOPENS.with(|count| count.get());
+        let before = super::COVER_PROCFS_OPS.with(|count| count.get());
         let mut data = Vec::new();
         Tagger::open_cover_in_root(
             &root.join("cover.png"),
@@ -5122,9 +5124,9 @@ mod tests {
         .unwrap();
         assert_eq!(data, b"cover-bytes");
         assert_eq!(
-            super::COVER_REOPENS.with(|count| count.get()),
+            super::COVER_PROCFS_OPS.with(|count| count.get()),
             before,
-            "the openat2 path must not reopen the descriptor through procfs"
+            "the openat2 path must not use procfs"
         );
     }
 
