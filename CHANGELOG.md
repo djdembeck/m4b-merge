@@ -131,6 +131,14 @@ All notable changes to this project will be documented in this file. See [standa
   - Retry logic honors the `Retry-After` header on 429s
 
 ### Fixed
+- Local cover embedding from a `--job` cover `write` path now works on
+  Linux kernels without `openat2` (pre-5.6, for example Synology DSM 7 on
+  kernel 4.4): when the syscall is unavailable or a seccomp profile refuses
+  it, the root-relative open falls back to a per-component
+  `openat(O_NOFOLLOW)` walk that keeps the `RESOLVE_BENEATH |
+  RESOLVE_NO_SYMLINKS` refusals and verifies the opened descriptor through
+  `/proc/self/fd`. A directory renamed mid-walk is caught by that check
+  instead of atomically by the kernel.
 - A job `path_format` segment that exists only for empty tokens no longer
   becomes a path component: if every token in a segment resolves empty, the
   literal text around them leaves no segment, so `({metadata_id})` in supplied
