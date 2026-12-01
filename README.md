@@ -166,6 +166,13 @@ Field semantics:
 
 - `inputs` (required, non-empty) — the audio files to merge.
 - `output_root` (required) — the output directory root; created if missing.
+  Use an application-controlled root owned by the effective user (or root)
+  and not writable by group or others, whose reported ownership and write
+  permissions reflect what the storage actually enforces: on Linux kernels
+  without `openat2` (or where seccomp refuses it), local cover validation
+  walks the path and fails closed based on the ownership and mode bits the
+  filesystem reports, so a tree that another principal can rename is not
+  supported.
 - `path_format` (optional) — output template inside the root; default
   `{author}/{title}` (see Path Format Variables).
 - `source` (optional) — `{"source": "audiobookdb" | "audnexus",
@@ -213,9 +220,10 @@ Field semantics:
   "/absolute/path"}` (local file; the path must lie inside the job's
   `output_root`, which is the only asset area the job owns, and must be at
   most 5 MiB — a path that escapes the root, including via a symlink, is
-  rejected before any read), `{"write_url": "https://…"}` (override, under
-  the existing SSRF guards), `preserve` (a single natively-copyable input
-  file only; keeps the source
+  rejected before any read; the root must be application-controlled and
+  rename-stable, as described under `output_root`), `{"write_url":
+  "https://…"}` (override, under the existing SSRF guards),
+  `preserve` (a single natively-copyable input file only; keeps the source
   M4B's embedded cover without a download), or `clear` (removes the cover).
   A `preserve` cover policy on a multi-file group is rejected; a strict
   preserve promise is only possible with a single natively-copyable input
