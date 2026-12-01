@@ -1441,53 +1441,8 @@ impl Tagger {
             // `..`), and `RESOLVE_NO_SYMLINKS` refuses any symlink at all.
             // The syscall is atomic: there is no window between validation
             // and the open.
-            match Self::open_cover_beneath(root_fd.as_raw_fd(), relative) {
-                Ok(file) => {
-                    drop(root_fd);
-                    // v2.3.1 behavior: use the readable descriptor the
-                    // syscall returned, after requiring it to name a
-                    // regular file. This path does not touch procfs.
-                    let meta = file.metadata().map_err(|e| {
-                        TaggingError::CoverDownload(format!(
-                            "Failed to stat local cover {}: {e}",
-                            cover_path.display()
-                        ))
-                    })?;
-                    if !meta.is_file() {
-                        return Err(TaggingError::CoverDownload(format!(
-                            "Local cover {} is not a regular file",
-                            cover_path.display()
-                        )));
-                    }
-                    Ok(file)
-                }
-                Err(error) => match error.raw_os_error() {
-                    // `openat2` unavailable (pre-5.6 kernel) or refused by a
-                    // seccomp profile: use the compatibility walk, which is
-                    // not atomic (see its rustdoc).
-                    Some(code) if code == libc::ENOSYS || code == libc::EPERM => {
-                        warn!(
-                            "openat2 is unavailable; using the non-atomic local cover \
-                             compatibility walk for {}",
-                            cover_path.display()
-                        );
-                        Self::open_cover_walk(cover_path, relative, asset_root, root_fd)
-                    }
-                    // The syscall exists but rejected this `open_how`: an
-                    // environment limit, not a path escape.
-                    Some(code) if code == libc::EINVAL => {
-                        Err(TaggingError::CoverDownload(format!(
-                            "Local cover validation needs the openat2 syscall, which this \
-                             environment rejected ({error}); run on a Linux kernel 5.6 \
-                             or newer, or drop the local cover from the job"
-                        )))
-                    }
-                    // Missing entries and permission failures are content
-                    // problems; a symlink or `BENEATH` violation is an
-                    // escape.
-                    _ => Err(Self::openat2_cover_error(cover_path, &error)),
-                },
-            }
+            let beneath = Self::open_cover_beneath(root_fd.as_raw_fd(), relative);
+            Self::open_cover_from_beneath(beneath, cover_path, relative, asset_root, root_fd)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1597,6 +1552,68 @@ impl Tagger {
         }
         // SAFETY: a non-negative `openat2` result is an owned descriptor.
         Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    /// Apply the `openat2` outcome for the local cover. `ENOSYS` (pre-5.6
+    /// kernel) and `EPERM` (a seccomp profile that refuses the syscall)
+    /// dispatch to the compatibility walk; `EINVAL` names an environment
+    /// that rejected the `open_how`; every other errno maps through
+    /// [`Self::openat2_cover_error`]. Split from the syscall so the dispatch
+    /// is testable with synthetic errno values on hosts where the real
+    /// seccomp filter needed for the end-to-end test cannot be installed.
+    #[cfg(target_os = "linux")]
+    fn open_cover_from_beneath(
+        beneath: std::io::Result<std::fs::File>,
+        cover_path: &Path,
+        relative: &Path,
+        asset_root: &Path,
+        root_fd: std::fs::File,
+    ) -> Result<std::fs::File> {
+        match beneath {
+            Ok(file) => {
+                drop(root_fd);
+                // v2.3.1 behavior: use the readable descriptor the
+                // syscall returned, after requiring it to name a
+                // regular file. This path does not touch procfs.
+                let meta = file.metadata().map_err(|e| {
+                    TaggingError::CoverDownload(format!(
+                        "Failed to stat local cover {}: {e}",
+                        cover_path.display()
+                    ))
+                })?;
+                if !meta.is_file() {
+                    return Err(TaggingError::CoverDownload(format!(
+                        "Local cover {} is not a regular file",
+                        cover_path.display()
+                    )));
+                }
+                Ok(file)
+            }
+            Err(error) => match error.raw_os_error() {
+                // `openat2` unavailable (pre-5.6 kernel) or refused by a
+                // seccomp profile: use the compatibility walk, which is
+                // not atomic (see its rustdoc).
+                Some(code) if code == libc::ENOSYS || code == libc::EPERM => {
+                    warn!(
+                        "openat2 is unavailable; using the non-atomic local cover \
+                         compatibility walk for {}",
+                        cover_path.display()
+                    );
+                    Self::open_cover_walk(cover_path, relative, asset_root, root_fd)
+                }
+                // The syscall exists but rejected this `open_how`: an
+                // environment limit, not a path escape.
+                Some(code) if code == libc::EINVAL => Err(TaggingError::CoverDownload(format!(
+                    "Local cover validation needs the openat2 syscall, which this \
+                         environment rejected ({error}); run on a Linux kernel 5.6 \
+                         or newer, or drop the local cover from the job"
+                ))),
+                // Missing entries and permission failures are content
+                // problems; a symlink or `BENEATH` violation is an
+                // escape.
+                _ => Err(Self::openat2_cover_error(cover_path, &error)),
+            },
+        }
     }
 
     /// Map an `openat2` errno for both the syscall path and the parity tests:
@@ -5009,8 +5026,13 @@ mod tests {
     /// way a pre-5.6 kernel (`ENOSYS`) or a seccomp profile that refuses the
     /// syscall (`EPERM`) behaves. The filter is thread-local and the thread
     /// exits with the closure, so it cannot leak into other tests.
+    ///
+    /// Returns `None` when this host refuses to install the filter (some
+    /// sandboxes deny `PR_SET_SECCOMP` or lack filter support). Callers then
+    /// skip the real-filter coverage; the synthetic dispatch test covers the
+    /// same decision without a filter.
     #[cfg(target_os = "linux")]
-    fn with_openat2_errno<T, F>(errno: i32, f: F) -> T
+    fn with_openat2_errno<T, F>(errno: i32, f: F) -> Option<T>
     where
         T: Send,
         F: FnOnce() -> T + Send,
@@ -5049,18 +5071,22 @@ mod tests {
                     // SAFETY: `prctl` with kernel-defined option values; the
                     // filter and program outlive both calls, and the filter
                     // is installed on this thread only.
-                    unsafe {
-                        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-                        assert_eq!(
-                            libc::prctl(
+                    let installed = unsafe {
+                        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                            && libc::prctl(
                                 libc::PR_SET_SECCOMP,
                                 SECCOMP_MODE_FILTER,
                                 &prog as *const libc::sock_fprog,
-                            ),
-                            0
+                            ) == 0
+                    };
+                    if !installed {
+                        eprintln!(
+                            "host refuses the seccomp filter ({}); skipping real-filter coverage",
+                            std::io::Error::last_os_error()
                         );
+                        return None;
                     }
-                    f()
+                    Some(f())
                 })
                 .join()
                 .unwrap()
@@ -5069,7 +5095,7 @@ mod tests {
 
     /// `with_openat2_errno` for the pre-5.6 `ENOSYS` case.
     #[cfg(target_os = "linux")]
-    fn with_openat2_enosys<T, F>(f: F) -> T
+    fn with_openat2_enosys<T, F>(f: F) -> Option<T>
     where
         T: Send,
         F: FnOnce() -> T + Send,
@@ -5094,13 +5120,18 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         let canonical_root = root.canonicalize().unwrap();
 
-        let opened = with_openat2_enosys(|| {
+        let Some(opened) = with_openat2_enosys(|| {
             Tagger::open_cover_in_root(
                 &root.join("cover.png"),
                 Path::new("cover.png"),
                 &canonical_root,
             )
-        });
+        }) else {
+            eprintln!(
+                "host cannot install the seccomp filter; skipping the ENOSYS end-to-end test"
+            );
+            return;
+        };
         let mut data = Vec::new();
         opened
             .expect("a local cover must open when openat2 is unavailable")
@@ -5136,19 +5167,103 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         let canonical_root = root.canonicalize().unwrap();
 
-        let opened = with_openat2_errno(libc::EPERM, || {
+        let Some(opened) = with_openat2_errno(libc::EPERM, || {
             Tagger::open_cover_in_root(
                 &root.join("cover.png"),
                 Path::new("cover.png"),
                 &canonical_root,
             )
-        });
+        }) else {
+            eprintln!("host cannot install the seccomp filter; skipping the EPERM end-to-end test");
+            return;
+        };
         let mut data = Vec::new();
         opened
             .expect("EPERM must dispatch to the compatibility walk")
             .read_to_end(&mut data)
             .unwrap();
         assert_eq!(data, b"cover-bytes");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn local_cover_dispatch_handles_synthetic_openat2_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The dispatch decision between the `openat2` path and the
+        // compatibility walk is driven by synthetic `io::Error`s here, so it
+        // is covered on hosts that cannot install the seccomp filter the
+        // end-to-end tests need. `Ok`/errno parity with the real syscall is
+        // `local_cover_open_fallback_matches_openat2`'s job.
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("assets");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("cover.png"), b"cover-bytes").unwrap();
+        // The compatibility walk fails closed on a group/other-writable
+        // tree; pin the mode so the host umask cannot change the outcome.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+        let cover_path = root.join("cover.png");
+        let dispatch = |beneath: std::io::Result<std::fs::File>| {
+            Tagger::open_cover_from_beneath(
+                beneath,
+                &cover_path,
+                Path::new("cover.png"),
+                &canonical_root,
+                std::fs::File::open(&canonical_root).unwrap(),
+            )
+        };
+
+        // `ENOSYS` (pre-5.6 kernel) and `EPERM` (seccomp) must each dispatch
+        // to the walk and still produce a readable cover.
+        for errno in [libc::ENOSYS, libc::EPERM] {
+            let mut data = Vec::new();
+            dispatch(Err(std::io::Error::from_raw_os_error(errno)))
+                .unwrap_or_else(|e| panic!("errno {errno} must fall back to the walk: {e}"))
+                .read_to_end(&mut data)
+                .unwrap();
+            assert_eq!(data, b"cover-bytes", "errno {errno} fallback content");
+        }
+
+        // `EINVAL` is an environment that rejected the `open_how`, not an
+        // unavailable syscall: it must be diagnosed, never dispatched.
+        match dispatch(Err(std::io::Error::from_raw_os_error(libc::EINVAL))) {
+            Err(TaggingError::CoverDownload(message)) => assert!(
+                message.contains("needs the openat2 syscall"),
+                "the refusal must name the syscall requirement, got {message}"
+            ),
+            other => panic!("EINVAL must be a diagnosed environment error, got {other:?}"),
+        }
+
+        // Missing entries and permission failures are cover-content errors.
+        for errno in [libc::ENOENT, libc::EACCES] {
+            match dispatch(Err(std::io::Error::from_raw_os_error(errno))) {
+                Err(TaggingError::CoverDownload(message)) => assert!(
+                    message.contains("is not readable"),
+                    "errno {errno} must be a content error, got {message}"
+                ),
+                other => panic!("errno {errno} must be a content error, got {other:?}"),
+            }
+        }
+
+        // A symlink refusal is an escape.
+        match dispatch(Err(std::io::Error::from_raw_os_error(libc::ELOOP))) {
+            Err(TaggingError::CoverPathOutsideAssetRoot(path)) => {
+                assert!(path.ends_with("cover.png"), "the escape must name the cover, got {path}");
+            }
+            other => panic!("ELOOP must be an escape, got {other:?}"),
+        }
+
+        // A successful syscall that returns a non-regular entry must be
+        // refused before it is read; a directory descriptor stands in for
+        // the openat2 result here.
+        match dispatch(std::fs::File::open(&canonical_root)) {
+            Err(TaggingError::CoverDownload(message)) => assert!(
+                message.contains("is not a regular file"),
+                "a non-regular entry must be refused, got {message}"
+            ),
+            other => panic!("a non-regular entry must be refused, got {other:?}"),
+        }
     }
 
     #[test]
@@ -5206,12 +5321,11 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
 
-        // Each case is checked twice: the compatibility walk (under a
-        // seccomp filter that removes `openat2`) against a fixed expected
-        // outcome on every host, and the real `openat2` path against the
-        // same table when the host provides the syscall. An unavailable
-        // syscall skips the comparison instead of comparing the walk with
-        // itself.
+        // Each case is checked twice: the compatibility walk (called
+        // directly, so it runs on every host) against a fixed expected
+        // outcome, and the real `openat2` path against the same table when
+        // the host provides the syscall. An unavailable syscall skips the
+        // comparison instead of comparing the walk with itself.
         let temp_dir = TempDir::new().unwrap();
         let root = temp_dir.path().join("assets");
         std::fs::create_dir_all(root.join("sub")).unwrap();
@@ -5270,20 +5384,21 @@ mod tests {
                 Err(e) => panic!("unexpected cover open error: {e:?}"),
             }
         }
-        let walk: Vec<&str> = with_openat2_enosys(|| {
-            CASES
-                .iter()
-                .map(|(case, _)| {
-                    let relative = Path::new(case);
-                    outcome(Tagger::open_cover_in_root(
-                        &canonical_root.join(relative),
-                        relative,
-                        &canonical_root,
-                    ))
-                })
-                .collect()
-        });
         let expected: Vec<&str> = CASES.iter().map(|(_, expected)| *expected).collect();
+        // The compatibility walk directly: the resolver is exercised without
+        // a seccomp filter, so this table runs on hosts that deny one.
+        let walk: Vec<&str> = CASES
+            .iter()
+            .map(|(case, _)| {
+                let relative = Path::new(case);
+                outcome(Tagger::open_cover_walk(
+                    &canonical_root.join(relative),
+                    relative,
+                    &canonical_root,
+                    std::fs::File::open(&canonical_root).unwrap(),
+                ))
+            })
+            .collect();
         assert_eq!(walk, expected, "compatibility walk outcome per case");
 
         // Reference: the syscall itself, not the dispatcher that falls back.
@@ -5343,18 +5458,17 @@ mod tests {
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600)).unwrap();
         let canonical_root = root.canonicalize().unwrap();
 
-        let outcome = with_openat2_enosys(|| {
-            match Tagger::open_cover_in_root(
-                &root.join("cover.png"),
-                Path::new("unsearchable/../cover.png"),
-                &canonical_root,
-            ) {
-                Ok(_) => "opened",
-                Err(TaggingError::CoverDownload(_)) => "download",
-                Err(TaggingError::CoverPathOutsideAssetRoot(_)) => "outside",
-                Err(e) => panic!("unexpected cover open error: {e:?}"),
-            }
-        });
+        let outcome = match Tagger::open_cover_walk(
+            &root.join("cover.png"),
+            Path::new("unsearchable/../cover.png"),
+            &canonical_root,
+            std::fs::File::open(&canonical_root).unwrap(),
+        ) {
+            Ok(_) => "opened",
+            Err(TaggingError::CoverDownload(_)) => "download",
+            Err(TaggingError::CoverPathOutsideAssetRoot(_)) => "outside",
+            Err(e) => panic!("unexpected cover open error: {e:?}"),
+        };
         // Restore traversal before TempDir removes the tree.
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(outcome, "download");
@@ -5364,6 +5478,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn local_cover_rejects_a_nul_in_the_path() {
         use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
 
         // The prefix before the NUL names a real regular file, so a
         // truncating resolver would open it. Both resolvers must refuse the
@@ -5372,15 +5487,21 @@ mod tests {
         let root = temp_dir.path().join("assets");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("cover.png"), b"cover-bytes").unwrap();
+        // The compatibility walk fails closed on a group/other-writable
+        // tree; pin the mode so the host umask cannot change the outcome.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         let canonical_root = root.canonicalize().unwrap();
         let relative = Path::new(std::ffi::OsStr::from_bytes(b"cover.png\0extra"));
         let cover_path = canonical_root.join(relative);
 
         let direct = Tagger::open_cover_in_root(&cover_path, relative, &canonical_root);
         assert!(matches!(direct, Err(TaggingError::CoverDownload(_))));
-        let fallback = with_openat2_enosys(|| {
-            Tagger::open_cover_in_root(&cover_path, relative, &canonical_root)
-        });
+        let fallback = Tagger::open_cover_walk(
+            &cover_path,
+            relative,
+            &canonical_root,
+            std::fs::File::open(&canonical_root).unwrap(),
+        );
         assert!(matches!(fallback, Err(TaggingError::CoverDownload(_))));
     }
 
@@ -5399,23 +5520,22 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
         let canonical_root = root.canonicalize().unwrap();
 
-        let outcome = with_openat2_enosys(|| {
-            match Tagger::open_cover_in_root(
-                &root.join("cover.png"),
-                Path::new("cover.png"),
-                &canonical_root,
-            ) {
-                Ok(_) => "opened",
-                Err(TaggingError::CoverDownload(message)) => {
-                    assert!(
-                        message.contains("rename-stable"),
-                        "the refusal must name the requirement, got {message}"
-                    );
-                    "refused"
-                }
-                Err(e) => panic!("unexpected cover open error: {e:?}"),
+        let outcome = match Tagger::open_cover_walk(
+            &root.join("cover.png"),
+            Path::new("cover.png"),
+            &canonical_root,
+            std::fs::File::open(&canonical_root).unwrap(),
+        ) {
+            Ok(_) => "opened",
+            Err(TaggingError::CoverDownload(message)) => {
+                assert!(
+                    message.contains("rename-stable"),
+                    "the refusal must name the requirement, got {message}"
+                );
+                "refused"
             }
-        });
+            Err(e) => panic!("unexpected cover open error: {e:?}"),
+        };
         // Restore before TempDir removes the tree.
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(outcome, "refused");
