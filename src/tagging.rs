@@ -5022,6 +5022,24 @@ mod tests {
         assert_eq!(tag.album(), Some("New Title"));
     }
 
+    /// Errnos that mean the host refuses the filter install or lacks the
+    /// feature (`ENOSYS`, `EPERM`, `EACCES`, `EINVAL`), so the real-filter
+    /// tests skip. Every other errno (`EFAULT`, `ENOMEM`, ...) is a bug in
+    /// this helper and must fail the test: skipping all failures would turn
+    /// the end-to-end tests green without running the closures they exist
+    /// to run.
+    #[cfg(target_os = "linux")]
+    fn seccomp_setup_unavailable(error: &std::io::Error) -> bool {
+        matches!(
+            error.raw_os_error(),
+            Some(code)
+                if code == libc::ENOSYS
+                    || code == libc::EPERM
+                    || code == libc::EACCES
+                    || code == libc::EINVAL
+        )
+    }
+
     /// Run `f` on a thread whose `openat2` syscall fails with `errno`, the
     /// way a pre-5.6 kernel (`ENOSYS`) or a seccomp profile that refuses the
     /// syscall (`EPERM`) behaves. The filter is thread-local and the thread
@@ -5071,20 +5089,36 @@ mod tests {
                     // SAFETY: `prctl` with kernel-defined option values; the
                     // filter and program outlive both calls, and the filter
                     // is installed on this thread only.
-                    let installed = unsafe {
-                        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-                            && libc::prctl(
-                                libc::PR_SET_SECCOMP,
-                                SECCOMP_MODE_FILTER,
-                                &prog as *const libc::sock_fprog,
-                            ) == 0
-                    };
-                    if !installed {
-                        eprintln!(
-                            "host refuses the seccomp filter ({}); skipping real-filter coverage",
-                            std::io::Error::last_os_error()
-                        );
-                        return None;
+                    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+                        let error = std::io::Error::last_os_error();
+                        if seccomp_setup_unavailable(&error) {
+                            eprintln!(
+                                "host refuses seccomp setup (PR_SET_NO_NEW_PRIVS: {error}); \
+                                 skipping real-filter coverage"
+                            );
+                            return None;
+                        }
+                        panic!("PR_SET_NO_NEW_PRIVS failed unexpectedly: {error}");
+                    }
+                    // SAFETY: as above; `&prog` names an initialized program
+                    // whose filter array outlives this call.
+                    if unsafe {
+                        libc::prctl(
+                            libc::PR_SET_SECCOMP,
+                            SECCOMP_MODE_FILTER,
+                            &prog as *const libc::sock_fprog,
+                        )
+                    } != 0
+                    {
+                        let error = std::io::Error::last_os_error();
+                        if seccomp_setup_unavailable(&error) {
+                            eprintln!(
+                                "host refuses seccomp setup (PR_SET_SECCOMP: {error}); \
+                                 skipping real-filter coverage"
+                            );
+                            return None;
+                        }
+                        panic!("PR_SET_SECCOMP failed unexpectedly: {error}");
                     }
                     Some(f())
                 })
@@ -5101,6 +5135,25 @@ mod tests {
         F: FnOnce() -> T + Send,
     {
         with_openat2_errno(libc::ENOSYS, f)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn seccomp_setup_skips_only_denied_or_unsupported_errors() {
+        // The skip guard must stay narrow: widening it would hide a broken
+        // filter program (EFAULT/ENOMEM) behind two green end-to-end tests.
+        for errno in [libc::ENOSYS, libc::EPERM, libc::EACCES, libc::EINVAL] {
+            assert!(
+                seccomp_setup_unavailable(&std::io::Error::from_raw_os_error(errno)),
+                "errno {errno} must skip"
+            );
+        }
+        for errno in [libc::EFAULT, libc::ENOMEM] {
+            assert!(
+                !seccomp_setup_unavailable(&std::io::Error::from_raw_os_error(errno)),
+                "errno {errno} is a helper bug and must fail"
+            );
+        }
     }
 
     #[test]
