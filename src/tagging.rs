@@ -19,6 +19,14 @@ const CHAPTER_TITLE_MAX_BYTES: usize = 255;
 /// The atom stores the entry count in a single byte; larger counts wrap around.
 pub(crate) const CHAPTER_LIST_MAX_CHAPTERS: usize = u8::MAX as usize;
 
+#[cfg(test)]
+thread_local! {
+    /// Counts compatibility-walk procfs operations on this thread: the
+    /// descriptor-path lookup and the readable reopen. The primary-path test
+    /// asserts the `openat2` path uses neither.
+    static COVER_PROCFS_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Errors that can occur during tagging operations
 #[derive(Error, Debug)]
 pub enum TaggingError {
@@ -111,9 +119,12 @@ fn truncate_chapter_title(title: &str) -> String {
 /// is never mistaken for the series prefix, and parens inside the series
 /// bracket never disqualify a terminal group whose own remainder is
 /// well-formed. `None` means the album carries no recognized decoration
-/// (or its terminal group is unbalanced), so an unrelated album is never
+/// (or its terminal group is unbalanced, or the title portion before the
+/// group opens a `(` it never closes), so an unrelated album is never
 /// guessed at; the caller must still match the base against `©nam` before
-/// trusting it.
+/// trusting it. A stray `)` in the title portion is ordinary title text —
+/// an emoticon such as `"Smile :-) Today (Unabridged)"` keeps its qualifier
+/// — and does not block the strip.
 fn undecorated_album_base(album: &str) -> Option<&str> {
     // The prefix is parsed once; the unpaired-close guard judges only the
     // remainder beyond it, so an unmatched paren inside the series bracket
@@ -134,12 +145,12 @@ fn undecorated_album_base(album: &str) -> Option<&str> {
 /// closes — is a fragment, not a decoration, and is excluded before
 /// matching: the series-prefix-only base is filtered out when its terminal
 /// `)` has no `(` that pairs with it inside the base (the opener was
-/// stripped away with the series prefix), and the terminal-group strips
-/// only ever produce a base whose parens balance.
-/// A base whose parens are unbalanced for any other reason (an emoticon
-/// in the title) is not a terminal group and stays a candidate; the
-/// caller still matches the base against `t` before trusting it. The first
-/// base that equals `t` establishes an absent subtitle; the first base
+/// stripped away with the series prefix), and the terminal-group strip
+/// refuses a title portion that opens a `(` it never closes.
+/// The title portion's parens need not balance (an emoticon such as
+/// `"Smile :-) Today"` carries a stray `)`); such a base stays a candidate
+/// because the caller still matches it against `t` before trusting it. The
+/// first base that equals `t` establishes an absent subtitle; the first base
 /// that `t` extends by the documented `" - "` separator returns the
 /// recovered subtitle verbatim. `None` refuses the pair.
 fn match_decorated_album_candidates(album: &str, t: &str) -> Option<Option<String>> {
@@ -183,13 +194,16 @@ fn album_without_series_prefix(album: &str) -> Option<&str> {
 /// bracket is recognized, only a group whose opener starts after that
 /// bracket may be stripped — the bracket's own `(` belongs to the series
 /// name — so the detection runs on the series-stripped remainder and the
-/// base keeps the prefix. A remainder that carries a paren it never closes
-/// is a fragment of unbalanced text, not a decoration: `None`. The balance
-/// guard judges only the remainder beyond the series prefix, so an
+/// base keeps the prefix. A remainder that ends with a `)` no `(` pairs
+/// with is a fragment of unbalanced text, not a decoration: `None`. The
+/// balance guard judges only the remainder beyond the series prefix, so an
 /// unmatched paren inside the series bracket does not disqualify a
-/// well-formed terminal group. A group that decorates nothing — the title
-/// portion before it is blank — is not a qualifier on a real title, so the
-/// pair must refuse: `None` as well.
+/// well-formed terminal group. The title portion before the group must not
+/// open a `(` it never closes — the group was cut out of a larger,
+/// malformed group — while a stray `)` there is title text (an emoticon
+/// such as `"Smile :-) Today"`) and does not disqualify the group. A group
+/// that decorates nothing — the title portion before it is blank — is not a
+/// qualifier on a real title, so the pair must refuse: `None` as well.
 fn album_without_terminal_group(album: &str) -> Option<&str> {
     // `remainder` is a suffix of `album`; `prefix` is the series bracket's
     // byte length, so the opener index maps straight back into `album`.
@@ -206,7 +220,7 @@ fn album_without_terminal_group(album: &str) -> Option<&str> {
     // qualifier on a real title: with a series prefix the base would keep
     // only that prefix, so the pair must refuse rather than rewrite.
     let title = &remainder[..pos - 1];
-    if title.trim().is_empty() || !parens_balanced(title) {
+    if title.trim().is_empty() || has_unclosed_open(title) {
         return None;
     }
     let base = &album[..prefix + pos - 1];
@@ -248,21 +262,25 @@ fn paired_terminal_group_open(album: &str) -> Option<usize> {
     None
 }
 
-/// True when `text`'s parens balance: the depth never goes negative and the
-/// final depth is zero.
-fn parens_balanced(text: &str) -> bool {
+/// True when `text` opens a `(` that no `)` inside the text closes: the
+/// terminal group was cut out of a larger, malformed group, so the strip
+/// must refuse rather than guess the base. A stray `)` is not evidence of
+/// that — an emoticon (`"Smile :-) Today"`) or any other title text may
+/// carry one, and the stripped base still has to match `©nam` before it is
+/// trusted — so only an unclosed opener disqualifies the title portion.
+/// `depth` counts openers still awaiting a close and never goes negative: a
+/// stray `)` is ignored instead of being credited to a later `(`, so it
+/// cannot mask an opener that is never closed.
+fn has_unclosed_open(text: &str) -> bool {
     let mut depth = 0i32;
     for c in text.chars() {
         match c {
             '(' => depth += 1,
-            ')' => depth -= 1,
+            ')' if depth > 0 => depth -= 1,
             _ => {}
         }
-        if depth < 0 {
-            return false;
-        }
     }
-    depth == 0
+    depth > 0
 }
 
 /// Describe every chapter that starts at or beyond `file_duration`.
@@ -1169,18 +1187,27 @@ impl Tagger {
     /// limit between the size check and the read is refused (no unbounded
     /// `fs::read` after a size-only check).
     ///
-    /// The open is atomic and root-relative: the asset root is opened as a
-    /// directory descriptor, the cover is resolved against it without
-    /// following symlinks (Linux: `openat2` with `RESOLVE_BENEATH |
-    /// RESOLVE_NO_SYMLINKS`; other Unix: one `openat` with `O_NOFOLLOW` on
-    /// the final component, whose residual exposure to symlinked
-    /// intermediate components is closed by verifying the opened
-    /// descriptor's canonical location stays under the root, see
-    /// `fd_canonical`), and the opened descriptor must name a regular file
-    /// before any byte is read. A path swap, symlink install, FIFO, device
-    /// node, or non-regular file between validation and the read is a
-    /// diagnosed refusal, never attacker-chosen bytes and never a blocking
-    /// open.
+    /// The open is root-relative: the asset root is opened as a directory
+    /// descriptor, the cover is resolved against it without following
+    /// symlinks, and the opened descriptor must name a regular file before
+    /// any byte is read. Linux uses `openat2` with `RESOLVE_BENEATH |
+    /// RESOLVE_NO_SYMLINKS`. When the kernel lacks the syscall (pre-5.6) or
+    /// a seccomp profile refuses it, a per-component `openat` walk beneath
+    /// the root descriptor enforces the same symlink and `..` refusals,
+    /// pins the final entry, and checks its location through `/proc/self/fd`
+    /// before opening it for reading. The compatibility walk reopens the
+    /// verified descriptor through `/proc/self/fd`, so it requires an
+    /// accessible procfs; the `openat2` path returns its readable descriptor
+    /// directly. That walk is not atomic: a directory renamed and restored
+    /// before the check is not detected, so it fails closed unless every
+    /// directory whose entries it resolves is owned by the effective user
+    /// or root and writable only by them. Other Unix targets use one
+    /// `openat` with `O_NOFOLLOW` on the final component, whose residual
+    /// exposure to symlinked intermediate components is closed by verifying
+    /// the opened descriptor's canonical location stays under the root, see
+    /// `fd_canonical`. A path swap, symlink install, FIFO, device node, or
+    /// non-regular file between validation and the read is a diagnosed
+    /// refusal, never attacker-chosen bytes and never a blocking open.
     pub fn embed_cover_local<P: AsRef<Path>, A: AsRef<Path>>(
         &self,
         file_path: P,
@@ -1205,6 +1232,16 @@ impl Tagger {
             return Err(TaggingError::CoverDownload(format!(
                 "Local cover path must be absolute, got {}",
                 cover_path.display()
+            )));
+        }
+        // A pathname with an interior NUL cannot be passed to any
+        // path-resolving syscall: `openat2` and `openat` both stop at the
+        // first NUL, so they would open a different entry than the caller
+        // named. Refuse before either resolver runs.
+        if cover_path.as_os_str().to_string_lossy().contains('\0') {
+            return Err(TaggingError::CoverDownload(format!(
+                "Local cover path contains a NUL byte: {:?}",
+                cover_path
             )));
         }
         // The asset root must itself be canonicalizable so the
@@ -1257,6 +1294,21 @@ impl Tagger {
         self.embed_cover_data_file(file, path, &data)
     }
 
+    /// Directory-open flags for the per-component cover-root walk.
+    /// Linux/Android have `O_PATH`: execute-only (`0711`) ancestors stay
+    /// walkable. The other Unix targets (macOS in the release pipeline) do
+    /// not export `O_PATH` in libc 0.2.186, so open `O_RDONLY` there: read
+    /// permission is needed on each walked component, and the fd is used
+    /// solely as an `openat`/`openat2` dirfd in both cases, never read.
+    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const COVER_DIR_OPEN_FLAGS: libc::c_int =
+        libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
+    #[cfg(unix)]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const COVER_DIR_OPEN_FLAGS: libc::c_int =
+        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
+
     /// Open a cover path relative to the canonical asset root without
     /// following symlinks, returning the open file. `relative` is the
     /// caller-validated remainder of `cover_path` under the root. The
@@ -1300,6 +1352,16 @@ impl Tagger {
         asset_root: &Path,
     ) -> Result<std::fs::File> {
         use std::os::fd::{AsRawFd, FromRawFd};
+        // `openat2` and `openat` both stop at an interior NUL, so either
+        // resolver would open a different entry than the caller named.
+        // Refuse before the dispatcher runs (the public entry checks the
+        // full path; this covers direct callers).
+        if relative.as_os_str().to_string_lossy().contains('\0') {
+            return Err(TaggingError::CoverDownload(format!(
+                "Local cover path contains a NUL byte: {:?}",
+                cover_path
+            )));
+        }
         // The root fd must NOT be obtained by opening `asset_root`
         // directly: that follows a final-component symlink, so a root that
         // is swapped for a symlink after `canonicalize` above would pin an
@@ -1308,19 +1370,8 @@ impl Tagger {
         // with `openat(O_NOFOLLOW)`: no component, including the last,
         // may be a symlink.
         use std::os::unix::ffi::OsStrExt;
-        // Directory-open flags for the per-component walk. Linux/Android
-        // have `O_PATH`: execute-only (`0711`) ancestors stay walkable.
-        // The other Unix targets (macOS in the release pipeline) do not
-        // export `O_PATH` in libc 0.2.186, so open `O_RDONLY` there: read
-        // permission is needed on each walked component, and the fd is
-        // used solely as an `openat`/`openat2` dirfd in both cases,
-        // never read.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const DIR_OPEN_FLAGS: libc::c_int =
-            libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        const DIR_OPEN_FLAGS: libc::c_int =
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
+        // Directory-open flags for the per-component walk (see
+        // `COVER_DIR_OPEN_FLAGS` for the per-target choice).
         let mut root_fd = std::fs::File::open("/").map_err(|e| {
             TaggingError::CoverDownload(format!(
                 "Asset root {} is not usable: {}",
@@ -1357,7 +1408,11 @@ impl Tagger {
             // dirfd, never read. The old directory fd is closed before
             // the replacement is opened, so no fd leaks on any path.
             let next = unsafe {
-                libc::openat(root_fd.as_raw_fd(), name_bytes.as_ptr().cast(), DIR_OPEN_FLAGS)
+                libc::openat(
+                    root_fd.as_raw_fd(),
+                    name_bytes.as_ptr().cast(),
+                    Self::COVER_DIR_OPEN_FLAGS,
+                )
             };
             if next < 0 {
                 let error = std::io::Error::last_os_error();
@@ -1384,87 +1439,55 @@ impl Tagger {
             // descriptor: `RESOLVE_BENEATH` refuses every escape (including
             // a symlinked component that points out of the root, and
             // `..`), and `RESOLVE_NO_SYMLINKS` refuses any symlink at all.
-            // The syscall is atomic — there is no window between validation
+            // The syscall is atomic: there is no window between validation
             // and the open.
-            use std::os::unix::ffi::OsStrExt;
-            // A NUL-terminated copy: the syscall reads the name up to the
-            // NUL, and `as_bytes()` alone would expose heap garbage after
-            // the name.
-            let mut name = relative.as_os_str().as_bytes().to_vec();
-            name.push(0);
-            // `openat2` (Linux syscall 437) is not exported by glibc and is
-            // not in libc 0.2.186, so issue it through `libc::syscall`.
-            // SAFETY: open_how is a plain-struct syscall argument; zeroed
-            // initialization is the kernel-documented form.
-            let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-            // `O_NONBLOCK` keeps a FIFO (or any other non-regular entry)
-            // from blocking the open; it is inert on a regular file, which
-            // is the only entry accepted below.
-            how.flags = libc::O_RDONLY as u64 | libc::O_CLOEXEC as u64 | libc::O_NONBLOCK as u64;
-            how.mode = 0;
-            how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
-            // SAFETY: SYS_openat2 takes (dirfd, path, how, size); root_fd is
-            // a valid directory fd, name a NUL-terminated relative path, and
-            // how fully initialized with a size covering the whole struct.
-            // The result is an fd (non-negative, fits in c_int) or a
-            // negative errno.
-            let fd = unsafe {
-                libc::syscall(
-                    libc::SYS_openat2,
-                    root_fd.as_raw_fd(),
-                    name.as_ptr() as *const std::ffi::c_char,
-                    &how as *const libc::open_how as libc::c_long,
-                    std::mem::size_of::<libc::open_how>() as u32,
-                ) as libc::c_int
-            };
-            if fd < 0 {
-                let error = std::io::Error::last_os_error();
-                return match error.raw_os_error() {
-                    // Missing file, missing directory component, or no read
-                    // permission: a content problem, not an escape.
-                    Some(code)
-                        if code == libc::ENOENT
-                            || code == libc::ENOTDIR
-                            || code == libc::EACCES =>
-                    {
-                        Err(TaggingError::CoverDownload(format!(
-                            "Local cover file {} is not readable: {error}",
+            match Self::open_cover_beneath(root_fd.as_raw_fd(), relative) {
+                Ok(file) => {
+                    drop(root_fd);
+                    // v2.3.1 behavior: use the readable descriptor the
+                    // syscall returned, after requiring it to name a
+                    // regular file. This path does not touch procfs.
+                    let meta = file.metadata().map_err(|e| {
+                        TaggingError::CoverDownload(format!(
+                            "Failed to stat local cover {}: {e}",
                             cover_path.display()
-                        )))
+                        ))
+                    })?;
+                    if !meta.is_file() {
+                        return Err(TaggingError::CoverDownload(format!(
+                            "Local cover {} is not a regular file",
+                            cover_path.display()
+                        )));
                     }
-                    // `openat2` unavailable (pre-5.6 kernel) or rejected
-                    // (e.g. by a seccomp filter): an environment limit, not
-                    // a path escape — say so, with a way out.
-                    Some(code) if code == libc::ENOSYS || code == libc::EINVAL => {
+                    Ok(file)
+                }
+                Err(error) => match error.raw_os_error() {
+                    // `openat2` unavailable (pre-5.6 kernel) or refused by a
+                    // seccomp profile: use the compatibility walk, which is
+                    // not atomic (see its rustdoc).
+                    Some(code) if code == libc::ENOSYS || code == libc::EPERM => {
+                        warn!(
+                            "openat2 is unavailable; using the non-atomic local cover \
+                             compatibility walk for {}",
+                            cover_path.display()
+                        );
+                        Self::open_cover_walk(cover_path, relative, asset_root, root_fd)
+                    }
+                    // The syscall exists but rejected this `open_how`: an
+                    // environment limit, not a path escape.
+                    Some(code) if code == libc::EINVAL => {
                         Err(TaggingError::CoverDownload(format!(
                             "Local cover validation needs the openat2 syscall, which this \
-                             environment does not support ({error}); run on a Linux kernel 5.6 \
+                             environment rejected ({error}); run on a Linux kernel 5.6 \
                              or newer, or drop the local cover from the job"
                         )))
                     }
-                    // A symlink component (any level, including the final
-                    // entry) or a `BENEATH`-violation: a path that does not
-                    // stay inside the root as plain entries.
-                    _ => Err(TaggingError::CoverPathOutsideAssetRoot(
-                        cover_path.display().to_string(),
-                    )),
-                };
+                    // Missing entries and permission failures are content
+                    // problems; a symlink or `BENEATH` violation is an
+                    // escape.
+                    _ => Err(Self::openat2_cover_error(cover_path, &error)),
+                },
             }
-            drop(root_fd);
-            let file = unsafe { std::fs::File::from_raw_fd(fd) };
-            let meta = file.metadata().map_err(|e| {
-                TaggingError::CoverDownload(format!(
-                    "Failed to stat local cover {}: {e}",
-                    cover_path.display()
-                ))
-            })?;
-            if !meta.is_file() {
-                return Err(TaggingError::CoverDownload(format!(
-                    "Local cover {} is not a regular file",
-                    cover_path.display()
-                )));
-            }
-            Ok(file)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1529,10 +1552,421 @@ impl Tagger {
         }
     }
 
+    /// Issue `openat2` for `relative` beneath `root_fd` with
+    /// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. Returns the raw descriptor
+    /// or the raw error: callers map the errno and decide whether the
+    /// syscall is unavailable.
+    #[cfg(target_os = "linux")]
+    fn open_cover_beneath(
+        root_fd: std::os::fd::RawFd,
+        relative: &Path,
+    ) -> std::io::Result<std::fs::File> {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        // `CString::new` refuses an interior NUL instead of truncating the
+        // name the way a raw NUL-terminated copy would.
+        let name = CString::new(relative.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "cover path contains a NUL byte")
+        })?;
+        // `openat2` (Linux syscall 437) is not exported by glibc and is not
+        // in libc 0.2.186, so issue it through `libc::syscall`.
+        // SAFETY: open_how is a plain-struct syscall argument; zeroed
+        // initialization is the kernel-documented form.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        // The syscall returns the readable descriptor, as in v2.3.1; the
+        // caller checks that it names a regular file before any byte is
+        // read. `O_NONBLOCK` keeps a FIFO from blocking the open.
+        how.flags = libc::O_RDONLY as u64 | libc::O_CLOEXEC as u64 | libc::O_NONBLOCK as u64;
+        how.mode = 0;
+        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: SYS_openat2 takes (dirfd, path, how, size); root_fd is a
+        // valid directory fd, name a NUL-terminated relative path, and how
+        // fully initialized with a size covering the whole struct.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                root_fd,
+                name.as_ptr(),
+                &how as *const libc::open_how as libc::c_long,
+                std::mem::size_of::<libc::open_how>() as u32,
+            ) as libc::c_int
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a non-negative `openat2` result is an owned descriptor.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    /// Map an `openat2` errno for both the syscall path and the parity tests:
+    /// missing entries and permission failures are content errors, an
+    /// unavailable or rejected `open_how` is an environment limit, and a
+    /// symlink or `BENEATH` violation is an escape.
+    #[cfg(target_os = "linux")]
+    fn openat2_cover_error(cover_path: &Path, error: &std::io::Error) -> TaggingError {
+        match error.raw_os_error() {
+            Some(code) if code == libc::ENOENT || code == libc::ENOTDIR || code == libc::EACCES => {
+                TaggingError::CoverDownload(format!(
+                    "Local cover file {} is not readable: {error}",
+                    cover_path.display()
+                ))
+            }
+            Some(code) if code == libc::ENOSYS || code == libc::EPERM || code == libc::EINVAL => {
+                TaggingError::CoverDownload(format!(
+                    "Local cover validation needs the openat2 syscall, which this environment \
+                     rejected ({error}); run on a Linux kernel 5.6 or newer, or drop the local \
+                     cover from the job"
+                ))
+            }
+            _ => TaggingError::CoverPathOutsideAssetRoot(cover_path.display().to_string()),
+        }
+    }
+
+    /// Diagnostic for a procfs that is missing, masked, or not searchable.
+    /// Linux local covers reopen a verified `O_PATH` descriptor through
+    /// `/proc/self/fd`, so the pinned descriptor's own procfs entry must
+    /// exist.
+    #[cfg(target_os = "linux")]
+    fn procfs_required_error(cover_path: &Path) -> TaggingError {
+        TaggingError::CoverDownload(format!(
+            "Local cover validation requires an accessible /proc/self/fd entry for the verified \
+             descriptor of {}; procfs is missing, masked, or not searchable. Mount procfs at \
+             /proc or run outside a chroot that hides it",
+            cover_path.display()
+        ))
+    }
+
+    /// Reopen a pinned (`O_PATH`) descriptor for reading through procfs and
+    /// require the readable descriptor to name the same inode. Used by the
+    /// compatibility walk after it established the entry's type and
+    /// location, so the read-only open happens only for a verified regular
+    /// file.
+    #[cfg(target_os = "linux")]
+    fn reopen_regular_cover(
+        cover_path: &Path,
+        pinned: &std::fs::File,
+        meta: &std::fs::Metadata,
+    ) -> Result<std::fs::File> {
+        #[cfg(test)]
+        COVER_PROCFS_OPS.with(|count| count.set(count.get() + 1));
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let proc_path = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+        let readable = match std::fs::File::open(&proc_path) {
+            Ok(file) => file,
+            Err(e) => {
+                // The pinned descriptor's own procfs entry is the
+                // prerequisite. A directory that can be statted but is
+                // masked or empty has no entry, so the cover-specific
+                // failure would misdiagnose procfs. `symlink_metadata`
+                // checks the entry without following it to the cover,
+                // whose stat may itself be denied by policy.
+                if std::fs::symlink_metadata(&proc_path).is_err() {
+                    return Err(Self::procfs_required_error(cover_path));
+                }
+                return Err(TaggingError::CoverDownload(format!(
+                    "Local cover {} could not be opened for reading after verification: {e}",
+                    cover_path.display()
+                )));
+            }
+        };
+        let read_meta = readable.metadata().map_err(|e| {
+            TaggingError::CoverDownload(format!(
+                "Failed to stat local cover {}: {e}",
+                cover_path.display()
+            ))
+        })?;
+        if read_meta.dev() != meta.dev() || read_meta.ino() != meta.ino() {
+            return Err(TaggingError::CoverDownload(format!(
+                "Local cover {} could not be verified after opening: the readable descriptor \
+                 names a different file",
+                cover_path.display()
+            )));
+        }
+        Ok(readable)
+    }
+
+    /// The compatibility walk's containment proof assumes the tree cannot be
+    /// renamed under it. Fail closed unless a directory whose entries the
+    /// walk resolves is owned by the effective user or root and writable only
+    /// by its owner and root. Ancestors above the asset root are not checked:
+    /// the root is pinned by descriptor, so renaming an ancestor cannot
+    /// redirect resolution beneath it.
+    #[cfg(target_os = "linux")]
+    fn require_rename_stable(dir: &std::fs::File, expected: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = dir.metadata().map_err(|e| {
+            TaggingError::CoverDownload(format!(
+                "Failed to stat local cover directory {}: {e}",
+                expected.display()
+            ))
+        })?;
+        // SAFETY: `geteuid` has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != 0 && meta.uid() != euid {
+            return Err(TaggingError::CoverDownload(format!(
+                "Local cover validation on kernels without openat2 requires a rename-stable \
+                 asset tree: {} is owned by uid {}, not the effective user ({euid}) or root",
+                expected.display(),
+                meta.uid()
+            )));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Err(TaggingError::CoverDownload(format!(
+                "Local cover validation on kernels without openat2 requires a rename-stable \
+                 asset tree: {} is writable by group or others",
+                expected.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Linux compatibility walk for kernels without `openat2` (pre-5.6) or
+    /// environments whose seccomp profile refuses it.
+    ///
+    /// Each component is pinned with `O_PATH | O_NOFOLLOW`, so a symlink is
+    /// refused at any depth and the entry's type comes from its descriptor,
+    /// not from the pathname. A `..` step asks the kernel to traverse the
+    /// current directory, so its search-permission check applies, and
+    /// requires the reported parent to be the descriptor already held. The
+    /// final entry is pinned, verified to be a regular file, and its
+    /// location is checked through `/proc/self/fd`; only then is a readable
+    /// descriptor opened for that same inode.
+    ///
+    /// The walk is not atomic: a directory renamed out of the root and
+    /// restored before the `/proc` check is not detected. It therefore
+    /// fails closed unless every directory whose entries it resolves is
+    /// owned by the effective user or root and writable only by them, so
+    /// another local principal cannot rename the tree under it. Ancestors
+    /// above the asset root are not checked, because the root is pinned by
+    /// descriptor. `openat2` remains the first choice and provides the
+    /// atomic guarantee.
+    #[cfg(target_os = "linux")]
+    fn open_cover_walk(
+        cover_path: &Path,
+        relative: &Path,
+        asset_root: &Path,
+        root_fd: std::fs::File,
+    ) -> Result<std::fs::File> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        // Directory descriptors from the asset root down to the current
+        // component. The root fd is the floor: `..` at that depth is the
+        // escape `RESOLVE_BENEATH` refuses.
+        let mut dirs = vec![root_fd];
+        // The path the opened descriptor must report: the walk applies
+        // `.`/`..` to it exactly as the kernel would.
+        let mut expected = asset_root.to_path_buf();
+        // Fail closed unless the root's entries cannot be renamed by another
+        // principal; the walk cannot prove containment against that race.
+        Self::require_rename_stable(&dirs[0], asset_root)?;
+        let bytes = relative.as_os_str().as_bytes();
+        // A trailing separator requires the final entry to be a directory;
+        // `openat2` refuses a regular file there, and the walk must too.
+        let trailing_separator = bytes.last() == Some(&b'/');
+        // Split the raw bytes rather than using `Path::components`, which
+        // normalizes away a trailing `.`; the syscall resolves the spelling
+        // the caller passed, so the walk must too. Empty chunks (from `//`)
+        // are the same no-op the kernel makes them.
+        let components: Vec<&std::ffi::OsStr> = bytes
+            .split(|byte| *byte == b'/')
+            .filter(|chunk| !chunk.is_empty())
+            .map(std::ffi::OsStr::from_bytes)
+            .collect();
+        let mut final_name: Option<&std::ffi::OsStr> = None;
+        for (index, name) in components.iter().enumerate() {
+            if name.as_bytes() == b"." {
+                continue;
+            }
+            if name.as_bytes() == b".." {
+                if dirs.len() == 1 {
+                    return Err(TaggingError::CoverPathOutsideAssetRoot(
+                        cover_path.display().to_string(),
+                    ));
+                }
+                // Ask the kernel to traverse `..`: it applies the search
+                // permission check on the current directory and reports the
+                // parent that is current now, which must be the descriptor
+                // already held.
+                let current = dirs.last().expect("the asset root descriptor is always held");
+                let (parent, parent_meta) =
+                    Self::pin_cover_component(current.as_raw_fd(), name, cover_path)?;
+                let held_meta = dirs[dirs.len() - 2].metadata().map_err(|e| {
+                    TaggingError::CoverDownload(format!(
+                        "Failed to stat the local cover asset root: {e}"
+                    ))
+                })?;
+                if parent_meta.dev() != held_meta.dev() || parent_meta.ino() != held_meta.ino() {
+                    return Err(TaggingError::CoverPathOutsideAssetRoot(
+                        cover_path.display().to_string(),
+                    ));
+                }
+                drop(parent);
+                dirs.pop();
+                expected.pop();
+                continue;
+            }
+            let last = index + 1 == components.len();
+            if last && !trailing_separator {
+                final_name = Some(*name);
+                expected.push(name);
+                continue;
+            }
+            let dir_fd = dirs.last().expect("the asset root descriptor is always held").as_raw_fd();
+            let (dir, meta) = Self::pin_cover_component(dir_fd, name, cover_path)?;
+            // `O_PATH | O_NOFOLLOW` pins the symlink itself; `openat2`
+            // reports the same entry as `ELOOP`, an escape.
+            if meta.file_type().is_symlink() {
+                return Err(TaggingError::CoverPathOutsideAssetRoot(
+                    cover_path.display().to_string(),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(TaggingError::CoverDownload(format!(
+                    "Local cover file {} is not readable: Not a directory",
+                    cover_path.display()
+                )));
+            }
+            // The walk resolves this directory's entries next; another
+            // principal must not be able to rename them mid-walk.
+            Self::require_rename_stable(&dir, &expected.join(name))?;
+            dirs.push(dir);
+            expected.push(name);
+        }
+        // A trailing separator, `.`, `..`, or an empty path resolves to the
+        // current directory: `openat2` opens that directory and the
+        // regular-file requirement below refuses it.
+        let Some(name) = final_name else {
+            return Err(TaggingError::CoverDownload(format!(
+                "Local cover {} is not a regular file",
+                cover_path.display()
+            )));
+        };
+        let dir_fd = dirs.last().expect("the asset root descriptor is always held").as_raw_fd();
+        let (pinned, meta) = Self::pin_cover_component(dir_fd, name, cover_path)?;
+        if meta.file_type().is_symlink() {
+            return Err(TaggingError::CoverPathOutsideAssetRoot(cover_path.display().to_string()));
+        }
+        if !meta.is_file() {
+            return Err(TaggingError::CoverDownload(format!(
+                "Local cover {} is not a regular file",
+                cover_path.display()
+            )));
+        }
+        // The walked directories can be closed; the pinned entry keeps its
+        // own descriptor.
+        drop(dirs);
+        // Verify the pinned descriptor names the path the walk authorized.
+        // A rename that leaves the path different at check time shows up
+        // here; a rename restored before the check cannot, which is why this
+        // mode requires a rename-stable tree.
+        let proc_path = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+        #[cfg(test)]
+        COVER_PROCFS_OPS.with(|count| count.set(count.get() + 1));
+        let resolved = match std::fs::read_link(&proc_path) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                // The pinned descriptor's own procfs entry is the
+                // prerequisite. A directory that can be statted but is
+                // masked or empty has no entry, so the cover-specific
+                // failure would misdiagnose procfs. `symlink_metadata`
+                // checks the entry without following it to the cover,
+                // whose stat may itself be denied by policy.
+                if std::fs::symlink_metadata(&proc_path).is_err() {
+                    return Err(Self::procfs_required_error(cover_path));
+                }
+                return Err(TaggingError::CoverDownload(format!(
+                    "Local cover {} could not be verified after opening: {e}",
+                    cover_path.display()
+                )));
+            }
+        };
+        if resolved != expected {
+            return Err(TaggingError::CoverDownload(format!(
+                "Local cover {} could not be verified after opening: descriptor resolves to {}, \
+                 expected {}",
+                cover_path.display(),
+                resolved.display(),
+                expected.display()
+            )));
+        }
+        // Only now obtain a readable descriptor. The procfs magic link names
+        // the pinned inode, not the cover pathname, so the read cannot be
+        // redirected to a different entry.
+        Self::reopen_regular_cover(cover_path, &pinned, &meta)
+    }
+
+    /// Pin one component with `O_PATH | O_NOFOLLOW` and return it with its
+    /// metadata. `O_PATH` performs no I/O on the entry, so a FIFO or device
+    /// is inspected without running its open operation.
+    #[cfg(target_os = "linux")]
+    fn pin_cover_component(
+        dir_fd: std::os::fd::RawFd,
+        name: &std::ffi::OsStr,
+        cover_path: &Path,
+    ) -> Result<(std::fs::File, std::fs::Metadata)> {
+        use std::os::fd::FromRawFd;
+        let fd = Self::openat_cover_component(
+            dir_fd,
+            name,
+            libc::O_PATH | libc::O_NOFOLLOW,
+            cover_path,
+        )?;
+        // SAFETY: a non-negative `openat` result is an owned descriptor.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = file.metadata().map_err(|e| {
+            TaggingError::CoverDownload(format!(
+                "Failed to stat local cover {}: {e}",
+                cover_path.display()
+            ))
+        })?;
+        Ok((file, meta))
+    }
+
+    /// `openat` one component below `dir_fd`, mapping the errno exactly as
+    /// the `openat2` arm does: a missing entry, a non-directory, or a
+    /// permission failure is a cover-content error; a symlink (`ELOOP`) and
+    /// every other refusal are path-escape diagnostics.
+    #[cfg(target_os = "linux")]
+    fn openat_cover_component(
+        dir_fd: std::os::fd::RawFd,
+        name: &std::ffi::OsStr,
+        flags: libc::c_int,
+        cover_path: &Path,
+    ) -> Result<std::os::fd::RawFd> {
+        use std::os::unix::ffi::OsStrExt;
+        // NUL-terminated copy: `openat` reads the name up to the NUL.
+        let mut name_bytes = name.as_bytes().to_vec();
+        name_bytes.push(0);
+        // SAFETY: `dir_fd` is a valid directory descriptor at every call
+        // site, `name_bytes` is a NUL-terminated name, and the returned fd
+        // is owned by the caller (which wraps it in a `File` or drops it).
+        let fd =
+            unsafe { libc::openat(dir_fd, name_bytes.as_ptr().cast(), flags | libc::O_CLOEXEC) };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(match error.raw_os_error() {
+                Some(code)
+                    if code == libc::ENOENT || code == libc::ENOTDIR || code == libc::EACCES =>
+                {
+                    TaggingError::CoverDownload(format!(
+                        "Local cover file {} is not readable: {error}",
+                        cover_path.display()
+                    ))
+                }
+                _ => TaggingError::CoverPathOutsideAssetRoot(cover_path.display().to_string()),
+            });
+        }
+        Ok(fd)
+    }
+
     /// Resolve the canonical location of an open file descriptor without
-    /// going back through its pathname: Linux exposes it through procfs,
+    /// going back through its pathname: Linux exposes it through procfs;
     /// Apple, DragonFly, and NetBSD provide `F_GETPATH`. Used only by the
-    /// non-Linux unix fallback (the Linux arm uses `openat2` directly).
+    /// non-Linux unix fallback (the Linux arms use `openat2` or the
+    /// `/proc/self/fd` check in `open_cover_walk` directly).
     #[cfg(unix)]
     #[cfg_attr(any(target_os = "linux", target_os = "android"), allow(dead_code))]
     fn fd_canonical(fd: std::os::fd::RawFd) -> Option<std::path::PathBuf> {
@@ -3930,6 +4364,56 @@ mod tests {
     }
 
     #[test]
+    fn policy_title_write_recovers_subtitle_behind_qualified_album_with_emoticon() {
+        // The trailing qualifier is a well-formed decoration even when the
+        // title portion carries an emoticon: the `)` in `:-)` belongs to the
+        // title, not to a group, so the stripped base must stay a candidate
+        // and the subtitle must recover.
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        tag.set_title("Smile :-) Today - A Field Guide");
+        tag.set_album("Smile :-) Today (Unabridged)");
+        tag.write_to_path(&path).unwrap();
+
+        let tagger = Tagger::new();
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Write,
+            subtitle: crate::job::SubtitlePolicy::Preserve,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.title(), Some("New Title - A Field Guide"));
+        assert_eq!(tag.album(), Some("New Title"));
+    }
+
+    #[test]
+    fn policy_title_write_refuses_unclosed_open_behind_emoticon() {
+        // The stray `)` of an emoticon must not be credited to a later `(`:
+        // the opener in `(Part` is never closed, so the qualifier was cut out
+        // of a malformed group and the pair refuses before mutation.
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        tag.set_title("Smile :-) Today (Part - A Field Guide");
+        tag.set_album("Smile :-) Today (Part (Unabridged)");
+        tag.write_to_path(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let tagger = Tagger::new();
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Write,
+            subtitle: crate::job::SubtitlePolicy::Preserve,
+            ..all_write_policies()
+        };
+        let err = tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap_err();
+        assert!(matches!(err, TaggingError::PreserveUnresolvable { field: "subtitle", .. }));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "refusal must not mutate the file");
+    }
+
+    #[test]
     fn policy_title_write_refuses_terminal_group_opening_inside_series_bracket() {
         // The series bracket's own `(` belongs to the series name: a terminal
         // group whose opener is inside the bracket is not a decoration, so
@@ -4089,9 +4573,18 @@ mod tests {
         // qualifier's, so the inner group is consumed as a depth increment
         // and the whole balanced group is stripped.
         assert_eq!(undecorated_album_base("Book (Part One (2001))"), Some("Book"));
+        // A stray `)` in the title portion is title text (an emoticon), not
+        // a fragment: the well-formed qualifier is still stripped.
+        assert_eq!(undecorated_album_base("Smile :-) Today (Unabridged)"), Some("Smile :-) Today"));
         // Genuinely unbalanced nested inputs stay refused.
         assert_eq!(undecorated_album_base("Book (Part One"), None);
         assert_eq!(undecorated_album_base("Book (Part One (2001)"), None);
+        // An unclosed `(` in the title portion means the qualifier was cut
+        // out of a larger malformed group, so it stays refused.
+        assert_eq!(undecorated_album_base("Book (Part (Unabridged)"), None);
+        // A stray `)` is not credited to a later `(`: the opener after the
+        // emoticon is still unclosed, so the qualifier stays refused.
+        assert_eq!(undecorated_album_base("Smile :-) Today (Part (Unabridged)"), None);
     }
 
     #[test]
@@ -4510,5 +5003,421 @@ mod tests {
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
         assert_eq!(tag.title(), Some("New Title - A Field Guide"));
         assert_eq!(tag.album(), Some("New Title"));
+    }
+
+    /// Run `f` on a thread whose `openat2` syscall fails with `errno`, the
+    /// way a pre-5.6 kernel (`ENOSYS`) or a seccomp profile that refuses the
+    /// syscall (`EPERM`) behaves. The filter is thread-local and the thread
+    /// exits with the closure, so it cannot leak into other tests.
+    #[cfg(target_os = "linux")]
+    fn with_openat2_errno<T, F>(errno: i32, f: F) -> T
+    where
+        T: Send,
+        F: FnOnce() -> T + Send,
+    {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    // BPF: load the syscall number; return `errno` when it is
+                    // `openat2`, allow everything else.
+                    const BPF_LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+                    const BPF_JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+                    const BPF_RET_K: u16 = 0x06; // BPF_RET | BPF_K
+                    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+                    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+                    const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+                    let filter = [
+                        libc::sock_filter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
+                        libc::sock_filter {
+                            code: BPF_JEQ_K,
+                            jt: 0,
+                            jf: 1,
+                            k: libc::SYS_openat2 as u32,
+                        },
+                        libc::sock_filter {
+                            code: BPF_RET_K,
+                            jt: 0,
+                            jf: 0,
+                            k: SECCOMP_RET_ERRNO | errno as u32,
+                        },
+                        libc::sock_filter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
+                    ];
+                    let prog = libc::sock_fprog {
+                        len: filter.len() as u16,
+                        filter: filter.as_ptr().cast_mut(),
+                    };
+                    // SAFETY: `prctl` with kernel-defined option values; the
+                    // filter and program outlive both calls, and the filter
+                    // is installed on this thread only.
+                    unsafe {
+                        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+                        assert_eq!(
+                            libc::prctl(
+                                libc::PR_SET_SECCOMP,
+                                SECCOMP_MODE_FILTER,
+                                &prog as *const libc::sock_fprog,
+                            ),
+                            0
+                        );
+                    }
+                    f()
+                })
+                .join()
+                .unwrap()
+        })
+    }
+
+    /// `with_openat2_errno` for the pre-5.6 `ENOSYS` case.
+    #[cfg(target_os = "linux")]
+    fn with_openat2_enosys<T, F>(f: F) -> T
+    where
+        T: Send,
+        F: FnOnce() -> T + Send,
+    {
+        with_openat2_errno(libc::ENOSYS, f)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn local_cover_opens_without_openat2() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The reported environment: `openat2` is absent (Synology DSM 7
+        // kernel 4.4). Local cover validation must still open a regular file
+        // inside the asset root instead of failing the job.
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("assets");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("cover.png"), b"cover-bytes").unwrap();
+        // The compatibility walk fails closed on a group/other-writable
+        // tree; pin the mode so the host umask cannot change the outcome.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+
+        let opened = with_openat2_enosys(|| {
+            Tagger::open_cover_in_root(
+                &root.join("cover.png"),
+                Path::new("cover.png"),
+                &canonical_root,
+            )
+        });
+        let mut data = Vec::new();
+        opened
+            .expect("a local cover must open when openat2 is unavailable")
+            .read_to_end(&mut data)
+            .unwrap();
+        assert_eq!(data, b"cover-bytes");
+
+        // The primary path (openat2 when the host provides it) returns the
+        // readable descriptor directly and does not use procfs.
+        let mut primary = Vec::new();
+        Tagger::open_cover_in_root(
+            &root.join("cover.png"),
+            Path::new("cover.png"),
+            &canonical_root,
+        )
+        .unwrap()
+        .read_to_end(&mut primary)
+        .unwrap();
+        assert_eq!(primary, b"cover-bytes");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn local_cover_opens_when_openat2_returns_eperm() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A seccomp profile that refuses `openat2` with EPERM must dispatch
+        // to the compatibility walk, like the pre-5.6 ENOSYS case.
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("assets");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("cover.png"), b"cover-bytes").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+
+        let opened = with_openat2_errno(libc::EPERM, || {
+            Tagger::open_cover_in_root(
+                &root.join("cover.png"),
+                Path::new("cover.png"),
+                &canonical_root,
+            )
+        });
+        let mut data = Vec::new();
+        opened
+            .expect("EPERM must dispatch to the compatibility walk")
+            .read_to_end(&mut data)
+            .unwrap();
+        assert_eq!(data, b"cover-bytes");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn local_cover_opens_through_openat2() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+
+        // The primary path must read the fixture without any procfs
+        // operation: neither the walk's descriptor-path lookup nor the
+        // readable reopen may run. Both increment `COVER_PROCFS_OPS`. Skip
+        // only when the syscall itself is unavailable.
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("assets");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("cover.png"), b"cover-bytes").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+        let root_file = std::fs::File::open(&canonical_root).unwrap();
+        match Tagger::open_cover_beneath(root_file.as_raw_fd(), Path::new("cover.png")) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(code) if code == libc::ENOSYS || code == libc::EPERM
+                ) =>
+            {
+                eprintln!("openat2 unavailable on this host; skipping the primary-path test");
+                return;
+            }
+            Err(e) => panic!("unexpected openat2 probe error: {e}"),
+        }
+        let before = super::COVER_PROCFS_OPS.with(|count| count.get());
+        let mut data = Vec::new();
+        Tagger::open_cover_in_root(
+            &root.join("cover.png"),
+            Path::new("cover.png"),
+            &canonical_root,
+        )
+        .unwrap()
+        .read_to_end(&mut data)
+        .unwrap();
+        assert_eq!(data, b"cover-bytes");
+        assert_eq!(
+            super::COVER_PROCFS_OPS.with(|count| count.get()),
+            before,
+            "the openat2 path must not use procfs"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn local_cover_open_fallback_matches_openat2() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        // Each case is checked twice: the compatibility walk (under a
+        // seccomp filter that removes `openat2`) against a fixed expected
+        // outcome on every host, and the real `openat2` path against the
+        // same table when the host provides the syscall. An unavailable
+        // syscall skips the comparison instead of comparing the walk with
+        // itself.
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("assets");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("cover.png"), b"cover-bytes").unwrap();
+        std::fs::write(root.join("sub").join("cover.png"), b"nested").unwrap();
+        std::fs::write(temp_dir.path().join("outside.png"), b"outside").unwrap();
+        std::os::unix::fs::symlink(root.join("cover.png"), root.join("link.png")).unwrap();
+        std::os::unix::fs::symlink(root.join("sub"), root.join("dirlink")).unwrap();
+        std::os::unix::fs::symlink(
+            temp_dir.path().join("outside.png"),
+            root.join("outside-link.png"),
+        )
+        .unwrap();
+        // The compatibility walk fails closed on a group/other-writable
+        // tree; pin the modes so the host umask cannot change the outcome.
+        for dir in [&root, &root.join("sub"), &root.join("dir")] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // A FIFO must be refused from its type without an open that could
+        // block or run a device handler.
+        let fifo = root.join("cover.fifo");
+        let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo_name` is a valid NUL-terminated pathname.
+        assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+        let canonical_root = root.canonicalize().unwrap();
+
+        // (relative path, expected outcome). The outcomes are fixed so the
+        // compatibility walk is checked on hosts that lack `openat2`.
+        const CASES: &[(&str, &str)] = &[
+            ("cover.png", "opened"),
+            ("sub/cover.png", "opened"),
+            ("sub/../cover.png", "opened"),
+            ("missing.png", "download"),
+            ("link.png", "outside"),
+            ("dirlink", "outside"),
+            ("outside-link.png", "outside"),
+            ("dirlink/cover.png", "outside"),
+            ("link.png/x", "outside"),
+            ("dir", "download"),
+            ("cover.fifo", "download"),
+            ("../outside.png", "outside"),
+            ("sub/../../outside.png", "outside"),
+            (".", "download"),
+            ("sub/..", "download"),
+            ("cover.png/.", "download"),
+            ("cover.png/", "download"),
+            ("sub/", "download"),
+        ];
+
+        fn outcome(result: Result<std::fs::File>) -> &'static str {
+            match result {
+                Ok(_) => "opened",
+                Err(TaggingError::CoverPathOutsideAssetRoot(_)) => "outside",
+                Err(TaggingError::CoverDownload(_)) => "download",
+                Err(e) => panic!("unexpected cover open error: {e:?}"),
+            }
+        }
+        let walk: Vec<&str> = with_openat2_enosys(|| {
+            CASES
+                .iter()
+                .map(|(case, _)| {
+                    let relative = Path::new(case);
+                    outcome(Tagger::open_cover_in_root(
+                        &canonical_root.join(relative),
+                        relative,
+                        &canonical_root,
+                    ))
+                })
+                .collect()
+        });
+        let expected: Vec<&str> = CASES.iter().map(|(_, expected)| *expected).collect();
+        assert_eq!(walk, expected, "compatibility walk outcome per case");
+
+        // Reference: the syscall itself, not the dispatcher that falls back.
+        let root_file = std::fs::File::open(&canonical_root).unwrap();
+        let openat2: Option<Vec<&str>> = CASES
+            .iter()
+            .map(|(case, _)| {
+                let relative = Path::new(case);
+                match Tagger::open_cover_beneath(root_file.as_raw_fd(), relative) {
+                    Ok(file) => Some(if file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                        "opened"
+                    } else {
+                        "download"
+                    }),
+                    Err(error) => {
+                        let code = error.raw_os_error();
+                        if code == Some(libc::ENOSYS) || code == Some(libc::EPERM) {
+                            None
+                        } else {
+                            Some(outcome(Err(Tagger::openat2_cover_error(
+                                &canonical_root.join(relative),
+                                &error,
+                            ))))
+                        }
+                    }
+                }
+            })
+            .collect();
+        if let Some(openat2) = openat2 {
+            assert_eq!(openat2, expected, "openat2 outcome per case");
+        } else {
+            eprintln!("openat2 unavailable on this host; parity comparison skipped");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn local_cover_walk_honors_directory_search_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A non-root process cannot search a `0600` directory. `openat2`
+        // refuses `unsearchable/../cover.png` there with EACCES; the walk
+        // must ask the kernel to traverse `..` for the same check instead
+        // of popping a held descriptor.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("running as root; directory search permissions are bypassed");
+            return;
+        }
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("assets");
+        let blocked = root.join("unsearchable");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(root.join("cover.png"), b"cover-bytes").unwrap();
+        // The compatibility walk fails closed on a group/other-writable
+        // tree; pin the modes so the host umask cannot change the outcome.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+
+        let outcome = with_openat2_enosys(|| {
+            match Tagger::open_cover_in_root(
+                &root.join("cover.png"),
+                Path::new("unsearchable/../cover.png"),
+                &canonical_root,
+            ) {
+                Ok(_) => "opened",
+                Err(TaggingError::CoverDownload(_)) => "download",
+                Err(TaggingError::CoverPathOutsideAssetRoot(_)) => "outside",
+                Err(e) => panic!("unexpected cover open error: {e:?}"),
+            }
+        });
+        // Restore traversal before TempDir removes the tree.
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(outcome, "download");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn local_cover_rejects_a_nul_in_the_path() {
+        use std::os::unix::ffi::OsStrExt;
+
+        // The prefix before the NUL names a real regular file, so a
+        // truncating resolver would open it. Both resolvers must refuse the
+        // full spelling instead.
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("assets");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("cover.png"), b"cover-bytes").unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+        let relative = Path::new(std::ffi::OsStr::from_bytes(b"cover.png\0extra"));
+        let cover_path = canonical_root.join(relative);
+
+        let direct = Tagger::open_cover_in_root(&cover_path, relative, &canonical_root);
+        assert!(matches!(direct, Err(TaggingError::CoverDownload(_))));
+        let fallback = with_openat2_enosys(|| {
+            Tagger::open_cover_in_root(&cover_path, relative, &canonical_root)
+        });
+        assert!(matches!(fallback, Err(TaggingError::CoverDownload(_))));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn local_cover_walk_refuses_a_rename_unstable_tree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A group/other-writable asset root lets another principal rename
+        // an entry mid-walk; the compatibility walk cannot prove
+        // containment against that race, so it must fail closed.
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("assets");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("cover.png"), b"cover-bytes").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+
+        let outcome = with_openat2_enosys(|| {
+            match Tagger::open_cover_in_root(
+                &root.join("cover.png"),
+                Path::new("cover.png"),
+                &canonical_root,
+            ) {
+                Ok(_) => "opened",
+                Err(TaggingError::CoverDownload(message)) => {
+                    assert!(
+                        message.contains("rename-stable"),
+                        "the refusal must name the requirement, got {message}"
+                    );
+                    "refused"
+                }
+                Err(e) => panic!("unexpected cover open error: {e:?}"),
+            }
+        });
+        // Restore before TempDir removes the tree.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(outcome, "refused");
     }
 }
