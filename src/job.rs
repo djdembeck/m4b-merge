@@ -24,6 +24,59 @@ use crate::metadata::BookMetadata;
 /// Schema version accepted by this build.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// A processing stamp preset accepted by a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessingStampPreset {
+    /// Add the BragiBooks processor and audio-action freeform atoms.
+    BragibooksV1,
+}
+
+fn deserialize_processing_stamp<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<ProcessingStampPreset>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    ProcessingStampPreset::deserialize(deserializer).map(Some)
+}
+
+/// The audio operation used to produce a job output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioAction {
+    /// The encoded audio was copied without re-encoding.
+    StreamCopy,
+    /// The output audio was encoded during processing.
+    Transcode,
+}
+
+/// Historical attribution for a successfully published audio artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ProcessingStampResult {
+    /// The processor name recorded by the selected preset.
+    processor: &'static str,
+    /// The operation that produced the audio stream.
+    audio_action: AudioAction,
+}
+
+impl ProcessingStampResult {
+    /// Build the result value for the BragiBooks v1 preset.
+    pub(crate) const fn bragibooks_v1(audio_action: AudioAction) -> Self {
+        Self { processor: "BragiBooks", audio_action }
+    }
+
+    /// Return the processor name recorded by the preset.
+    pub fn processor(&self) -> &'static str {
+        self.processor
+    }
+
+    /// Return the operation that produced the audio stream.
+    pub fn audio_action(&self) -> AudioAction {
+        self.audio_action
+    }
+}
+
 /// Job input errors.
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
@@ -393,6 +446,9 @@ pub struct Job {
     pub path_format: String,
     #[serde(default)]
     pub completed_directory: Option<PathBuf>,
+    /// Optional named processor-stamp preset; unknown values fail job loading.
+    #[serde(default, deserialize_with = "deserialize_processing_stamp")]
+    pub processing_stamp: Option<ProcessingStampPreset>,
     #[serde(default)]
     pub source: Option<JobSource>,
     #[serde(default)]
@@ -953,6 +1009,9 @@ pub struct Artifact {
     pub kind: &'static str,
     /// True when the file exists on disk at result time.
     pub exists: bool,
+    /// Historical attribution for a requested stamp on published audio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub processing_stamp: Option<ProcessingStampResult>,
 }
 
 impl Artifact {
@@ -962,7 +1021,12 @@ impl Artifact {
     /// emit it), and a relative input is refused.
     pub fn from_absolute(root: &std::path::Path, path: &std::path::Path) -> Option<Self> {
         let relative_path = relative_in_root(root, path)?;
-        Some(Self { kind: kind_of(&relative_path), exists: path.exists(), relative_path })
+        Some(Self {
+            kind: kind_of(&relative_path),
+            exists: path.exists(),
+            relative_path,
+            processing_stamp: None,
+        })
     }
 }
 
@@ -1791,6 +1855,7 @@ mod tests {
             files_moved: false,
             artifacts: Vec::new(),
             publication_root: None,
+            processing_stamp: None,
         };
         let run = |complete: bool, n: usize, outcomes: Vec<GroupOutcomes>| RunOutcome {
             results: vec![result(); n],

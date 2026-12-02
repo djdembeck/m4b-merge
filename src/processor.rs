@@ -173,6 +173,8 @@ pub struct ProcessingResult {
     pub artifacts: Vec<PathBuf>,
     /// Canonical output root validated when the finished media was published.
     pub publication_root: Option<PathBuf>,
+    /// Requested historical stamp for the published audio artifact only.
+    pub processing_stamp: Option<crate::job::ProcessingStampResult>,
 }
 
 /// Progress information during processing
@@ -801,6 +803,7 @@ impl Processor {
                 artifacts: Vec::new(),
                 files_moved: false,
                 publication_root: None,
+                processing_stamp: None,
             });
         }
 
@@ -975,6 +978,7 @@ impl Processor {
             files_moved,
             artifacts,
             publication_root: None,
+            processing_stamp: None,
         })
     }
 
@@ -1016,6 +1020,7 @@ impl Processor {
                 files_moved: false,
                 artifacts: Vec::new(),
                 publication_root: None,
+                processing_stamp: None,
             });
         }
 
@@ -1161,7 +1166,15 @@ impl Processor {
         // created. On Linux the descriptor stays open across the merge
         // (and its FFmpeg child), so native copies and FFmpeg write the
         // reserved inode, never a replacement at the staging pathname.
-        self.merge_into_stage_retaining(&group.files, &mut staged_file, &staged_path)?;
+        let merge_mode =
+            self.merge_into_stage_retaining(&group.files, &mut staged_file, &staged_path)?;
+        let audio_action = match merge_mode {
+            crate::merge::MergeMode::Copy => crate::job::AudioAction::StreamCopy,
+            crate::merge::MergeMode::Transcode => crate::job::AudioAction::Transcode,
+        };
+        let processing_stamp = job
+            .processing_stamp
+            .map(|_| crate::job::ProcessingStampResult::bragibooks_v1(audio_action));
         // Refuse a replaced staging entry even when the merge safely wrote
         // the reserved inode rather than the attacker's symlink target.
         self.verify_output_in_root(&staged_path).map_err(|source| {
@@ -1200,6 +1213,15 @@ impl Processor {
                 path: staged_path.clone(),
                 source: Box::new(ProcessorError::Tagging(e)),
             })?;
+
+        if processing_stamp.is_some() {
+            self.tagger
+                .write_processing_stamp_file(&mut staged_media, &staged_path, audio_action)
+                .map_err(|e| ProcessorError::RetainedStaged {
+                    path: staged_path.clone(),
+                    source: Box::new(ProcessorError::Tagging(e)),
+                })?;
+        }
 
         // Cover policy across the whole path. Sidecars are staged siblings,
         // exposed only after the media publication succeeds, so a job that
@@ -1396,14 +1418,15 @@ impl Processor {
         // media publication is validated to lie inside the root; an invalid
         // mapping is a diagnosed failure (the machine contract forbids an
         // invented fallback path), not a fabricated artifact.
-        let mut published = vec![
-            crate::job::Artifact::from_absolute(&publication_root, &output_path).ok_or_else(|| {
+        let mut audio_artifact = crate::job::Artifact::from_absolute(&publication_root, &output_path)
+            .ok_or_else(|| {
                 ProcessorError::OutputDirCreation(format!(
                     "Published output {} no longer maps inside the job output root; refusing to report it",
                     output_path.display()
                 ))
-            })?,
-        ];
+            })?;
+        audio_artifact.processing_stamp = processing_stamp.filter(|_| audio_artifact.exists);
+        let mut published = vec![audio_artifact];
         // The absolute paths this run actually published; the final
         // `artifacts` enumerates exactly these, never probed sibling names.
         let mut published_paths = vec![output_path.clone()];
@@ -1476,6 +1499,7 @@ impl Processor {
             files_moved,
             artifacts,
             publication_root: Some(publication_root),
+            processing_stamp,
         })
     }
 
@@ -1654,13 +1678,16 @@ impl Processor {
         &self,
         files: &[AudioFile],
         staged_file: &mut std::fs::File,
-    ) -> crate::merge::Result<()> {
+    ) -> crate::merge::Result<crate::merge::MergeMode> {
         use std::os::fd::AsRawFd;
 
         if files.len() == 1
             && crate::merge::MergeMode::from_files(files) == crate::merge::MergeMode::Copy
         {
-            return self.merger.copy_single_file_into(&files[0], staged_file);
+            return self
+                .merger
+                .copy_single_file_into(&files[0], staged_file)
+                .map(|()| crate::merge::MergeMode::Copy);
         }
         let fd = staged_file.as_raw_fd();
         // SAFETY: the File owns fd for this entire synchronous merge.
@@ -1671,7 +1698,7 @@ impl Processor {
         let job = MergeJob::new(files.to_vec(), PathBuf::from(format!("/proc/self/fd/{fd}")))
             .with_threads(self.config.num_cpus)
             .with_format("mp4");
-        let result = self.merger.merge(&job).map(|_| ());
+        let result = self.merger.merge(&job).map(|_| job.mode);
         let restored = unsafe { libc::fcntl(fd, libc::F_SETFD, flags) };
         if restored < 0 {
             return Err(MergeError::Io(std::io::Error::last_os_error()));
@@ -1688,7 +1715,7 @@ impl Processor {
         files: &[AudioFile],
         staged_file: &mut std::fs::File,
         staged_path: &std::path::Path,
-    ) -> Result<()> {
+    ) -> Result<crate::merge::MergeMode> {
         self.merge_job_into_stage(files, staged_file).map_err(|e| ProcessorError::RetainedStaged {
             path: staged_path.to_path_buf(),
             source: Box::new(ProcessorError::Merge(e)),
@@ -1700,11 +1727,11 @@ impl Processor {
         files: &[AudioFile],
         staged_file: &mut std::fs::File,
         staged_path: &std::path::Path,
-    ) -> Result<()> {
+    ) -> Result<crate::merge::MergeMode> {
         // Unreachable: job execution is refused on non-Linux platforms
         // before any stage is created (see `job_execution_supported`).
-        let _ = (files, staged_file, staged_path);
-        Ok(())
+        let _ = (staged_file, staged_path);
+        Ok(crate::merge::MergeMode::from_files(files))
     }
 
     /// Test-only staging basename for deterministic pre-install races.
@@ -2325,7 +2352,12 @@ impl Processor {
             .artifacts
             .iter()
             .filter_map(|path| {
-                let artifact = crate::job::Artifact::from_absolute(root, path);
+                let mut artifact = crate::job::Artifact::from_absolute(root, path);
+                if let Some(audio) = artifact.as_mut() {
+                    if audio.kind == "audio" && audio.exists && path == &result.output_file {
+                        audio.processing_stamp = result.processing_stamp;
+                    }
+                }
                 if artifact.is_none() {
                     warn!(
                         "Produced artifact {} is outside its publication-time output root; omitted",
@@ -4426,6 +4458,7 @@ mod tests {
             files_moved: false,
             artifacts: vec![output],
             publication_root: Some(publication_root),
+            processing_stamp: None,
         };
         let artifacts = processor.artifacts_for_result(&result);
         assert_eq!(artifacts.len(), 1, "root retargeting must not erase a successful publication");

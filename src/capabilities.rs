@@ -30,6 +30,8 @@ pub struct Capabilities {
     pub cover_policies: CoverPolicies,
     /// The chapter policies a job can select.
     pub chapter_policies: ChapterPolicies,
+    /// The named processing-stamp presets accepted by a job.
+    pub processing_stamps: Vec<&'static str>,
 }
 
 /// One supported path token and what it substitutes.
@@ -91,6 +93,7 @@ impl Capabilities {
                 variants: vec!["write", "preserve", "clear"],
                 constraint: "preserve requires a single natively-copyable input file",
             },
+            processing_stamps: vec!["bragibooks_v1"],
         }
     }
 
@@ -170,6 +173,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["resolver_version"], RESOLVER_VERSION);
+        assert_eq!(parsed["processing_stamps"], serde_json::json!(["bragibooks_v1"]));
         // The resolver version is the compatibility identity callers compare
         // across runs; bump it whenever a token or substitution rule changes.
         assert_eq!(parsed["resolver_version"], "3");

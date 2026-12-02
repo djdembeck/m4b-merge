@@ -889,6 +889,40 @@ impl Tagger {
         Ok(())
     }
 
+    /// Write the selected processing stamp to a staged media file.
+    ///
+    /// This changes only the two BragiBooks v1 freeform items. Existing
+    /// values are removed first so each item has exactly one UTF-8 value.
+    pub(crate) fn write_processing_stamp_file(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        audio_action: crate::job::AudioAction,
+    ) -> Result<()> {
+        let mut tag = mp4ameta::Tag::read_from(file).map_err(|e| {
+            TaggingError::Mp4Meta(format!("Failed to read tags for processing stamp: {e}"))
+        })?;
+
+        let processor_ident =
+            mp4ameta::FreeformIdent::new_static("org.bragibooks", "BRAGIBOOKS_PROCESSOR");
+        tag.remove_data_of(&processor_ident);
+        tag.set_data(processor_ident, mp4ameta::Data::Utf8("BragiBooks".to_owned()));
+
+        let action_ident =
+            mp4ameta::FreeformIdent::new_static("org.bragibooks", "BRAGIBOOKS_AUDIO_ACTION");
+        tag.remove_data_of(&action_ident);
+        let action = match audio_action {
+            crate::job::AudioAction::StreamCopy => "stream_copy",
+            crate::job::AudioAction::Transcode => "transcode",
+        };
+        tag.set_data(action_ident, mp4ameta::Data::Utf8(action.to_owned()));
+
+        tag.write_to(file)
+            .map_err(|e| TaggingError::Mp4Meta(format!("Failed to write processing stamp: {e}")))?;
+        info!("Wrote BragiBooks processing stamp to: {}", path.display());
+        Ok(())
+    }
+
     /// True when no policy mutates an atom: an all-preserve set can skip the
     /// file write entirely, keeping the output byte-identical to the input.
     /// The job pipeline uses this to report `metadata_applied` truthfully

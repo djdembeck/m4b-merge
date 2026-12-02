@@ -153,6 +153,7 @@ book id is authoritative and a conflicting override is ignored.
   },
   "output_root": "/library",
   "path_format": "{author}/{title}",
+  "processing_stamp": "bragibooks_v1",
   "title": "write",
   "subtitle": "preserve",
   "authors": "write",
@@ -208,6 +209,16 @@ Field semantics:
   `preserve` (default), `write`, or `clear`. A `write` requires the effective
   value to be non-blank, and fails the job if it is not. `preserve` fields
   keep the file's existing values even when the effective metadata lacks them.
+- `processing_stamp` — optional. Omit it to keep the current behavior. The
+  only accepted value is `"bragibooks_v1"`, which `--capabilities` advertises.
+  An unsupported value fails when the engine loads the job, before it changes
+  source media or creates output files. The preset writes or replaces one
+  UTF-8 file-level MP4 freeform atom for each of `BRAGIBOOKS_PROCESSOR` and
+  `BRAGIBOOKS_AUDIO_ACTION`, under `mean=org.bragibooks`. It writes both atoms
+  to staging before publication. The action is `stream_copy` when processing
+  keeps the encoded audio and `transcode` when processing encodes output audio.
+  With all scalar policies set to `preserve`, the preset changes only these
+  two atoms. Other metadata and provenance atoms stay as they were.
 - `cover` — `write_url` (default; embeds the provider cover URL when the
   resolved metadata carries one — the legacy baseline), `{"write":
   "/absolute/path"}` (local file; the path must lie inside the job's
@@ -284,6 +295,14 @@ Every produced output and sidecar is enumerated; artifact paths are
 absolute-path fallback). `input_files` are relative to that root when they
 lie inside it and `[redacted]` otherwise; they are not artifacts. Errors use
 `output_root` in place of the root and redact other absolute filesystem paths.
+When the job requests a processing stamp, a successfully published audio
+artifact includes `processing_stamp`. Its value is
+`{"processor":"BragiBooks","audio_action":"stream_copy"}` or
+`{"processor":"BragiBooks","audio_action":"transcode"}`. Unstamped jobs do
+not report it, even when an input already has these atoms. Sidecars and staged
+or failed artifacts do not include it. This records this run's operation. It
+does not describe later changes made by another tool.
+
 On job failure, `preserved_artifacts` lists recoverable non-empty staging
 files retained on disk, also relative to the validated root. Empty or invalid
 stages remain on disk but are not reported as recoverable artifacts. A
@@ -422,7 +441,9 @@ back to `output.m4b`.
 `m4b-merge --capabilities` prints the build's machine-readable identity and
 vocabulary as JSON: the accepted `schema_version`, the output-path
 `resolver_version`, the default template, every supported path token with its
-substitution semantics, and the field/cover/chapter policy vocabulary.
+substitution semantics, the field, cover, and chapter policies, and the
+supported processing-stamp presets. The `processing_stamps` array includes
+`"bragibooks_v1"`.
 Callers build pickers, examples, and validation from this document instead of
 maintaining their own registry, and reject protocol/resolver versions they do
 not understand. The command is self-contained (no FFmpeg, job, or network).
