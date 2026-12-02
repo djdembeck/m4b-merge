@@ -899,7 +899,12 @@ impl Tagger {
         path: &Path,
         audio_action: crate::job::AudioAction,
     ) -> Result<()> {
-        let mut tag = mp4ameta::Tag::read_from(file).map_err(|e| {
+        let read_config = mp4ameta::ReadConfig {
+            read_meta_items: true,
+            read_image_data: true,
+            ..mp4ameta::ReadConfig::NONE
+        };
+        let mut tag = mp4ameta::Tag::read_with(file, &read_config).map_err(|e| {
             TaggingError::Mp4Meta(format!("Failed to read tags for processing stamp: {e}"))
         })?;
 
@@ -917,7 +922,9 @@ impl Tagger {
         };
         tag.set_data(action_ident, mp4ameta::Data::Utf8(action.to_owned()));
 
-        tag.write_to(file)
+        let write_config =
+            mp4ameta::WriteConfig { write_meta_items: true, ..mp4ameta::WriteConfig::NONE };
+        tag.write_with(file, &write_config)
             .map_err(|e| TaggingError::Mp4Meta(format!("Failed to write processing stamp: {e}")))?;
         info!("Wrote BragiBooks processing stamp to: {}", path.display());
         Ok(())

@@ -1,12 +1,13 @@
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
 use tempfile::TempDir;
 
 fn binary_path() -> PathBuf {
-    std::env::var_os("CARGO_BIN_EXE_m4b-merge")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("target/debug/m4b-merge"))
+    PathBuf::from(env!("CARGO_BIN_EXE_m4b-merge"))
 }
 
 fn ffmpeg_available() -> bool {
@@ -43,13 +44,32 @@ fn generate_audio(path: &Path, codec: &str, frequency: u32, duration: &str) {
     );
 }
 
-fn create_tagged_m4b(path: &Path) {
+fn create_tagged_m4b(path: &Path) -> Vec<u8> {
     generate_audio(path, "aac", 440, "1.5");
+    let cover_path = path.with_extension("cover.png");
+    let cover_output = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=32x32", "-frames:v", "1", "-y"])
+        .arg(&cover_path)
+        .output()
+        .expect("ffmpeg should generate cover art");
+    assert!(
+        cover_output.status.success(),
+        "ffmpeg should generate cover art: {}",
+        String::from_utf8_lossy(&cover_output.stderr)
+    );
+    let cover = fs::read(&cover_path).expect("read generated cover art");
+    fs::remove_file(&cover_path).expect("remove generated cover art");
+
     let mut tag = mp4ameta::Tag::read_from_path(path).expect("read synthetic M4B");
     tag.set_title("Fixture Book");
     tag.set_album("Fixture Book");
     tag.set_artist("Fixture Author");
     tag.set_encoder("FixtureEncoder");
+    tag.set_artwork(mp4ameta::Img::png(cover.clone()));
+    tag.chapter_list_mut().extend([
+        mp4ameta::Chapter::new(Duration::ZERO, "Fixture Chapter One"),
+        mp4ameta::Chapter::new(Duration::from_millis(750), "Fixture Chapter Two"),
+    ]);
 
     let processor_ident =
         mp4ameta::FreeformIdent::new_static("org.bragibooks", "BRAGIBOOKS_PROCESSOR");
@@ -64,6 +84,7 @@ fn create_tagged_m4b(path: &Path) {
     let unrelated_ident = mp4ameta::FreeformIdent::new_static("org.example", "KEEP");
     tag.set_data(unrelated_ident, mp4ameta::Data::Utf8("KeepThis".to_owned()));
     tag.write_to_path(path).expect("write synthetic M4B metadata");
+    cover
 }
 
 fn make_job(
@@ -299,6 +320,50 @@ fn mdat_payloads(bytes: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
+fn chapter_list_payloads(bytes: &[u8]) -> Vec<&[u8]> {
+    fn visit<'a>(bytes: &'a [u8], found: &mut Vec<&'a [u8]>) {
+        for atom in parse_atoms(bytes) {
+            if atom.kind == *b"chpl" {
+                found.push(atom.payload);
+            } else if matches!(
+                &atom.kind,
+                b"moov"
+                    | b"udta"
+                    | b"meta"
+                    | b"ilst"
+                    | b"trak"
+                    | b"mdia"
+                    | b"minf"
+                    | b"stbl"
+                    | b"edts"
+                    | b"mvex"
+                    | b"moof"
+                    | b"traf"
+                    | b"mfra"
+                    | b"dinf"
+            ) {
+                let contents = if atom.kind == *b"meta" {
+                    atom.payload.get(4..).expect("meta full-box header")
+                } else {
+                    atom.payload
+                };
+                visit(contents, found);
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    visit(bytes, &mut found);
+    found
+}
+
+fn assert_preserved_cover(path: &Path, expected: &[u8]) {
+    let tag = mp4ameta::Tag::read_from_path(path).expect("read output cover");
+    let artwork = tag.artwork().expect("output keeps embedded cover");
+    assert!(artwork.fmt.is_png(), "fixture cover remains PNG");
+    assert_eq!(artwork.data, expected);
+}
+
 fn assert_preserved_metadata(path: &Path) {
     let tag = mp4ameta::Tag::read_from_path(path).expect("read output metadata");
     assert_eq!(tag.title(), Some("Fixture Book"));
@@ -317,8 +382,16 @@ fn processing_stamp_job_contract() {
 
     let temp = TempDir::new().expect("temporary fixture directory");
     let source = temp.path().join("source.m4b");
-    create_tagged_m4b(&source);
+    let cover = create_tagged_m4b(&source);
     let source_before = fs::read(&source).expect("read source fixture");
+    let source_chapter_lists = chapter_list_payloads(&source_before);
+    assert_eq!(source_chapter_lists.len(), 1, "fixture has one chapter-list atom");
+    let source_tag = mp4ameta::Tag::read_from_path(&source).expect("read source fixture tag");
+    assert_eq!(
+        source_tag.chapter_list().iter().map(|chapter| chapter.title.as_str()).collect::<Vec<_>>(),
+        ["Fixture Chapter One", "Fixture Chapter Two"]
+    );
+    assert_preserved_cover(&source, &cover);
     let source_atoms = collect_freeforms(&source_before);
     for name in ["BRAGIBOOKS_PROCESSOR", "BRAGIBOOKS_AUDIO_ACTION"] {
         let previous_values =
@@ -376,8 +449,14 @@ fn processing_stamp_job_contract() {
     assert_stamp_result(artifact_of_kind(&result, "audio"), "stream_copy");
     assert_stamp_atoms(&stamped_output, "stream_copy");
     assert_preserved_metadata(&stamped_output);
+    assert_preserved_cover(&stamped_output, &cover);
     let stamped_bytes = fs::read(&stamped_output).unwrap();
     assert_eq!(mdat_payloads(&source_before), mdat_payloads(&stamped_bytes));
+    assert_eq!(
+        chapter_list_payloads(&stamped_bytes),
+        source_chapter_lists,
+        "processing stamp must leave the chapter-list atom payload unchanged"
+    );
     let stamped_atoms = collect_freeforms(&stamped_bytes);
     let unrelated = matching_freeform(&stamped_atoms, "org.example", "KEEP");
     assert_eq!(unrelated.len(), 1);
