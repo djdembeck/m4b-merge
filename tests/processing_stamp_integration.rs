@@ -488,6 +488,9 @@ fn processing_stamp_job_contract() {
     successful_job(&result, &output);
     let sidecar_audio = artifact_of_kind(&result, "audio");
     assert_stamp_result(sidecar_audio, "stream_copy");
+    let sidecar_output = sidecar_output_root.join("Fixture Book.m4b");
+    assert_stamp_atoms(&sidecar_output, "stream_copy");
+    assert_preserved_cover(&sidecar_output, &cover);
     let sidecar = artifact_of_kind(&result, "sidecar");
     assert!(sidecar.get("processing_stamp").is_none());
 
