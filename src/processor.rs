@@ -177,6 +177,42 @@ pub struct ProcessingResult {
     pub processing_stamp: Option<crate::job::ProcessingStampResult>,
 }
 
+/// Keeps a stamped publication inode alive until the run's final progress
+/// callback has completed and the reported path has been checked again.
+#[derive(Debug)]
+struct PublishedAudioPin {
+    output_path: PathBuf,
+    relative_path: Option<String>,
+    _file: std::fs::File,
+}
+
+impl PublishedAudioPin {
+    fn matches_path(&self, path: &std::path::Path) -> bool {
+        if path != self.output_path {
+            return false;
+        }
+
+        #[cfg(unix)]
+        {
+            let Ok(expected) = self._file.metadata() else {
+                return false;
+            };
+            let Ok(actual) = std::fs::symlink_metadata(path) else {
+                return false;
+            };
+            if !expected.file_type().is_file() || !actual.file_type().is_file() {
+                return false;
+            }
+            use std::os::unix::fs::MetadataExt;
+            (expected.dev(), expected.ino()) == (actual.dev(), actual.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
 /// Progress information during processing
 #[derive(Debug, Clone)]
 pub struct ProcessingProgress {
@@ -582,6 +618,9 @@ impl Processor {
         let mut results = Vec::new();
         let mut failed_groups: Vec<(String, String)> = Vec::new();
         let mut outcomes: Vec<GroupOutcomes> = Vec::new();
+        // Structured job inputs form one group, so a run can publish at most
+        // one stamped audio inode. Ordinary runs never populate this pin.
+        let mut published_audio_pin = None;
         let total_groups = groups.len();
 
         for (idx, group) in groups.iter().enumerate() {
@@ -593,7 +632,16 @@ impl Processor {
                 message: format!("Processing group '{}'...", group.name),
             });
 
-            match self.process_group(group, progress_handler, resolved_job.as_ref()).await {
+            let group_result = self
+                .process_group_with_pin(
+                    group,
+                    progress_handler,
+                    resolved_job.as_ref(),
+                    &mut published_audio_pin,
+                )
+                .await;
+
+            match group_result {
                 Ok(result) => {
                     outcomes.push(GroupOutcomes {
                         group: group.name.clone(),
@@ -671,16 +719,14 @@ impl Processor {
             }
         }
 
-        if results.is_empty() {
+        let (complete, detail) = if results.is_empty() {
             let detail = outcomes
                 .iter()
                 .map(|o| format!("{}: {}", o.group, o.error.as_deref().unwrap_or("unknown error")))
                 .collect::<Vec<_>>()
                 .join("; ");
-            return Ok(RunOutcome { results, outcomes, complete: false, detail });
-        }
-
-        if !failed_groups.is_empty() {
+            (false, detail)
+        } else if !failed_groups.is_empty() {
             let detail = format!(
                 "{} of {} groups succeeded; failed: {}",
                 results.len(),
@@ -691,29 +737,47 @@ impl Processor {
                     .collect::<Vec<_>>()
                     .join("; ")
             );
-            return Ok(RunOutcome { results, outcomes, complete: false, detail });
-        }
+            (false, detail)
+        } else {
+            progress_handler.on_progress(ProcessingProgress {
+                stage: ProcessingStage::Complete,
+                current_file: None,
+                total_files: total_groups,
+                completed_files: results.len(),
+                message: format!("Completed processing {} audiobooks", results.len()),
+            });
+            (true, String::new())
+        };
 
-        progress_handler.on_progress(ProcessingProgress {
-            stage: ProcessingStage::Complete,
-            current_file: None,
-            total_files: total_groups,
-            completed_files: results.len(),
-            message: format!("Completed processing {} audiobooks", results.len()),
-        });
-
-        Ok(RunOutcome { results, outcomes, complete: true, detail: String::new() })
+        let mut run_outcome = RunOutcome { results, outcomes, complete, detail };
+        Self::finalize_published_audio_stamp(&mut run_outcome, published_audio_pin.as_ref());
+        Ok(run_outcome)
     }
 
     /// Process a single audio group (audiobook)
+    #[cfg(test)]
     async fn process_group(
         &self,
         group: &AudioGroup,
         progress_handler: &dyn ProgressHandler,
         resolved_job: Option<&crate::job::EffectiveJob>,
     ) -> Result<ProcessingResult> {
+        let mut published_audio_pin = None;
+        self.process_group_with_pin(group, progress_handler, resolved_job, &mut published_audio_pin)
+            .await
+    }
+
+    async fn process_group_with_pin(
+        &self,
+        group: &AudioGroup,
+        progress_handler: &dyn ProgressHandler,
+        resolved_job: Option<&crate::job::EffectiveJob>,
+        published_audio_pin: &mut Option<PublishedAudioPin>,
+    ) -> Result<ProcessingResult> {
         if let Some(job) = &self.job {
-            return self.process_group_job(group, job, resolved_job, progress_handler).await;
+            return self
+                .process_group_job(group, job, resolved_job, progress_handler, published_audio_pin)
+                .await;
         }
 
         let input_paths: Vec<PathBuf> = group.files.iter().map(|f| f.path.clone()).collect();
@@ -1001,6 +1065,7 @@ impl Processor {
         job: &crate::job::Job,
         resolved_job: Option<&crate::job::EffectiveJob>,
         progress_handler: &dyn ProgressHandler,
+        published_audio_pin: &mut Option<PublishedAudioPin>,
     ) -> Result<ProcessingResult> {
         let input_paths: Vec<PathBuf> = group.files.iter().map(|f| f.path.clone()).collect();
         let is_single_input = group.files.len() == 1;
@@ -1409,11 +1474,19 @@ impl Processor {
         // name. Staged sidecars are exposed at their final names only after
         // the media publication has won, so a job that loses publication
         // never writes, overwrites, or deletes a winner's sidecar.
-        let (publication_root, published_identity) =
-            self.publish_job_output(&output_path, &staged_path, &mut staged_media)?;
-        let processing_stamp =
-            processing_stamp.map(|stamp| stamp.with_published_file_identity(published_identity));
-        drop(staged_media);
+        let (publication_root, published_file) = self.publish_job_output(
+            &output_path,
+            &staged_path,
+            staged_media,
+            processing_stamp.is_some(),
+        )?;
+        if let Some(file) = published_file {
+            *published_audio_pin = Some(PublishedAudioPin {
+                output_path: output_path.clone(),
+                relative_path: None,
+                _file: file,
+            });
+        }
         // Artifacts published so far: the media first, then each sidecar as
         // its final name wins. Any post-publication failure carries this
         // list, so the machine result reports every file left on disk. The
@@ -1427,8 +1500,10 @@ impl Processor {
                     output_path.display()
                 ))
             })?;
-        audio_artifact.processing_stamp = processing_stamp
-            .filter(|stamp| Self::published_audio_matches_path(&output_path, stamp));
+        audio_artifact.processing_stamp = processing_stamp;
+        if let Some(pin) = published_audio_pin.as_mut() {
+            pin.relative_path = Some(audio_artifact.relative_path.clone());
+        }
         let mut published = vec![audio_artifact];
         // The absolute paths this run actually published; the final
         // `artifacts` enumerates exactly these, never probed sibling names.
@@ -1440,7 +1515,6 @@ impl Processor {
                 &staged_sidecar.file,
             );
             if let Err(e) = sidecar_result {
-                Self::retain_current_audio_stamp(&mut published, &output_path);
                 return Err(ProcessorError::SidecarFailed {
                     source: Box::new(e),
                     artifacts: published,
@@ -1455,7 +1529,6 @@ impl Processor {
         }
         for final_sidecar in remove_after_publish {
             if let Err(e) = self.remove_job_sidecar(&final_sidecar) {
-                Self::retain_current_audio_stamp(&mut published, &output_path);
                 return Err(ProcessorError::SidecarCleanupFailed {
                     source: Box::new(e),
                     artifacts: published,
@@ -1749,43 +1822,27 @@ impl Processor {
         format!(".m4b-merge-staging-{}-{nanos}", std::process::id())
     }
 
-    /// The (dev, ino) identity of a `stat` result, with both values
-    /// normalized to u64 (device is i32 on Apple, inode is u16 on Windows)
-    /// so identities compare consistently on every platform. Callers exist
-    /// only in the unix pipeline, so non-unix builds keep this as inert.
-    fn published_audio_matches_path(
-        path: &std::path::Path,
-        stamp: &crate::job::ProcessingStampResult,
-    ) -> bool {
-        #[cfg(unix)]
-        {
-            let Some(expected) = stamp.published_file_identity() else {
-                return false;
-            };
-            let Ok(metadata) = std::fs::symlink_metadata(path) else {
-                return false;
-            };
-            if !metadata.file_type().is_file() {
-                return false;
-            }
-            use std::os::unix::fs::MetadataExt;
-            (metadata.dev(), metadata.ino()) == expected
+    fn finalize_published_audio_stamp(run: &mut RunOutcome, pin: Option<&PublishedAudioPin>) {
+        let Some(pin) = pin else {
+            return;
+        };
+        if pin.matches_path(&pin.output_path) {
+            return;
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (path, stamp);
-            false
-        }
-    }
 
-    fn retain_current_audio_stamp(
-        artifacts: &mut [crate::job::Artifact],
-        output_path: &std::path::Path,
-    ) {
-        if let Some(audio) = artifacts.iter_mut().find(|artifact| artifact.kind == "audio") {
-            audio.processing_stamp = audio
-                .processing_stamp
-                .filter(|stamp| Self::published_audio_matches_path(output_path, stamp));
+        for result in &mut run.results {
+            if result.output_file == pin.output_path {
+                result.processing_stamp = None;
+            }
+        }
+        if let Some(relative_path) = pin.relative_path.as_deref() {
+            for artifact in
+                run.outcomes.iter_mut().flat_map(|outcome| outcome.artifacts.iter_mut()).filter(
+                    |artifact| artifact.kind == "audio" && artifact.relative_path == relative_path,
+                )
+            {
+                artifact.processing_stamp = None;
+            }
         }
     }
 
@@ -1815,16 +1872,20 @@ impl Processor {
     /// collision without being read, renamed, or overwritten. Valid staged
     /// media is retained and reported as recoverable when publication fails.
     /// Sidecars are staged siblings published (and policy-required removals
-    /// applied) only after this call has won the final name.
+    /// applied) only after this call has won the final name. When requested
+    /// for a stamped output, return an open handle for the published inode;
+    /// unstamped outputs retain no publication descriptor.
     fn publish_job_output(
         &self,
         output_path: &std::path::Path,
         staged_path: &std::path::Path,
-        staged_file: &mut std::fs::File,
-    ) -> Result<(PathBuf, Option<(u64, u64)>)> {
+        staged_file: std::fs::File,
+        retain_audio_pin: bool,
+    ) -> Result<(PathBuf, Option<std::fs::File>)> {
         let job = self.job.as_ref().ok_or_else(|| self.output_root_escape(output_path))?;
         let root =
             std::fs::canonicalize(&job.output_root).unwrap_or_else(|_| job.output_root.clone());
+        let mut staged_file = Some(staged_file);
         let publish = (|| {
             if staged_path.parent() != output_path.parent() {
                 return Err(self.output_root_escape(staged_path));
@@ -1834,7 +1895,6 @@ impl Processor {
                 use std::ffi::CString;
                 use std::os::fd::AsRawFd;
                 use std::os::unix::ffi::OsStrExt;
-                use std::os::unix::fs::MetadataExt;
 
                 let dirfd = pin_parent_in_root(output_path, &root)
                     .ok_or_else(|| self.output_root_escape(output_path))?;
@@ -1855,7 +1915,10 @@ impl Processor {
                 // the final name — the swap cannot redirect what is
                 // published, and a foreign final entry is still a
                 // diagnosed collision.
-                let fd = staged_file.as_raw_fd();
+                let fd = staged_file
+                    .as_ref()
+                    .expect("staged descriptor remains available before publication")
+                    .as_raw_fd();
                 let mut fd_meta = unsafe { std::mem::zeroed() };
                 if unsafe { libc::fstat(fd, &mut fd_meta) } != 0
                     || fd_meta.st_mode & libc::S_IFMT != libc::S_IFREG
@@ -1875,7 +1938,7 @@ impl Processor {
                     && path_stat.st_mode & libc::S_IFMT == libc::S_IFREG
                     && path_stat.st_ino == fd_meta.st_ino
                     && path_stat.st_dev == fd_meta.st_dev;
-                let published_identity;
+                let published_file;
                 if !path_is_reserved_inode {
                     // The staging path no longer names our inode: create
                     // the final name with O_EXCL and copy the reserved
@@ -1904,16 +1967,20 @@ impl Processor {
                     }
                     let mut final_file = unsafe { std::fs::File::from_raw_fd(fd_final) };
                     let copied = (|| -> std::io::Result<u64> {
-                        staged_file.seek(SeekFrom::Start(0))?;
-                        std::io::copy(&mut *staged_file, &mut final_file)
+                        staged_file
+                            .as_mut()
+                            .expect("staged descriptor remains available for copy")
+                            .seek(SeekFrom::Start(0))?;
+                        std::io::copy(
+                            staged_file
+                                .as_mut()
+                                .expect("staged descriptor remains available for copy"),
+                            &mut final_file,
+                        )
                     })();
                     match copied {
                         Ok(bytes) if bytes == fd_meta.st_size as u64 => {
-                            published_identity = final_file
-                                .metadata()
-                                .ok()
-                                .filter(|metadata| metadata.file_type().is_file())
-                                .map(|metadata| (metadata.dev(), metadata.ino()));
+                            published_file = if retain_audio_pin { Some(final_file) } else { None };
                         }
                         other => {
                             // A failed copy retains the partial file: the
@@ -1982,17 +2049,17 @@ impl Processor {
                             ))
                         });
                     }
-                    published_identity = Some(Self::stat_identity(&fd_meta));
+                    published_file = if retain_audio_pin { staged_file.take() } else { None };
                 }
                 // Leave the stage for caller-owned staging-tree cleanup (B1):
                 // the engine never unlinks staging pathnames.
-                Ok((root.clone(), published_identity))
+                Ok((root.clone(), published_file))
             }
             #[cfg(not(unix))]
             {
                 // Job execution is refused before the merge on every
                 // non-Linux platform; this arm exists for library callers.
-                let _ = staged_file;
+                let _ = (staged_file.take(), retain_audio_pin);
                 let parent =
                     output_path.parent().ok_or_else(|| self.output_root_escape(output_path))?;
                 if self.parent_escapes_root(job, parent)? {
@@ -2405,9 +2472,7 @@ impl Processor {
                 let mut artifact = crate::job::Artifact::from_absolute(root, path);
                 if let Some(audio) = artifact.as_mut() {
                     if audio.kind == "audio" && audio.exists && path == &result.output_file {
-                        audio.processing_stamp = result
-                            .processing_stamp
-                            .filter(|stamp| Self::published_audio_matches_path(path, stamp));
+                        audio.processing_stamp = result.processing_stamp;
                     }
                 }
                 if artifact.is_none() {
@@ -3705,10 +3770,9 @@ mod tests {
         let external = outside.join("Pub.m4b");
         std::fs::write(&external, b"external").unwrap();
         std::os::unix::fs::symlink(&external, &output_path).unwrap();
-        let mut staged_file =
-            std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
+        let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
         let error =
-            processor.publish_job_output(&output_path, &staged, &mut staged_file).unwrap_err();
+            processor.publish_job_output(&output_path, &staged, staged_file, false).unwrap_err();
         assert!(error.to_string().contains("refusing to overwrite"), "{error}");
         assert_eq!(std::fs::read(&external).unwrap(), b"external");
         assert!(std::fs::symlink_metadata(&output_path).unwrap().file_type().is_symlink());
@@ -3716,11 +3780,70 @@ mod tests {
 
         // Publication leaves both names linked to the completed media.
         std::fs::remove_file(&output_path).unwrap();
-        let mut staged_file =
-            std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
-        processor.publish_job_output(&output_path, &staged, &mut staged_file).unwrap();
+        let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
+        let (_, pinned_file) =
+            processor.publish_job_output(&output_path, &staged, staged_file, false).unwrap();
+        assert!(pinned_file.is_none(), "unstamped publication must not retain a descriptor");
         assert_eq!(std::fs::read(&output_path).unwrap(), b"staged audio");
         assert_eq!(std::fs::read(&staged).unwrap(), b"staged audio");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_returns_native_inode_pin() {
+        let temp = TempDir::new().unwrap();
+        let (processor, _root, output, staged) = pub_setup(&temp);
+        std::fs::write(&staged, b"staged audio").unwrap();
+        let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
+
+        let (publication_root, pinned_file) =
+            processor.publish_job_output(&output, &staged, staged_file, true).unwrap();
+        assert_eq!(
+            publication_root,
+            std::fs::canonicalize(&processor.job.as_ref().unwrap().output_root).unwrap()
+        );
+        let pin = PublishedAudioPin {
+            output_path: output.clone(),
+            relative_path: None,
+            _file: pinned_file.expect("stamped native publication retains its descriptor"),
+        };
+        assert!(pin.matches_path(&output), "the output must name the pinned inode");
+        std::fs::remove_file(&staged).unwrap();
+        assert!(pin.matches_path(&output), "the open descriptor survives stage unlink");
+
+        let replacement = output.with_file_name("replacement.m4b");
+        std::fs::write(&replacement, b"replacement audio").unwrap();
+        std::fs::rename(replacement, &output).unwrap();
+        assert!(!pin.matches_path(&output), "a replacement inode must not inherit the stamp");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_returns_copy_inode_pin() {
+        let temp = TempDir::new().unwrap();
+        let (processor, _root, output, staged) = pub_setup(&temp);
+        std::fs::write(&staged, b"staged audio").unwrap();
+        let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
+        std::fs::remove_file(&staged).unwrap();
+
+        let (publication_root, pinned_file) =
+            processor.publish_job_output(&output, &staged, staged_file, true).unwrap();
+        assert_eq!(
+            publication_root,
+            std::fs::canonicalize(&processor.job.as_ref().unwrap().output_root).unwrap()
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"staged audio");
+        let pin = PublishedAudioPin {
+            output_path: output.clone(),
+            relative_path: None,
+            _file: pinned_file.expect("stamped copy publication retains its descriptor"),
+        };
+        assert!(pin.matches_path(&output), "the copied output must name the pinned inode");
+
+        let replacement = output.with_file_name("replacement.m4b");
+        std::fs::write(&replacement, b"replacement audio").unwrap();
+        std::fs::rename(replacement, &output).unwrap();
+        assert!(!pin.matches_path(&output), "a replacement inode must not inherit the stamp");
     }
 
     #[cfg(unix)]
@@ -3732,8 +3855,7 @@ mod tests {
 
         // The descriptor is reserved before the parent swap, exactly as
         // execution does: the staged entry is opened once and held.
-        let mut staged_file =
-            std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
+        let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
 
         // The parent is renamed and replaced by a symlink whose target
         // contains a same-named file: publication must refuse without
@@ -3749,7 +3871,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, parent).unwrap();
 
         let err =
-            processor.publish_job_output(&output_path, &staged, &mut staged_file).unwrap_err();
+            processor.publish_job_output(&output_path, &staged, staged_file, false).unwrap_err();
         assert!(err.to_string().contains("output root"), "{err}");
         assert_eq!(
             std::fs::read(&external).expect("external file survived"),
@@ -4362,9 +4484,8 @@ mod tests {
         processor.verify_output_in_root(&staged).unwrap();
         std::fs::write(&output, b"foreign bytes must survive").unwrap();
 
-        let mut staged_file =
-            std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
-        let error = processor.publish_job_output(&output, &staged, &mut staged_file).unwrap_err();
+        let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
+        let error = processor.publish_job_output(&output, &staged, staged_file, false).unwrap_err();
         assert!(error.to_string().contains("refusing to overwrite"), "{error}");
         assert_eq!(std::fs::read(&output).unwrap(), b"foreign bytes must survive");
         assert_eq!(std::fs::read(&staged).unwrap(), b"completed staged audio");
@@ -4393,11 +4514,11 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let (processor, _root, output_path, staged) = pub_setup(&temp);
         std::fs::write(&staged, b"staged audio").unwrap();
-        let mut staged_file = std::fs::OpenOptions::new().write(true).open(&staged).unwrap();
+        let staged_file = std::fs::OpenOptions::new().write(true).open(&staged).unwrap();
         std::fs::remove_file(&staged).unwrap();
 
         let error =
-            processor.publish_job_output(&output_path, &staged, &mut staged_file).unwrap_err();
+            processor.publish_job_output(&output_path, &staged, staged_file, false).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("left in place"), "{message}");
         // The partial output is retained at the final name, not removed.
@@ -4487,6 +4608,128 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn published_stamp_is_omitted_after_complete_callback_replacement() {
+        struct ReplaceOnComplete {
+            output: PathBuf,
+            replacement: PathBuf,
+        }
+        impl ProgressHandler for ReplaceOnComplete {
+            fn on_progress(&self, progress: ProcessingProgress) {
+                if progress.stage == ProcessingStage::Complete {
+                    std::fs::write(&self.replacement, b"replacement output").unwrap();
+                    std::fs::rename(&self.replacement, &self.output).unwrap();
+                }
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let (mut processor, _root, output, _) = pub_setup(&temp);
+        processor.config.completed_directory = None;
+        let job = processor.job.as_mut().unwrap();
+        job.processing_stamp = Some(crate::job::ProcessingStampPreset::BragibooksV1);
+        job.chapters = crate::job::ChaptersPolicy::Preserve;
+        let inputs = job.inputs.clone();
+        let replacement = output.with_file_name("replacement.m4b");
+        let handler = ReplaceOnComplete { output: output.clone(), replacement };
+
+        let run = processor.run(inputs, &handler).await.unwrap();
+        assert!(run.complete, "{}", run.detail);
+        assert_eq!(std::fs::read(&output).unwrap(), b"replacement output");
+        assert!(run.results[0].processing_stamp.is_none());
+        let audio = run.outcomes[0]
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == "audio")
+            .expect("reported audio artifact");
+        assert!(audio.exists, "exists remains the publication-time snapshot");
+        assert!(audio.processing_stamp.is_none(), "replacement must not inherit the stamp");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn published_stamp_is_omitted_after_error_callback_replacement() {
+        struct ReplaceOnError {
+            output: PathBuf,
+            replacement: PathBuf,
+        }
+        impl ProgressHandler for ReplaceOnError {
+            fn on_progress(&self, progress: ProcessingProgress) {
+                if progress.stage == ProcessingStage::Error {
+                    let tag = mp4ameta::Tag::read_from_path(&self.output)
+                        .expect("read stamped output before the error callback");
+                    let processor_ident = mp4ameta::FreeformIdent::new_static(
+                        "org.bragibooks",
+                        "BRAGIBOOKS_PROCESSOR",
+                    );
+                    assert_eq!(tag.strings_of(&processor_ident).next(), Some("BragiBooks"));
+                    std::fs::write(&self.replacement, b"replacement output").unwrap();
+                    std::fs::rename(&self.replacement, &self.output).unwrap();
+                }
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let (mut processor, _root, output, _) = pub_setup(&temp);
+        processor.config.completed_directory = None;
+        let job = processor.job.as_mut().unwrap();
+        job.processing_stamp = Some(crate::job::ProcessingStampPreset::BragibooksV1);
+        job.chapters = crate::job::ChaptersPolicy::Clear;
+        let inputs = job.inputs.clone();
+        std::fs::create_dir_all(output.with_extension("chapters.txt")).unwrap();
+        let replacement = output.with_file_name("replacement.m4b");
+        let handler = ReplaceOnError { output: output.clone(), replacement };
+
+        let run = processor.run(inputs, &handler).await.unwrap();
+        assert!(!run.complete, "the blocking sidecar directory must fail cleanup");
+        assert_eq!(std::fs::read(&output).unwrap(), b"replacement output");
+        assert!(run.results.is_empty());
+        let audio = run.outcomes[0]
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == "audio")
+            .expect("reported published audio artifact");
+        assert!(audio.exists, "exists remains the publication-time snapshot");
+        assert!(audio.processing_stamp.is_none(), "replacement must not inherit the stamp");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn published_stamp_is_omitted_after_complete_callback_removes_output() {
+        struct RemoveOnComplete {
+            output: PathBuf,
+        }
+        impl ProgressHandler for RemoveOnComplete {
+            fn on_progress(&self, progress: ProcessingProgress) {
+                if progress.stage == ProcessingStage::Complete {
+                    std::fs::remove_file(&self.output).unwrap();
+                }
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let (mut processor, _root, output, _) = pub_setup(&temp);
+        processor.config.completed_directory = None;
+        let job = processor.job.as_mut().unwrap();
+        job.processing_stamp = Some(crate::job::ProcessingStampPreset::BragibooksV1);
+        job.chapters = crate::job::ChaptersPolicy::Preserve;
+        let inputs = job.inputs.clone();
+        let handler = RemoveOnComplete { output: output.clone() };
+
+        let run = processor.run(inputs, &handler).await.unwrap();
+        assert!(run.complete, "{}", run.detail);
+        assert!(!output.exists(), "the Complete callback removes the output");
+        assert!(run.results[0].processing_stamp.is_none());
+        let audio = run.outcomes[0]
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == "audio")
+            .expect("reported audio artifact");
+        assert!(audio.exists, "exists remains the publication-time snapshot");
+        assert!(audio.processing_stamp.is_none(), "a missing output cannot retain its stamp");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn published_stamp_is_omitted_after_output_replacement() {
         struct ReplacePublishedOutput {
             output: PathBuf,
@@ -4540,10 +4783,9 @@ mod tests {
         std::os::unix::fs::symlink(&root, &alias).unwrap();
         processor.job.as_mut().unwrap().output_root = alias.clone();
         std::fs::write(&staged, b"staged audio").unwrap();
-        let mut staged_file =
-            std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
+        let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
         let (publication_root, _) =
-            processor.publish_job_output(&output, &staged, &mut staged_file).unwrap();
+            processor.publish_job_output(&output, &staged, staged_file, false).unwrap();
         assert_eq!(publication_root, std::fs::canonicalize(&root).unwrap());
         std::fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(&replacement, &alias).unwrap();

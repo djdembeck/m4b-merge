@@ -52,47 +52,18 @@ pub enum AudioAction {
 }
 
 /// Historical attribution for a successfully published audio artifact.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ProcessingStampResult {
     /// The processor name recorded by the selected preset.
     processor: &'static str,
     /// The operation that produced the audio stream.
     audio_action: AudioAction,
-    #[serde(skip)]
-    published_file_identity: Option<(u64, u64)>,
 }
-
-impl std::fmt::Debug for ProcessingStampResult {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ProcessingStampResult")
-            .field("processor", &self.processor)
-            .field("audio_action", &self.audio_action)
-            .finish()
-    }
-}
-
-impl PartialEq for ProcessingStampResult {
-    fn eq(&self, other: &Self) -> bool {
-        self.processor == other.processor && self.audio_action == other.audio_action
-    }
-}
-
-impl Eq for ProcessingStampResult {}
 
 impl ProcessingStampResult {
     /// Build the result value for the BragiBooks v1 preset.
     pub(crate) const fn bragibooks_v1(audio_action: AudioAction) -> Self {
-        Self { processor: "BragiBooks", audio_action, published_file_identity: None }
-    }
-
-    pub(crate) fn with_published_file_identity(mut self, identity: Option<(u64, u64)>) -> Self {
-        self.published_file_identity = identity;
-        self
-    }
-
-    pub(crate) const fn published_file_identity(&self) -> Option<(u64, u64)> {
-        self.published_file_identity
+        Self { processor: "BragiBooks", audio_action }
     }
 
     /// Return the processor name recorded by the preset.
