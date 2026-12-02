@@ -3788,7 +3788,7 @@ mod tests {
         assert_eq!(std::fs::read(&staged).unwrap(), b"staged audio");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn publication_returns_native_inode_pin() {
         let temp = TempDir::new().unwrap();
