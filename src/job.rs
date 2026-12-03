@@ -77,6 +77,103 @@ impl ProcessingStampResult {
     }
 }
 
+const MAX_CUSTOM_STAMPS: usize = 64;
+const MAX_CUSTOM_STAMP_NAMESPACE_OR_NAME_BYTES: usize = 128;
+const MAX_CUSTOM_STAMP_VALUE_BYTES: usize = 4096;
+pub(crate) const ENGINE_STAMP_PROCESSOR: &str = "m4b-merge";
+
+/// Additional stamp requests read from a machine job file.
+///
+/// Load this value with [`Job::load_with_machine_stamp_options`] and pass it
+/// to [`crate::processor::Processor::for_job_with_machine_stamp_options`].
+#[derive(Default)]
+pub struct MachineStampOptions {
+    pub(crate) engine_stamp: bool,
+    pub(crate) custom_stamps: Vec<CustomStamp>,
+}
+
+impl MachineStampOptions {
+    pub(crate) fn has_writes(&self) -> bool {
+        self.engine_stamp || !self.custom_stamps.is_empty()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CustomStamp {
+    pub(crate) namespace: String,
+    pub(crate) name: String,
+    pub(crate) value: String,
+}
+
+/// Engine attribution for audio produced by the current job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct EngineStampResult {
+    /// The processor identifier written to the audio file.
+    pub processor: &'static str,
+    /// The build version written to the audio file.
+    pub version: &'static str,
+    /// The audio operation used to produce the file.
+    pub audio_action: AudioAction,
+}
+
+impl EngineStampResult {
+    pub(crate) const fn new(audio_action: AudioAction) -> Self {
+        Self { processor: ENGINE_STAMP_PROCESSOR, version: crate::VERSION, audio_action }
+    }
+}
+
+fn deserialize_engine_stamp<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer)
+        .map_err(|_| <D::Error as serde::de::Error>::custom("engine_stamp must be a boolean"))
+}
+
+fn deserialize_custom_stamps<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<CustomStamp>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CustomStampsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for CustomStampsVisitor {
+        type Value = Vec<CustomStamp>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an array of custom stamp objects")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut stamps =
+                Vec::with_capacity(seq.size_hint().unwrap_or_default().min(MAX_CUSTOM_STAMPS));
+            while stamps.len() < MAX_CUSTOM_STAMPS {
+                match seq.next_element::<CustomStamp>()? {
+                    Some(stamp) => stamps.push(stamp),
+                    None => return Ok(stamps),
+                }
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(<A::Error as serde::de::Error>::custom(
+                    "custom_stamps exceeds its entry limit",
+                ));
+            }
+            Ok(stamps)
+        }
+    }
+
+    deserializer.deserialize_seq(CustomStampsVisitor).map_err(|_| {
+        <D::Error as serde::de::Error>::custom(format!(
+            "custom_stamps must be an array with at most {MAX_CUSTOM_STAMPS} valid stamp objects"
+        ))
+    })
+}
+
 /// Job input errors.
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
@@ -474,6 +571,22 @@ pub struct Job {
 }
 
 impl Job {
+    /// Read a machine job file, including its optional stamp requests.
+    ///
+    /// The returned [`MachineStampOptions`] contains the validated stamp
+    /// requests without changing the public [`Job`] data shape.
+    pub fn load_with_machine_stamp_options(
+        path: &std::path::Path,
+    ) -> Result<(Self, MachineStampOptions)> {
+        let raw = std::fs::read_to_string(path)?;
+        let wire: MachineJobWire = serde_json::from_str(&raw)
+            .map_err(|e| JobError::Parse(format!("{}: {e}", path.display())))?;
+        let (job, options) = wire.into_parts();
+        validate_custom_stamps(&options.custom_stamps)?;
+        job.validate()?;
+        Ok((job, options))
+    }
+
     /// Read and parse a job file, then validate it.
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
@@ -732,6 +845,182 @@ impl Job {
             chapters: Vec::new(),
         })
     }
+}
+
+/// Machine-only options stay outside the public `Job` type. Serde cannot
+/// combine `flatten` with `deny_unknown_fields`, so this strict wire mirror
+/// keeps the legacy loader's unknown- and duplicate-field behavior.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachineJobWire {
+    schema_version: u32,
+    inputs: Vec<PathBuf>,
+    input_provider: Option<ProviderInput>,
+    input_supplied: Option<SuppliedInput>,
+    overrides: Option<OverrideFields>,
+    output_root: PathBuf,
+    #[serde(default)]
+    path_format: String,
+    #[serde(default)]
+    completed_directory: Option<PathBuf>,
+    #[serde(default, deserialize_with = "deserialize_processing_stamp")]
+    processing_stamp: Option<ProcessingStampPreset>,
+    #[serde(default)]
+    source: Option<JobSource>,
+    #[serde(default)]
+    title: TitlePolicy,
+    #[serde(default)]
+    subtitle: SubtitlePolicy,
+    #[serde(default)]
+    authors: FieldPolicy,
+    #[serde(default)]
+    narrators: FieldPolicy,
+    #[serde(default)]
+    series: FieldPolicy,
+    #[serde(default)]
+    description: FieldPolicy,
+    #[serde(default)]
+    genres: FieldPolicy,
+    #[serde(default)]
+    year: FieldPolicy,
+    #[serde(default)]
+    cover: CoverPolicy,
+    #[serde(default)]
+    chapters: ChaptersPolicy,
+    #[serde(default, deserialize_with = "deserialize_engine_stamp")]
+    engine_stamp: bool,
+    #[serde(default, deserialize_with = "deserialize_custom_stamps")]
+    custom_stamps: Vec<CustomStamp>,
+}
+
+impl MachineJobWire {
+    fn into_parts(self) -> (Job, MachineStampOptions) {
+        let Self {
+            schema_version,
+            inputs,
+            input_provider,
+            input_supplied,
+            overrides,
+            output_root,
+            path_format,
+            completed_directory,
+            processing_stamp,
+            source,
+            title,
+            subtitle,
+            authors,
+            narrators,
+            series,
+            description,
+            genres,
+            year,
+            cover,
+            chapters,
+            engine_stamp,
+            custom_stamps,
+        } = self;
+        (
+            Job {
+                schema_version,
+                inputs,
+                input_provider,
+                input_supplied,
+                overrides,
+                output_root,
+                path_format,
+                completed_directory,
+                processing_stamp,
+                source,
+                title,
+                subtitle,
+                authors,
+                narrators,
+                series,
+                description,
+                genres,
+                year,
+                cover,
+                chapters,
+            },
+            MachineStampOptions { engine_stamp, custom_stamps },
+        )
+    }
+}
+
+fn validate_custom_stamps(stamps: &[CustomStamp]) -> Result<()> {
+    if stamps.len() > MAX_CUSTOM_STAMPS {
+        return Err(JobError::Invalid(format!(
+            "custom_stamps may contain at most {MAX_CUSTOM_STAMPS} entries"
+        )));
+    }
+
+    for (index, stamp) in stamps.iter().enumerate() {
+        if stamp.namespace.len() > MAX_CUSTOM_STAMP_NAMESPACE_OR_NAME_BYTES {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].namespace must be at most {MAX_CUSTOM_STAMP_NAMESPACE_OR_NAME_BYTES} bytes"
+            )));
+        }
+        if !is_reverse_dns_namespace(&stamp.namespace) {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].namespace must use reverse-DNS-style ASCII labels"
+            )));
+        }
+        if stamp.namespace.eq_ignore_ascii_case("org.m4b-merge")
+            || stamp.namespace.eq_ignore_ascii_case("org.bragibooks")
+        {
+            return Err(JobError::Invalid(format!("custom_stamps[{index}].namespace is reserved")));
+        }
+        if stamp.name.len() > MAX_CUSTOM_STAMP_NAMESPACE_OR_NAME_BYTES {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].name must be at most {MAX_CUSTOM_STAMP_NAMESPACE_OR_NAME_BYTES} bytes"
+            )));
+        }
+        if stamp.name.trim().is_empty() || stamp.name.chars().any(char::is_control) {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].name must be nonblank and contain no control characters"
+            )));
+        }
+        if stamp.value.len() > MAX_CUSTOM_STAMP_VALUE_BYTES {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].value must be at most {MAX_CUSTOM_STAMP_VALUE_BYTES} bytes"
+            )));
+        }
+        if stamp.value.contains('\0') {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].value must not contain NUL"
+            )));
+        }
+        if stamps[..index]
+            .iter()
+            .any(|previous| previous.namespace == stamp.namespace && previous.name == stamp.name)
+        {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}] duplicates an earlier namespace/name pair"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_reverse_dns_namespace(namespace: &str) -> bool {
+    if !namespace.is_ascii() {
+        return false;
+    }
+
+    let mut label_count = 0;
+    for label in namespace.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 63
+            || !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        {
+            return false;
+        }
+        label_count += 1;
+    }
+    label_count >= 2
 }
 
 /// A non-mutating preview of a job's resolved output path and effective
@@ -1810,6 +2099,81 @@ mod tests {
         job.validate().unwrap();
         let err = job.resolve(None).await.unwrap_err().to_string();
         assert!(err.contains("metadata source"), "{err}");
+    }
+
+    #[test]
+    fn custom_stamp_deserialization_is_strict_and_redacted() {
+        let invalid = [
+            r#"{"schema_version":1,"inputs":["in.m4b"],"output_root":"/out","custom_stamps":[{"namespace":"example.com","name":"ID","name":"DUPLICATE_SECRET","value":"VALUE_SECRET"}]}"#,
+            r#"{"schema_version":1,"inputs":["in.m4b"],"output_root":"/out","custom_stamps":[{"namespace":"example.com","name":"ID","value":"VALUE_SECRET","unexpected":"UNKNOWN_SECRET"}]}"#,
+        ];
+        for raw in invalid {
+            let error = match serde_json::from_str::<MachineJobWire>(raw) {
+                Ok(_) => panic!("duplicate and unknown custom stamp fields must be rejected"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("custom_stamps"), "{error}");
+            for secret in ["DUPLICATE_SECRET", "VALUE_SECRET", "UNKNOWN_SECRET"] {
+                assert!(!error.contains(secret), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn custom_stamp_validation_enforces_keys_and_limits_without_echoing_values() {
+        let make_stamp = |namespace: &str, name: &str, value: &str| CustomStamp {
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+            value: value.to_owned(),
+        };
+
+        let boundary_stamp = make_stamp(
+            &format!("{}.{}.c", "a".repeat(62), "b".repeat(63)),
+            &"n".repeat(128),
+            &"é".repeat(2048),
+        );
+        assert!(validate_custom_stamps(&[boundary_stamp]).is_ok());
+
+        let max_count: Vec<_> = (0..MAX_CUSTOM_STAMPS)
+            .map(|index| make_stamp("example.com", &format!("item-{index}"), "value"))
+            .collect();
+        assert!(validate_custom_stamps(&max_count).is_ok());
+        let over_count: Vec<_> = (0..=MAX_CUSTOM_STAMPS)
+            .map(|index| make_stamp("example.com", &format!("item-{index}"), "value"))
+            .collect();
+        assert!(validate_custom_stamps(&over_count).is_err());
+
+        let invalid_cases = [
+            make_stamp("single", "name", "SHOULD_NOT_ECHO"),
+            make_stamp("example..com", "name", "SHOULD_NOT_ECHO"),
+            make_stamp("exämple.com", "name", "SHOULD_NOT_ECHO"),
+            make_stamp("org.m4b-merge", "name", "SHOULD_NOT_ECHO"),
+            make_stamp("ORG.BRAGIBOOKS", "name", "SHOULD_NOT_ECHO"),
+            make_stamp("example.com", "   ", "SHOULD_NOT_ECHO"),
+            make_stamp("example.com", "bad\u{7f}name", "SHOULD_NOT_ECHO"),
+            make_stamp("example.com", &"n".repeat(129), "SHOULD_NOT_ECHO"),
+            make_stamp(
+                &format!("{}.{}.ccc", "a".repeat(63), "b".repeat(63)),
+                "name",
+                "SHOULD_NOT_ECHO",
+            ),
+            make_stamp("example.com", "name", &"é".repeat(2049)),
+            make_stamp("example.com", "name", "value\0hidden"),
+        ];
+        for stamp in invalid_cases {
+            let error = validate_custom_stamps(&[stamp]).unwrap_err().to_string();
+            assert!(!error.contains("SHOULD_NOT_ECHO"), "{error}");
+            assert!(!error.contains("hidden"), "{error}");
+        }
+
+        let duplicates = [
+            make_stamp("example.com", "same", "secret-one"),
+            make_stamp("example.com", "same", "secret-two"),
+        ];
+        let error = validate_custom_stamps(&duplicates).unwrap_err().to_string();
+        assert!(error.contains("duplicates"), "{error}");
+        assert!(!error.contains("secret-one"), "{error}");
+        assert!(!error.contains("secret-two"), "{error}");
     }
 
     #[test]

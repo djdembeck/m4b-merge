@@ -99,7 +99,20 @@ impl Capabilities {
 
     /// The stable JSON document, for `--capabilities`.
     pub fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("capabilities are fully serializable")
+        #[derive(Serialize)]
+        struct Document<'a> {
+            #[serde(flatten)]
+            capabilities: &'a Capabilities,
+            engine_stamp: bool,
+            custom_stamps: bool,
+        }
+
+        serde_json::to_string(&Document {
+            capabilities: self,
+            engine_stamp: true,
+            custom_stamps: true,
+        })
+        .expect("capabilities are fully serializable")
     }
 }
 
@@ -174,6 +187,8 @@ mod tests {
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["resolver_version"], RESOLVER_VERSION);
         assert_eq!(parsed["processing_stamps"], serde_json::json!(["bragibooks_v1"]));
+        assert_eq!(parsed["engine_stamp"], true);
+        assert_eq!(parsed["custom_stamps"], true);
         // The resolver version is the compatibility identity callers compare
         // across runs; bump it whenever a token or substitution rule changes.
         assert_eq!(parsed["resolver_version"], "3");

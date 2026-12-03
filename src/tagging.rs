@@ -889,15 +889,17 @@ impl Tagger {
         Ok(())
     }
 
-    /// Write the selected processing stamp to a staged media file.
+    /// Write the requested processing stamps to a staged media file.
     ///
-    /// This changes only the two BragiBooks v1 freeform items. Existing
-    /// values are removed first so each item has exactly one UTF-8 value.
-    pub(crate) fn write_processing_stamp_file(
+    /// Metadata-only I/O leaves chapter lists and chapter tracks untouched.
+    /// Reading image data also keeps an embedded cover in the metadata list.
+    pub(crate) fn write_requested_stamps_file(
         &self,
         file: &mut std::fs::File,
         path: &Path,
         audio_action: crate::job::AudioAction,
+        write_bragibooks_stamp: bool,
+        stamp_options: &crate::job::MachineStampOptions,
     ) -> Result<()> {
         let read_config = mp4ameta::ReadConfig {
             read_meta_items: true,
@@ -908,25 +910,59 @@ impl Tagger {
             TaggingError::Mp4Meta(format!("Failed to read tags for processing stamp: {e}"))
         })?;
 
-        let processor_ident =
-            mp4ameta::FreeformIdent::new_static("org.bragibooks", "BRAGIBOOKS_PROCESSOR");
-        tag.remove_data_of(&processor_ident);
-        tag.set_data(processor_ident, mp4ameta::Data::Utf8("BragiBooks".to_owned()));
-
-        let action_ident =
-            mp4ameta::FreeformIdent::new_static("org.bragibooks", "BRAGIBOOKS_AUDIO_ACTION");
-        tag.remove_data_of(&action_ident);
         let action = match audio_action {
             crate::job::AudioAction::StreamCopy => "stream_copy",
             crate::job::AudioAction::Transcode => "transcode",
         };
-        tag.set_data(action_ident, mp4ameta::Data::Utf8(action.to_owned()));
+
+        if write_bragibooks_stamp {
+            let processor_ident =
+                mp4ameta::FreeformIdent::new_static("org.bragibooks", "BRAGIBOOKS_PROCESSOR");
+            tag.remove_data_of(&processor_ident);
+            tag.set_data(processor_ident, mp4ameta::Data::Utf8("BragiBooks".to_owned()));
+
+            let action_ident =
+                mp4ameta::FreeformIdent::new_static("org.bragibooks", "BRAGIBOOKS_AUDIO_ACTION");
+            tag.remove_data_of(&action_ident);
+            tag.set_data(action_ident, mp4ameta::Data::Utf8(action.to_owned()));
+        }
+
+        if stamp_options.engine_stamp {
+            let processor_ident =
+                mp4ameta::FreeformIdent::new_static("org.m4b-merge", "M4B_MERGE_PROCESSOR");
+            tag.remove_data_of(&processor_ident);
+            tag.set_data(
+                processor_ident,
+                mp4ameta::Data::Utf8(crate::job::ENGINE_STAMP_PROCESSOR.to_owned()),
+            );
+
+            let version_ident =
+                mp4ameta::FreeformIdent::new_static("org.m4b-merge", "M4B_MERGE_VERSION");
+            tag.remove_data_of(&version_ident);
+            tag.set_data(version_ident, mp4ameta::Data::Utf8(crate::VERSION.to_owned()));
+
+            let action_ident =
+                mp4ameta::FreeformIdent::new_static("org.m4b-merge", "M4B_MERGE_AUDIO_ACTION");
+            tag.remove_data_of(&action_ident);
+            tag.set_data(action_ident, mp4ameta::Data::Utf8(action.to_owned()));
+        }
+
+        for stamp in &stamp_options.custom_stamps {
+            let ident =
+                mp4ameta::ident::FreeformIdentBorrowed::new_borrowed(&stamp.namespace, &stamp.name);
+            tag.remove_data_of(&ident);
+            tag.set_data(ident, mp4ameta::Data::Utf8(stamp.value.clone()));
+        }
 
         let write_config =
             mp4ameta::WriteConfig { write_meta_items: true, ..mp4ameta::WriteConfig::NONE };
         tag.write_with(file, &write_config)
             .map_err(|e| TaggingError::Mp4Meta(format!("Failed to write processing stamp: {e}")))?;
-        info!("Wrote BragiBooks processing stamp to: {}", path.display());
+        if write_bragibooks_stamp {
+            info!("Wrote BragiBooks processing stamp to: {}", path.display());
+        } else {
+            info!("Wrote requested processing stamps to: {}", path.display());
+        }
         Ok(())
     }
 

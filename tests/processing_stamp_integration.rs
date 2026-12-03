@@ -10,6 +10,19 @@ fn binary_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_m4b-merge"))
 }
 
+fn cli_version() -> String {
+    let output = Command::new(binary_path())
+        .arg("--version")
+        .output()
+        .expect("version command should start");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .nth(1)
+        .expect("version output contains the app version")
+        .to_owned()
+}
+
 fn ffmpeg_available() -> bool {
     Command::new("ffmpeg").arg("-version").output().is_ok_and(|output| output.status.success())
 }
@@ -80,6 +93,27 @@ fn create_tagged_m4b(path: &Path) -> Vec<u8> {
         mp4ameta::FreeformIdent::new_static("org.bragibooks", "BRAGIBOOKS_AUDIO_ACTION");
     tag.add_data(action_ident, mp4ameta::Data::Utf8("old_action".to_owned()));
     tag.add_data(action_ident, mp4ameta::Data::Utf8("duplicate_action".to_owned()));
+
+    for (name, values) in [
+        ("M4B_MERGE_PROCESSOR", ["OldEngine", "DuplicateEngine"]),
+        ("M4B_MERGE_VERSION", ["0.1.0", "duplicate-version"]),
+        ("M4B_MERGE_AUDIO_ACTION", ["old_action", "duplicate_action"]),
+    ] {
+        let ident = mp4ameta::FreeformIdent::new_static("org.m4b-merge", name);
+        for value in values {
+            tag.add_data(ident, mp4ameta::Data::Utf8(value.to_owned()));
+        }
+    }
+
+    let workflow_ident =
+        mp4ameta::FreeformIdent::new_static("com.example.audiobooks", "WORKFLOW_ID");
+    tag.add_data(workflow_ident, mp4ameta::Data::Utf8("old-workflow-a".to_owned()));
+    tag.add_data(workflow_ident, mp4ameta::Data::Utf8("old-workflow-b".to_owned()));
+    let custom_keep_ident = mp4ameta::FreeformIdent::new_static("com.example.audiobooks", "KEEP");
+    tag.set_data(custom_keep_ident, mp4ameta::Data::Utf8("KeepWorkflow".to_owned()));
+    let other_namespace_ident =
+        mp4ameta::FreeformIdent::new_static("com.example.other", "WORKFLOW_ID");
+    tag.set_data(other_namespace_ident, mp4ameta::Data::Utf8("OtherNamespace".to_owned()));
 
     let unrelated_ident = mp4ameta::FreeformIdent::new_static("org.example", "KEEP");
     tag.set_data(unrelated_ident, mp4ameta::Data::Utf8("KeepThis".to_owned()));
@@ -296,6 +330,72 @@ fn matching_stamp<'items, 'data>(
     matching_freeform(items, "org.bragibooks", name)
 }
 
+fn assert_freeform_values(path: &Path, mean: &str, name: &str, expected: &[&str]) {
+    let bytes = fs::read(path).expect("read output bytes");
+    let items = collect_freeforms(&bytes);
+    let matches = matching_freeform(&items, mean, name);
+    assert!(!matches.is_empty(), "file-level atom exists for {mean}:{name}");
+    let mut values = Vec::new();
+    for item in &matches {
+        assert_eq!(item.path, "moov/udta/meta/ilst/----", "file-level atom scope");
+        for data in &item.values {
+            assert_eq!(data.data_type, 1, "MP4 UTF-8 data type");
+            values.push(std::str::from_utf8(data.bytes).expect("stamp value is UTF-8"));
+        }
+    }
+    assert_eq!(values, expected, "data values for {mean}:{name}");
+    if expected.len() == 1 {
+        assert_eq!(matches.len(), 1, "one atom for {mean}:{name}");
+        assert_eq!(matches[0].values.len(), 1, "one value for {mean}:{name}");
+    }
+}
+
+fn assert_engine_stamp_atoms(path: &Path, audio_action: &str, version: &str) {
+    assert_freeform_values(path, "org.m4b-merge", "M4B_MERGE_PROCESSOR", &["m4b-merge"]);
+    assert_freeform_values(path, "org.m4b-merge", "M4B_MERGE_VERSION", &[version]);
+    assert_freeform_values(path, "org.m4b-merge", "M4B_MERGE_AUDIO_ACTION", &[audio_action]);
+}
+
+fn assert_preserved_engine_and_custom_atoms(path: &Path) {
+    assert_freeform_values(
+        path,
+        "org.m4b-merge",
+        "M4B_MERGE_PROCESSOR",
+        &["OldEngine", "DuplicateEngine"],
+    );
+    assert_freeform_values(
+        path,
+        "org.m4b-merge",
+        "M4B_MERGE_VERSION",
+        &["0.1.0", "duplicate-version"],
+    );
+    assert_freeform_values(
+        path,
+        "org.m4b-merge",
+        "M4B_MERGE_AUDIO_ACTION",
+        &["old_action", "duplicate_action"],
+    );
+    assert_freeform_values(
+        path,
+        "com.example.audiobooks",
+        "WORKFLOW_ID",
+        &["old-workflow-a", "old-workflow-b"],
+    );
+    assert_freeform_values(path, "com.example.audiobooks", "KEEP", &["KeepWorkflow"]);
+    assert_freeform_values(path, "com.example.other", "WORKFLOW_ID", &["OtherNamespace"]);
+}
+
+fn assert_engine_stamp_result(artifact: &serde_json::Value, audio_action: &str, version: &str) {
+    assert_eq!(
+        artifact["engine_stamp"],
+        serde_json::json!({
+            "processor": "m4b-merge",
+            "version": version,
+            "audio_action": audio_action
+        })
+    );
+}
+
 fn assert_stamp_atoms(path: &Path, expected_action: &str) {
     let bytes = fs::read(path).expect("read output bytes");
     let items = collect_freeforms(&bytes);
@@ -374,6 +474,19 @@ fn assert_preserved_metadata(path: &Path) {
     assert_eq!(tag.strings_of(&unrelated).next(), Some("KeepThis"));
 }
 
+fn assert_stamp_io_preserved_media(
+    path: &Path,
+    source_bytes: &[u8],
+    source_chapters: &[&[u8]],
+    cover: &[u8],
+) {
+    assert_preserved_metadata(path);
+    assert_preserved_cover(path, cover);
+    let output_bytes = fs::read(path).expect("read stamped media");
+    assert_eq!(mdat_payloads(&output_bytes), mdat_payloads(source_bytes));
+    assert_eq!(chapter_list_payloads(&output_bytes).as_slice(), source_chapters);
+}
+
 #[test]
 fn processing_stamp_job_contract() {
     if !ffmpeg_available() {
@@ -409,6 +522,8 @@ fn processing_stamp_job_contract() {
     assert_eq!(capabilities["schema_version"], 1);
     assert_eq!(capabilities["resolver_version"], "3");
     assert_eq!(capabilities["processing_stamps"], serde_json::json!(["bragibooks_v1"]));
+    assert_eq!(capabilities["engine_stamp"], true);
+    assert_eq!(capabilities["custom_stamps"], true);
 
     let preserve_cover = serde_json::json!("preserve");
     let preserve_chapters = serde_json::json!("preserve");
@@ -430,6 +545,7 @@ fn processing_stamp_job_contract() {
     assert_eq!(fs::read(&legacy_output).unwrap(), source_before);
     let legacy_audio = artifact_of_kind(&result, "audio");
     assert!(legacy_audio.get("processing_stamp").is_none());
+    assert!(legacy_audio.get("engine_stamp").is_none());
 
     let stamped_output_root = temp.path().join("stamped-output");
     let (output, result) = run_job(
@@ -446,9 +562,12 @@ fn processing_stamp_job_contract() {
     );
     successful_job(&result, &output);
     let stamped_output = stamped_output_root.join("Fixture Book.m4b");
-    assert_stamp_result(artifact_of_kind(&result, "audio"), "stream_copy");
+    let stamped_audio = artifact_of_kind(&result, "audio");
+    assert_stamp_result(stamped_audio, "stream_copy");
+    assert!(stamped_audio.get("engine_stamp").is_none());
     assert_stamp_atoms(&stamped_output, "stream_copy");
     assert_preserved_metadata(&stamped_output);
+    assert_preserved_engine_and_custom_atoms(&stamped_output);
     assert_preserved_cover(&stamped_output, &cover);
     let stamped_bytes = fs::read(&stamped_output).unwrap();
     assert_eq!(mdat_payloads(&source_before), mdat_payloads(&stamped_bytes));
@@ -497,22 +616,24 @@ fn processing_stamp_job_contract() {
     let mp3 = temp.path().join("transcode.mp3");
     generate_audio(&mp3, "libmp3lame", 550, "1.5");
     let transcode_output_root = temp.path().join("transcode-output");
-    let (output, result) = run_job(
-        temp.path(),
-        "transcode",
-        make_job(
-            std::slice::from_ref(&mp3),
-            "Transcode Fixture",
-            &transcode_output_root,
-            Some("bragibooks_v1"),
-            serde_json::json!("clear"),
-            serde_json::json!("clear"),
-        ),
+    let mut transcode_job = make_job(
+        std::slice::from_ref(&mp3),
+        "Transcode Fixture",
+        &transcode_output_root,
+        Some("bragibooks_v1"),
+        serde_json::json!("clear"),
+        serde_json::json!("clear"),
     );
+    transcode_job["engine_stamp"] = serde_json::json!(true);
+    let (output, result) = run_job(temp.path(), "transcode", transcode_job);
     successful_job(&result, &output);
     let transcode_output = transcode_output_root.join("Transcode Fixture.m4b");
-    assert_stamp_result(artifact_of_kind(&result, "audio"), "transcode");
+    let transcode_audio = artifact_of_kind(&result, "audio");
+    assert_stamp_result(transcode_audio, "transcode");
+    let version = cli_version();
+    assert_engine_stamp_result(transcode_audio, "transcode", &version);
     assert_stamp_atoms(&transcode_output, "transcode");
+    assert_engine_stamp_atoms(&transcode_output, "transcode", &version);
     let codec = Command::new("ffprobe")
         .args([
             "-v",
@@ -582,18 +703,16 @@ fn processing_stamp_job_contract() {
             }]
         }
     });
-    let (output, result) = run_job(
-        temp.path(),
-        "failed-before-publish",
-        make_job(
-            std::slice::from_ref(&source),
-            "Recovery Fixture",
-            &recovery_root,
-            Some("bragibooks_v1"),
-            preserve_cover,
-            out_of_range_chapter,
-        ),
+    let mut recovery_job = make_job(
+        std::slice::from_ref(&source),
+        "Recovery Fixture",
+        &recovery_root,
+        Some("bragibooks_v1"),
+        preserve_cover,
+        out_of_range_chapter,
     );
+    recovery_job["engine_stamp"] = serde_json::json!(true);
+    let (output, result) = run_job(temp.path(), "failed-before-publish", recovery_job);
     assert!(!output.status.success());
     assert_eq!(result["status"], "failed");
     assert_eq!(result["groups"][0]["outcome"], "failed");
@@ -602,8 +721,333 @@ fn processing_stamp_job_contract() {
         result["groups"][0]["preserved_artifacts"].as_array().expect("recovery artifact array");
     assert!(!staged.is_empty(), "failed media stage must be retained for recovery");
     assert!(staged.iter().all(|artifact| artifact.get("processing_stamp").is_none()));
+    assert!(staged.iter().all(|artifact| artifact.get("engine_stamp").is_none()));
+    assert!(!serde_json::to_string(&result).unwrap().contains("\"engine_stamp\""));
     let staged_path = recovery_root.join(staged[0]["relative_path"].as_str().unwrap());
     assert_stamp_atoms(&staged_path, "stream_copy");
     assert!(!recovery_root.join("Recovery Fixture.m4b").exists());
+    assert_eq!(fs::read(&source).unwrap(), source_before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn machine_stamp_options_job_contract() {
+    if !ffmpeg_available() {
+        return;
+    }
+
+    let temp = TempDir::new().expect("temporary fixture directory");
+    let source = temp.path().join("source.m4b");
+    let cover = create_tagged_m4b(&source);
+    let source_before = fs::read(&source).expect("read source fixture");
+    let source_chapters = chapter_list_payloads(&source_before);
+    let version = cli_version();
+    assert_eq!(source_chapters.len(), 1, "fixture has a chapter-list atom");
+
+    let engine_output_root = temp.path().join("engine-output");
+    let mut engine_job = make_job(
+        std::slice::from_ref(&source),
+        "Fixture Book",
+        &engine_output_root,
+        None,
+        serde_json::json!("preserve"),
+        serde_json::json!("preserve"),
+    );
+    engine_job["engine_stamp"] = serde_json::json!(true);
+    let (output, result) = run_job(temp.path(), "engine-copy", engine_job);
+    successful_job(&result, &output);
+    let engine_output = engine_output_root.join("Fixture Book.m4b");
+    let engine_audio = artifact_of_kind(&result, "audio");
+    assert_engine_stamp_result(engine_audio, "stream_copy", &version);
+    assert!(engine_audio.get("processing_stamp").is_none());
+    assert_engine_stamp_atoms(&engine_output, "stream_copy", &version);
+    assert_freeform_values(
+        &engine_output,
+        "org.bragibooks",
+        "BRAGIBOOKS_PROCESSOR",
+        &["OldProcessor", "DuplicateProcessor"],
+    );
+    assert_freeform_values(
+        &engine_output,
+        "org.bragibooks",
+        "BRAGIBOOKS_AUDIO_ACTION",
+        &["old_action", "duplicate_action"],
+    );
+    assert_freeform_values(
+        &engine_output,
+        "com.example.audiobooks",
+        "WORKFLOW_ID",
+        &["old-workflow-a", "old-workflow-b"],
+    );
+    assert_stamp_io_preserved_media(&engine_output, &source_before, &source_chapters, &cover);
+
+    let custom_value = "import-α-2026";
+    let custom_output_root = temp.path().join("custom-output");
+    let mut custom_job = make_job(
+        std::slice::from_ref(&source),
+        "Fixture Book",
+        &custom_output_root,
+        None,
+        serde_json::json!("preserve"),
+        serde_json::json!("preserve"),
+    );
+    custom_job["custom_stamps"] = serde_json::json!([{
+        "namespace": "com.example.audiobooks",
+        "name": "IMPORT_ID",
+        "value": custom_value
+    }]);
+    let (output, result) = run_job(temp.path(), "custom-only", custom_job);
+    successful_job(&result, &output);
+    let custom_output = custom_output_root.join("Fixture Book.m4b");
+    let custom_audio = artifact_of_kind(&result, "audio");
+    assert!(custom_audio.get("engine_stamp").is_none());
+    assert!(custom_audio.get("processing_stamp").is_none());
+    assert_freeform_values(&custom_output, "com.example.audiobooks", "IMPORT_ID", &[custom_value]);
+    assert_preserved_engine_and_custom_atoms(&custom_output);
+    assert_freeform_values(
+        &custom_output,
+        "org.bragibooks",
+        "BRAGIBOOKS_PROCESSOR",
+        &["OldProcessor", "DuplicateProcessor"],
+    );
+    assert_freeform_values(
+        &custom_output,
+        "org.bragibooks",
+        "BRAGIBOOKS_AUDIO_ACTION",
+        &["old_action", "duplicate_action"],
+    );
+    assert_stamp_io_preserved_media(&custom_output, &source_before, &source_chapters, &cover);
+    let custom_result = serde_json::to_string(&result).unwrap();
+    assert!(!custom_result.contains(custom_value));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(custom_value));
+
+    let combined_workflow = "workflow-π-current";
+    let combined_batch = "batch-731";
+    let combined_output_root = temp.path().join("combined-output");
+    let mut combined_job = make_job(
+        std::slice::from_ref(&source),
+        "Fixture Book",
+        &combined_output_root,
+        Some("bragibooks_v1"),
+        serde_json::json!("preserve"),
+        serde_json::json!("preserve"),
+    );
+    combined_job["engine_stamp"] = serde_json::json!(true);
+    combined_job["custom_stamps"] = serde_json::json!([
+        {
+            "namespace": "com.example.audiobooks",
+            "name": "WORKFLOW_ID",
+            "value": combined_workflow
+        },
+        {
+            "namespace": "com.example.audiobooks",
+            "name": "BATCH_ID",
+            "value": combined_batch
+        }
+    ]);
+    let (output, result) = run_job(temp.path(), "combined-stamps", combined_job);
+    successful_job(&result, &output);
+    let combined_output = combined_output_root.join("Fixture Book.m4b");
+    let combined_audio = artifact_of_kind(&result, "audio");
+    assert_stamp_result(combined_audio, "stream_copy");
+    assert_engine_stamp_result(combined_audio, "stream_copy", &version);
+    assert_stamp_atoms(&combined_output, "stream_copy");
+    assert_engine_stamp_atoms(&combined_output, "stream_copy", &version);
+    assert_freeform_values(
+        &combined_output,
+        "com.example.audiobooks",
+        "WORKFLOW_ID",
+        &[combined_workflow],
+    );
+    assert_freeform_values(
+        &combined_output,
+        "com.example.audiobooks",
+        "BATCH_ID",
+        &[combined_batch],
+    );
+    assert_freeform_values(&combined_output, "com.example.audiobooks", "KEEP", &["KeepWorkflow"]);
+    assert_freeform_values(
+        &combined_output,
+        "com.example.other",
+        "WORKFLOW_ID",
+        &["OtherNamespace"],
+    );
+    assert_stamp_io_preserved_media(&combined_output, &source_before, &source_chapters, &cover);
+    let combined_result = serde_json::to_string(&result).unwrap();
+    assert!(!combined_result.contains(combined_workflow));
+    assert!(!combined_result.contains(combined_batch));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(combined_workflow));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(combined_batch));
+
+    let no_stamp_root = temp.path().join("no-stamp-output");
+    let mut no_stamp_job = make_job(
+        std::slice::from_ref(&source),
+        "Fixture Book",
+        &no_stamp_root,
+        None,
+        serde_json::json!("preserve"),
+        serde_json::json!("preserve"),
+    );
+    no_stamp_job["engine_stamp"] = serde_json::json!(false);
+    no_stamp_job["custom_stamps"] = serde_json::json!([]);
+    let (output, result) = run_job(temp.path(), "explicitly-no-stamps", no_stamp_job);
+    successful_job(&result, &output);
+    let no_stamp_audio = artifact_of_kind(&result, "audio");
+    assert!(no_stamp_audio.get("engine_stamp").is_none());
+    assert!(no_stamp_audio.get("processing_stamp").is_none());
+    assert_eq!(
+        fs::read(no_stamp_root.join("Fixture Book.m4b")).unwrap(),
+        source_before,
+        "false and an empty custom list leave the all-preserve output byte-identical"
+    );
+
+    let sidecar_failure_root = temp.path().join("sidecar-failure-output");
+    fs::create_dir_all(&sidecar_failure_root).expect("create sidecar failure output root");
+    let blocked_sidecar = sidecar_failure_root.join("Fixture Book.chapters.txt");
+    fs::create_dir(&blocked_sidecar).expect("create blocking sidecar directory");
+    let mut sidecar_failure_job = make_job(
+        std::slice::from_ref(&source),
+        "Fixture Book",
+        &sidecar_failure_root,
+        Some("bragibooks_v1"),
+        serde_json::json!("preserve"),
+        serde_json::json!("clear"),
+    );
+    sidecar_failure_job["engine_stamp"] = serde_json::json!(true);
+    let (output, result) = run_job(temp.path(), "sidecar-failure", sidecar_failure_job);
+    assert!(!output.status.success(), "the blocked sidecar cleanup must fail the job");
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["groups"][0]["outcome"], "failed");
+    assert!(
+        result["groups"][0]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("sidecar cleanup")),
+        "{result}"
+    );
+    let sidecar_failure_audio = artifact_of_kind(&result, "audio");
+    assert_eq!(sidecar_failure_audio["exists"], true);
+    assert_stamp_result(sidecar_failure_audio, "stream_copy");
+    assert_engine_stamp_result(sidecar_failure_audio, "stream_copy", &version);
+    let sidecar_failure_output = sidecar_failure_root.join("Fixture Book.m4b");
+    assert!(sidecar_failure_output.is_file(), "the published audio remains on disk");
+    assert!(blocked_sidecar.is_dir(), "the foreign sidecar directory remains untouched");
+    assert_stamp_atoms(&sidecar_failure_output, "stream_copy");
+    assert_engine_stamp_atoms(&sidecar_failure_output, "stream_copy", &version);
+    assert_preserved_cover(&sidecar_failure_output, &cover);
+    assert_eq!(fs::read(&source).unwrap(), source_before);
+
+    let secret = "MACHINE_STAMP_VALUE_MUST_NOT_LEAK";
+    let too_many: Vec<_> = (0..=64)
+        .map(|index| {
+            serde_json::json!({
+                "namespace": "com.example.audiobooks",
+                "name": format!("ITEM_{index}"),
+                "value": secret
+            })
+        })
+        .collect();
+    let too_long_namespace = format!("{}.{}.c", "a".repeat(63), "b".repeat(63));
+    let invalid_cases = vec![
+        (
+            "bad-namespace",
+            "custom_stamps",
+            serde_json::json!([{"namespace":"example..com","name":"ID","value":secret}]),
+        ),
+        (
+            "reserved-engine-namespace",
+            "custom_stamps",
+            serde_json::json!([{"namespace":"ORG.M4B-MERGE","name":"M4B_MERGE_VERSION","value":secret}]),
+        ),
+        (
+            "reserved-bragi-namespace",
+            "custom_stamps",
+            serde_json::json!([{"namespace":"org.bragibooks","name":"BRAGIBOOKS_PROCESSOR","value":secret}]),
+        ),
+        (
+            "duplicate-pair",
+            "custom_stamps",
+            serde_json::json!([
+                {"namespace":"com.example.audiobooks","name":"ID","value":secret},
+                {"namespace":"com.example.audiobooks","name":"ID","value":secret}
+            ]),
+        ),
+        ("too-many-stamps", "custom_stamps", serde_json::Value::Array(too_many)),
+        (
+            "oversized-namespace",
+            "custom_stamps",
+            serde_json::json!([{"namespace":too_long_namespace,"name":"ID","value":secret}]),
+        ),
+        (
+            "oversized-name",
+            "custom_stamps",
+            serde_json::json!([{"namespace":"com.example","name":"n".repeat(129),"value":secret}]),
+        ),
+        (
+            "oversized-value",
+            "custom_stamps",
+            serde_json::json!([{"namespace":"com.example","name":"ID","value":format!("{secret}{}", "x".repeat(4096))}]),
+        ),
+        (
+            "nul-value",
+            "custom_stamps",
+            serde_json::json!([{"namespace":"com.example","name":"ID","value":format!("{secret}\0")}]),
+        ),
+        (
+            "invalid-name",
+            "custom_stamps",
+            serde_json::json!([{"namespace":"com.example","name":"bad\u{7f}name","value":secret}]),
+        ),
+        ("wrong-list-type", "custom_stamps", serde_json::json!(secret)),
+        ("wrong-engine-type", "engine_stamp", serde_json::json!(secret)),
+        (
+            "wrong-custom-value-type",
+            "custom_stamps",
+            serde_json::json!([{"namespace":"com.example","name":"ID","value":{"private":secret}}]),
+        ),
+    ];
+    for (name, field, invalid_value) in invalid_cases {
+        let output_root = temp.path().join(format!("{name}-output"));
+        let mut job = make_job(
+            std::slice::from_ref(&source),
+            "Fixture Book",
+            &output_root,
+            None,
+            serde_json::json!("preserve"),
+            serde_json::json!("preserve"),
+        );
+        job[field] = invalid_value;
+        let (output, result) = run_job(temp.path(), name, job);
+        assert!(!output.status.success(), "{name} must be rejected");
+        assert_eq!(result["status"], "failed", "{result}");
+        assert!(result["groups"].as_array().unwrap().is_empty(), "{result}");
+        assert!(!output_root.exists(), "{name} must fail before output creation");
+        let serialized = serde_json::to_string(&result).unwrap();
+        assert!(!serialized.contains(secret), "{serialized}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+        assert_eq!(fs::read(&source).unwrap(), source_before);
+    }
+
+    let missing_input = temp.path().join("missing-input.m4b");
+    let missing_output_root = temp.path().join("missing-input-output");
+    let mut missing_job = make_job(
+        std::slice::from_ref(&missing_input),
+        "Missing Fixture",
+        &missing_output_root,
+        None,
+        serde_json::json!("preserve"),
+        serde_json::json!("preserve"),
+    );
+    missing_job["engine_stamp"] = serde_json::json!(true);
+    let (output, result) = run_job(temp.path(), "missing-engine-input", missing_job);
+    assert!(!output.status.success());
+    assert_eq!(result["status"], "failed");
+    let missing_groups = result["groups"].as_array().unwrap();
+    assert!(missing_groups.iter().all(|group| {
+        group["artifacts"].as_array().is_none_or(|artifacts| {
+            artifacts.iter().all(|artifact| artifact.get("engine_stamp").is_none())
+        })
+    }));
+    assert!(!missing_output_root.exists());
+    assert!(!serde_json::to_string(&result).unwrap().contains("\"engine_stamp\""));
     assert_eq!(fs::read(&source).unwrap(), source_before);
 }
