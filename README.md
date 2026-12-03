@@ -209,8 +209,9 @@ Field semantics:
   `preserve` (default), `write`, or `clear`. A `write` requires the effective
   value to be non-blank, and fails the job if it is not. `preserve` fields
   keep the file's existing values even when the effective metadata lacks them.
-- `processing_stamp` — optional. Omit it to keep the current behavior. The
-  only accepted value is `"bragibooks_v1"`, which `--capabilities` advertises.
+- `processing_stamp` — optional. Omit it or set it to `null` to keep the
+  current behavior. The only accepted non-null value is `"bragibooks_v1"`,
+  which `--capabilities` advertises.
   An unsupported value fails while the engine loads the job, before it changes
   source media or creates output files. The preset replaces one UTF-8,
   file-level MP4 freeform atom for each of `BRAGIBOOKS_PROCESSOR` and

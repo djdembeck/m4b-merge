@@ -32,15 +32,6 @@ pub enum ProcessingStampPreset {
     BragibooksV1,
 }
 
-fn deserialize_processing_stamp<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<ProcessingStampPreset>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    ProcessingStampPreset::deserialize(deserializer).map(Some)
-}
-
 /// The audio operation used to produce a job output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -573,7 +564,7 @@ pub struct Job {
     #[serde(default)]
     pub completed_directory: Option<PathBuf>,
     /// Optional named processor-stamp preset; unknown values fail job loading.
-    #[serde(default, deserialize_with = "deserialize_processing_stamp")]
+    #[serde(default)]
     pub processing_stamp: Option<ProcessingStampPreset>,
     #[serde(default)]
     pub source: Option<JobSource>,
@@ -892,7 +883,7 @@ struct MachineJobWire {
     path_format: String,
     #[serde(default)]
     completed_directory: Option<PathBuf>,
-    #[serde(default, deserialize_with = "deserialize_processing_stamp")]
+    #[serde(default)]
     processing_stamp: Option<ProcessingStampPreset>,
     #[serde(default)]
     source: Option<JobSource>,
@@ -1477,6 +1468,49 @@ fn apply_overrides(meta: &mut BookMetadata, overrides: Option<&OverrideFields>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processing_stamp_null_loads_like_omitted() {
+        let temp = tempfile::tempdir().expect("create job fixture directory");
+        let output_root = temp.path().join("output").to_string_lossy().into_owned();
+        let omitted_job = serde_json::json!({
+            "schema_version": 1,
+            "inputs": ["synthetic.m4b"],
+            "input_supplied": { "title": "Fixture Book" },
+            "output_root": output_root
+        });
+        let omitted_path = temp.path().join("omitted.json");
+        std::fs::write(&omitted_path, serde_json::to_vec(&omitted_job).unwrap())
+            .expect("write omitted job");
+        let omitted = Job::load(&omitted_path).expect("load omitted job");
+
+        let mut null_job = omitted_job;
+        null_job["processing_stamp"] = serde_json::Value::Null;
+        let null_path = temp.path().join("null.json");
+        std::fs::write(&null_path, serde_json::to_vec(&null_job).unwrap()).expect("write null job");
+        let explicit_null = Job::load(&null_path).expect("load null job");
+
+        assert_eq!(omitted.processing_stamp, None);
+        assert_eq!(explicit_null.processing_stamp, omitted.processing_stamp);
+        assert_eq!(explicit_null.inputs, omitted.inputs);
+        assert_eq!(explicit_null.output_root, omitted.output_root);
+    }
+
+    #[test]
+    fn processing_stamp_rejects_invalid_and_repeated_fields() {
+        let invalid_values = [
+            r#"{"schema_version":1,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":"future_preset"}"#,
+            r#"{"schema_version":1,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":7}"#,
+        ];
+        for raw in invalid_values {
+            assert!(serde_json::from_str::<Job>(raw).is_err());
+            assert!(serde_json::from_str::<MachineJobWire>(raw).is_err());
+        }
+
+        let duplicate = r#"{"schema_version":1,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":null,"processing_stamp":"bragibooks_v1"}"#;
+        assert!(serde_json::from_str::<Job>(duplicate).is_err());
+        assert!(serde_json::from_str::<MachineJobWire>(duplicate).is_err());
+    }
 
     #[test]
     fn redact_machine_error_protects_the_root_token_from_relative_roots() {

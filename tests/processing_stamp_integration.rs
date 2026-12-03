@@ -542,10 +542,33 @@ fn processing_stamp_job_contract() {
     );
     successful_job(&result, &output);
     let legacy_output = legacy_output_root.join("Fixture Book.m4b");
-    assert_eq!(fs::read(&legacy_output).unwrap(), source_before);
+    let legacy_output_bytes = fs::read(&legacy_output).unwrap();
+    assert_eq!(legacy_output_bytes, source_before);
     let legacy_audio = artifact_of_kind(&result, "audio");
     assert!(legacy_audio.get("processing_stamp").is_none());
     assert!(legacy_audio.get("engine_stamp").is_none());
+
+    let null_output_root = temp.path().join("null-output");
+    let mut null_job = make_job(
+        std::slice::from_ref(&source),
+        "Fixture Book",
+        &null_output_root,
+        None,
+        preserve_cover.clone(),
+        preserve_chapters.clone(),
+    );
+    null_job["processing_stamp"] = serde_json::Value::Null;
+    let (output, result) = run_job(temp.path(), "explicit-null-preserve", null_job);
+    successful_job(&result, &output);
+    let null_output = null_output_root.join("Fixture Book.m4b");
+    let null_audio = artifact_of_kind(&result, "audio");
+    assert!(null_audio.get("processing_stamp").is_none());
+    assert!(null_audio.get("engine_stamp").is_none());
+    assert_eq!(
+        fs::read(&null_output).unwrap(),
+        legacy_output_bytes,
+        "explicit null and omitted preset produce identical unstamped media"
+    );
 
     let stamped_output_root = temp.path().join("stamped-output");
     let (output, result) = run_job(
