@@ -1004,6 +1004,11 @@ fn machine_stamp_options_job_contract() {
             "custom_stamps",
             serde_json::json!([{"namespace":"com.example","name":"ID","value":{"private":secret}}]),
         ),
+        (
+            "positional-custom-stamp",
+            "custom_stamps",
+            serde_json::json!([["com.example.audiobooks", "IMPORT_ID", secret]]),
+        ),
     ];
     for (name, field, invalid_value) in invalid_cases {
         let output_root = temp.path().join(format!("{name}-output"));

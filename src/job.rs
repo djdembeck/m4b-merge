@@ -137,6 +137,35 @@ fn deserialize_custom_stamps<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
+    struct CustomStampObject(CustomStamp);
+
+    impl<'de> Deserialize<'de> for CustomStampObject {
+        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct ObjectVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for ObjectVisitor {
+                type Value = CustomStampObject;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a custom stamp object")
+                }
+
+                fn visit_map<A>(self, map: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    CustomStamp::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                        .map(CustomStampObject)
+                }
+            }
+
+            deserializer.deserialize_map(ObjectVisitor)
+        }
+    }
+
     struct CustomStampsVisitor;
 
     impl<'de> serde::de::Visitor<'de> for CustomStampsVisitor {
@@ -153,8 +182,8 @@ where
             let mut stamps =
                 Vec::with_capacity(seq.size_hint().unwrap_or_default().min(MAX_CUSTOM_STAMPS));
             while stamps.len() < MAX_CUSTOM_STAMPS {
-                match seq.next_element::<CustomStamp>()? {
-                    Some(stamp) => stamps.push(stamp),
+                match seq.next_element::<CustomStampObject>()? {
+                    Some(CustomStampObject(stamp)) => stamps.push(stamp),
                     None => return Ok(stamps),
                 }
             }
