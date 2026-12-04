@@ -169,6 +169,16 @@ fn run_job(job_dir: &Path, name: &str, job: serde_json::Value) -> (Output, serde
     (output, result)
 }
 
+fn run_job_without_machine(job_dir: &Path, name: &str, job: serde_json::Value) -> Output {
+    let job_path = job_dir.join(format!("{name}.json"));
+    fs::write(&job_path, serde_json::to_vec(&job).expect("serialize job")).expect("write job file");
+    Command::new(binary_path())
+        .arg("--job")
+        .arg(&job_path)
+        .output()
+        .expect("m4b-merge should start")
+}
+
 fn successful_job(result: &serde_json::Value, output: &Output) {
     assert!(
         output.status.success(),
@@ -524,6 +534,21 @@ fn processing_stamp_job_contract() {
     assert_eq!(capabilities["processing_stamps"], serde_json::json!(["bragibooks_v1"]));
     assert_eq!(capabilities["engine_stamp"], true);
     assert_eq!(capabilities["custom_stamps"], true);
+    assert_eq!(
+        capabilities.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
+        vec![
+            "chapter_policies",
+            "cover_policies",
+            "custom_stamps",
+            "default_path_format",
+            "engine_stamp",
+            "field_policies",
+            "path_tokens",
+            "processing_stamps",
+            "resolver_version",
+            "schema_version",
+        ]
+    );
 
     let preserve_cover = serde_json::json!("preserve");
     let preserve_chapters = serde_json::json!("preserve");
@@ -604,6 +629,38 @@ fn processing_stamp_job_contract() {
     assert_eq!(unrelated.len(), 1);
     assert_eq!(unrelated[0].values.len(), 1);
     assert_eq!(unrelated[0].values[0].bytes, b"KeepThis");
+
+    let non_machine_output_root = temp.path().join("non-machine-output");
+    let mut non_machine_job = make_job(
+        std::slice::from_ref(&source),
+        "Fixture Book",
+        &non_machine_output_root,
+        Some("bragibooks_v1"),
+        preserve_cover.clone(),
+        preserve_chapters.clone(),
+    );
+    non_machine_job["engine_stamp"] = serde_json::json!(true);
+    non_machine_job["custom_stamps"] = serde_json::json!([{
+        "namespace": "com.example.audiobooks",
+        "name": "CLI_MODE",
+        "value": "non-machine"
+    }]);
+    let non_machine = run_job_without_machine(temp.path(), "non-machine-stamps", non_machine_job);
+    assert!(
+        non_machine.status.success(),
+        "non-machine job should succeed:\n{}\n{}",
+        String::from_utf8_lossy(&non_machine.stdout),
+        String::from_utf8_lossy(&non_machine.stderr)
+    );
+    let non_machine_output = non_machine_output_root.join("Fixture Book.m4b");
+    assert_stamp_atoms(&non_machine_output, "stream_copy");
+    assert_engine_stamp_atoms(&non_machine_output, "stream_copy", &cli_version());
+    assert_freeform_values(
+        &non_machine_output,
+        "com.example.audiobooks",
+        "CLI_MODE",
+        &["non-machine"],
+    );
 
     let sidecar_output_root = temp.path().join("sidecar-output");
     let chapter_write = serde_json::json!({
@@ -714,6 +771,8 @@ fn processing_stamp_job_contract() {
     assert_eq!(result["status"], "failed");
     assert!(result["groups"].as_array().unwrap().is_empty());
     assert!(!unsupported_root.exists(), "unknown preset must fail before output creation");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("future_preset"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("future_preset"));
     assert_eq!(fs::read(&source).unwrap(), unsupported_before);
 
     let recovery_root = temp.path().join("recovery-output");
