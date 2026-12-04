@@ -74,6 +74,11 @@ pub enum TaggingError {
 /// Result type for tagging operations
 pub type Result<T> = std::result::Result<T, TaggingError>;
 
+pub(crate) enum StampError {
+    Read(TaggingError),
+    Write(TaggingError),
+}
+
 /// Behavior when destination file already exists
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverwriteBehavior {
@@ -900,14 +905,16 @@ impl Tagger {
         audio_action: crate::job::AudioAction,
         write_bragibooks_stamp: bool,
         stamp_options: &crate::job::MachineStampOptions,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), StampError> {
         let read_config = mp4ameta::ReadConfig {
             read_meta_items: true,
             read_image_data: true,
             ..mp4ameta::ReadConfig::NONE
         };
         let mut tag = mp4ameta::Tag::read_with(file, &read_config).map_err(|e| {
-            TaggingError::Mp4Meta(format!("Failed to read tags for processing stamp: {e}"))
+            StampError::Read(TaggingError::Mp4Meta(format!(
+                "Failed to read tags for processing stamp: {e}"
+            )))
         })?;
 
         let action = match audio_action {
@@ -956,8 +963,11 @@ impl Tagger {
 
         let write_config =
             mp4ameta::WriteConfig { write_meta_items: true, ..mp4ameta::WriteConfig::NONE };
-        tag.write_with(file, &write_config)
-            .map_err(|e| TaggingError::Mp4Meta(format!("Failed to write processing stamp: {e}")))?;
+        tag.write_with(file, &write_config).map_err(|e| {
+            StampError::Write(TaggingError::Mp4Meta(format!(
+                "Failed to write processing stamp; retry from the source: {e}"
+            )))
+        })?;
         if write_bragibooks_stamp {
             info!("Wrote BragiBooks processing stamp to: {}", path.display());
         } else {

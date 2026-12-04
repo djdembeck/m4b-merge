@@ -488,8 +488,10 @@ back to `output.m4b`.
 with its substitution semantics. It also lists field policies, cover policies,
 chapter policies, and machine stamp options. The `processing_stamps` array
 includes `"bragibooks_v1"`. Boolean `engine_stamp` and `custom_stamps` fields
-show whether this build accepts those job inputs. Check this document before
-sending optional machine keys because older readers reject unknown fields.
+show whether the parser accepts those job inputs. These flags describe parser
+acceptance, not runtime eligibility: structured-job execution requires Linux
+with procfs available. Check this document before sending optional machine
+keys because older readers reject unknown fields.
 
 The library's ordinary `Capabilities` Serde shape keeps the released fields.
 It does not include machine stamp options. Use `Capabilities::machine_document`

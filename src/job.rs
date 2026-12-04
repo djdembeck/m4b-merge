@@ -147,9 +147,11 @@ impl MachineStampReport {
     ) -> Self {
         Self {
             audio_relative_path: Some(relative_path),
-            processing_stamp: options
-                .processing_stamp
-                .map(|_| ProcessingStampResult::bragibooks_v1(audio_action)),
+            processing_stamp: options.processing_stamp.map(|preset| match preset {
+                ProcessingStampPreset::BragibooksV1 => {
+                    ProcessingStampResult::bragibooks_v1(audio_action)
+                }
+            }),
             engine_stamp: options.engine_stamp.then(|| EngineStampResult::new(audio_action)),
         }
     }
@@ -2437,6 +2439,15 @@ mod tests {
             }],
         };
         let legacy = serde_json::to_value(&result).unwrap();
+        let machine_without_stamps = serde_json::to_value(MachineJobResult::from_result(
+            result.clone(),
+            &MachineStampReport::default(),
+        ))
+        .unwrap();
+        assert_eq!(
+            machine_without_stamps, legacy,
+            "unstamped machine output keeps the legacy wire shape"
+        );
         let legacy_audio = &legacy["groups"][0]["artifacts"][0];
         assert!(legacy_audio.get("processing_stamp").is_none());
         assert!(legacy_audio.get("engine_stamp").is_none());

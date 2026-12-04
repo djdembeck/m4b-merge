@@ -215,18 +215,13 @@ impl PublishedAudioPin {
             let Some(relative_path) = self.relative_path.as_deref() else {
                 return false;
             };
-            if pinned_dir_canonical(self.root_dir.0).as_deref()
-                != Some(self.publication_root.as_path())
-            {
-                return false;
-            }
             let Some(current_root) = open_directory_without_symlinks(&self.publication_root) else {
                 return false;
             };
             if !same_directory_identity(&current_root, &self.root_dir) {
                 return false;
             }
-            let Some((current_parent, final_name)) =
+            let Some(current_parent) =
                 open_relative_parent(&current_root, std::path::Path::new(relative_path))
             else {
                 return false;
@@ -240,23 +235,10 @@ impl PublishedAudioPin {
             if !expected_file.file_type().is_file() {
                 return false;
             }
-            // SAFETY: `libc::stat` is valid zeroed output storage for `fstatat`.
-            let mut actual = unsafe { std::mem::zeroed() };
-            // SAFETY: the parent descriptor is pinned and the final name is a
-            // validated single component. AT_SYMLINK_NOFOLLOW rejects links.
-            if unsafe {
-                libc::fstatat(
-                    current_parent.0,
-                    final_name.as_ptr(),
-                    &mut actual,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0
-                || actual.st_mode & libc::S_IFMT != libc::S_IFREG
-            {
+            let Some(identity) = published_file_identity_without_symlinks(path, &self.parent_dir)
+            else {
                 return false;
-            }
-            let identity = Processor::stat_identity(&actual);
+            };
             expected_file.dev() == identity.0 && expected_file.ino() == identity.1
         }
         #[cfg(not(unix))]
@@ -444,6 +426,18 @@ fn pin_parent_in_root(path: &std::path::Path, root: &std::path::Path) -> Option<
     Some(dirfd)
 }
 
+/// Directory handles used only for no-symlink attribution walks. Linux and
+/// Android `O_PATH` handles need search permission, not directory read access;
+/// other Unix targets use readable directory handles where supported.
+#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const ATTRIBUTION_DIR_OPEN_FLAGS: libc::c_int =
+    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+#[cfg(unix)]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const ATTRIBUTION_DIR_OPEN_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
 /// Open an absolute directory by walking each component without following
 /// symlinks. Used only for optional final attribution checks.
 #[cfg(unix)]
@@ -457,7 +451,7 @@ fn open_directory_without_symlinks(path: &std::path::Path) -> Option<DirFd> {
     let slash = CString::new("/").ok()?;
     // SAFETY: the path is a valid NUL-terminated literal and the descriptor
     // is wrapped immediately so every early return closes it.
-    let root = unsafe { libc::open(slash.as_ptr(), libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    let root = unsafe { libc::open(slash.as_ptr(), ATTRIBUTION_DIR_OPEN_FLAGS) };
     if root < 0 {
         return None;
     }
@@ -469,13 +463,8 @@ fn open_directory_without_symlinks(path: &std::path::Path) -> Option<DirFd> {
                 let name = CString::new(name.as_bytes()).ok()?;
                 // SAFETY: `current` is an open directory and `name` is a
                 // single path component. O_NOFOLLOW refuses symlink parents.
-                let next = unsafe {
-                    libc::openat(
-                        current.0,
-                        name.as_ptr(),
-                        libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                };
+                let next =
+                    unsafe { libc::openat(current.0, name.as_ptr(), ATTRIBUTION_DIR_OPEN_FLAGS) };
                 if next < 0 {
                     return None;
                 }
@@ -488,12 +477,9 @@ fn open_directory_without_symlinks(path: &std::path::Path) -> Option<DirFd> {
 }
 
 /// Re-open a relative file's parent beneath the pinned root without following
-/// any component, then return its final name for an `fstatat` no-follow check.
+/// any component.
 #[cfg(unix)]
-fn open_relative_parent(
-    root: &DirFd,
-    relative_path: &std::path::Path,
-) -> Option<(DirFd, std::ffi::CString)> {
+fn open_relative_parent(root: &DirFd, relative_path: &std::path::Path) -> Option<DirFd> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -503,15 +489,9 @@ fn open_relative_parent(
     {
         return None;
     }
-    let std::path::Component::Normal(file_name) = components[components.len() - 1] else {
-        return None;
-    };
-    let file_name = CString::new(file_name.as_bytes()).ok()?;
     let dot = CString::new(".").ok()?;
     // SAFETY: `root` is an open directory and `.` names that directory.
-    let duplicate = unsafe {
-        libc::openat(root.0, dot.as_ptr(), libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-    };
+    let duplicate = unsafe { libc::openat(root.0, dot.as_ptr(), ATTRIBUTION_DIR_OPEN_FLAGS) };
     if duplicate < 0 {
         return None;
     }
@@ -522,19 +502,114 @@ fn open_relative_parent(
         };
         let name = CString::new(name.as_bytes()).ok()?;
         // SAFETY: `current` is an open directory and `name` is one component.
-        let next = unsafe {
-            libc::openat(
-                current.0,
-                name.as_ptr(),
-                libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
+        let next = unsafe { libc::openat(current.0, name.as_ptr(), ATTRIBUTION_DIR_OPEN_FLAGS) };
         if next < 0 {
             return None;
         }
         current = DirFd(next);
     }
-    Some((current, file_name))
+    Some(current)
+}
+
+#[cfg(target_os = "linux")]
+fn open_absolute_path_with_openat2(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    if !path.is_absolute() {
+        return None;
+    }
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `open_how` is a plain struct and zero initialization is the
+    // kernel-documented form for fields not used by this request.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64;
+    how.mode = 0;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: `name` is NUL-terminated, `how` is fully initialized, and
+    // `AT_FDCWD` with an absolute pathname asks the kernel to resolve the
+    // entire published name in the current namespace.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD as libc::c_long,
+            name.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of::<libc::open_how>() as libc::c_long,
+        ) as libc::c_int
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: a non-negative openat2 result is an owned descriptor.
+    Some(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Resolve the currently published pathname without following symlinks and
+/// return its regular-file identity. Linux first uses one `openat2` lookup;
+/// older kernels and other Unix targets use a fresh descriptor walk from `/`
+/// with identity checks before and after the final no-follow stat. That
+/// fallback is not atomic against a rename completed and reversed between checks.
+#[cfg(unix)]
+fn published_file_identity_without_symlinks(
+    path: &std::path::Path,
+    pinned_parent: &DirFd,
+) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !path.is_absolute() {
+        return None;
+    }
+
+    #[cfg(target_os = "linux")]
+    let mut openat2_identity = None;
+    #[cfg(not(target_os = "linux"))]
+    let openat2_identity: Option<(u64, u64)> = None;
+
+    #[cfg(target_os = "linux")]
+    if let Some(file) = open_absolute_path_with_openat2(path) {
+        let metadata = file.metadata().ok()?;
+        if !metadata.file_type().is_file() {
+            return None;
+        }
+        openat2_identity = Some((metadata.dev(), metadata.ino()));
+    }
+
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let parent_path = path.parent()?;
+    let current_parent = open_directory_without_symlinks(parent_path)?;
+    if !same_directory_identity(&current_parent, pinned_parent) {
+        return None;
+    }
+    let file_name = CString::new(path.file_name()?.as_bytes()).ok()?;
+    // SAFETY: `libc::stat` is valid zeroed output storage for `fstatat`.
+    let mut actual = unsafe { std::mem::zeroed() };
+    // SAFETY: `current_parent` is a live directory descriptor and `file_name`
+    // is one validated path component. AT_SYMLINK_NOFOLLOW refuses a link.
+    if unsafe {
+        libc::fstatat(current_parent.0, file_name.as_ptr(), &mut actual, libc::AT_SYMLINK_NOFOLLOW)
+    } != 0
+        || actual.st_mode & libc::S_IFMT != libc::S_IFREG
+        || !same_directory_identity(&current_parent, pinned_parent)
+    {
+        return None;
+    }
+    let identity = Processor::stat_identity(&actual);
+
+    // The parent descriptor is useful for the no-follow stat only while the
+    // absolute pathname still resolves to that same pinned directory. Reopen
+    // it from `/` after the stat so a detached descriptor cannot validate a
+    // file entry that is no longer published at the reported pathname.
+    let current_parent_path = open_directory_without_symlinks(parent_path)?;
+    if !same_directory_identity(&current_parent_path, pinned_parent)
+        || !same_directory_identity(&current_parent, &current_parent_path)
+        || openat2_identity.is_some_and(|opened| opened != identity)
+    {
+        return None;
+    }
+    Some(identity)
 }
 
 #[cfg(unix)]
@@ -1502,9 +1577,12 @@ impl Processor {
                     processing_stamp_requested,
                     &self.stamp_options,
                 )
-                .map_err(|e| ProcessorError::RetainedStaged {
-                    path: staged_path.clone(),
-                    source: Box::new(ProcessorError::Tagging(e)),
+                .map_err(|e| match e {
+                    crate::tagging::StampError::Write(e) => ProcessorError::Tagging(e),
+                    crate::tagging::StampError::Read(e) => ProcessorError::RetainedStaged {
+                        path: staged_path.clone(),
+                        source: Box::new(ProcessorError::Tagging(e)),
+                    },
                 })?;
         }
 
@@ -4016,6 +4094,76 @@ mod tests {
         );
         assert_eq!(std::fs::read(&output_path).unwrap(), b"staged audio");
         assert_eq!(std::fs::read(&staged).unwrap(), b"staged audio");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attribution_walks_search_only_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root's DAC override makes read-permission regressions invisible.
+        // Run the check as an ordinary user for a meaningful assertion.
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let search_only = root.join("search-only");
+        let leaf = search_only.join("child");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let output = leaf.join("Book.m4b");
+        std::fs::write(&output, b"published audio").unwrap();
+        let root_dir = open_directory_without_symlinks(&root).unwrap();
+        let pinned_parent = open_directory_without_symlinks(&leaf).unwrap();
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o111)).unwrap();
+        std::fs::set_permissions(&search_only, std::fs::Permissions::from_mode(0o111)).unwrap();
+
+        let absolute_walk = open_directory_without_symlinks(&leaf).is_some();
+        let relative_walk =
+            open_relative_parent(&root_dir, Path::new("search-only/child/Book.m4b")).is_some();
+        let final_lookup = published_file_identity_without_symlinks(&output, &pinned_parent);
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&search_only, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(absolute_walk, "absolute attribution walk needs search, not read, permission");
+        assert!(relative_walk, "root-relative attribution walk needs search, not read, permission");
+        assert!(
+            final_lookup.is_some(),
+            "full-path attribution lookup needs search, not read, permission"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn final_path_check_rejects_replaced_parent_with_same_file_inode() {
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let output = root.join("A/Pub.m4b");
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        std::fs::write(&output, b"published audio").unwrap();
+        let pinned_parent = open_directory_without_symlinks(output.parent().unwrap()).unwrap();
+        use std::os::unix::fs::MetadataExt;
+
+        let original_metadata = std::fs::metadata(&output).unwrap();
+        let original_identity = (original_metadata.dev(), original_metadata.ino());
+
+        let detached_parent = root.join("A.detached");
+        std::fs::rename(output.parent().unwrap(), &detached_parent).unwrap();
+        std::fs::create_dir(output.parent().unwrap()).unwrap();
+        std::fs::hard_link(detached_parent.join("Pub.m4b"), &output).unwrap();
+        let replacement_metadata = std::fs::metadata(&output).unwrap();
+        assert_eq!(
+            (replacement_metadata.dev(), replacement_metadata.ino()),
+            original_identity,
+            "the replacement path still names the pinned file inode"
+        );
+        assert_eq!(
+            published_file_identity_without_symlinks(&output, &pinned_parent),
+            None,
+            "a same-inode path through a different parent must not inherit attribution"
+        );
     }
 
     #[cfg(target_os = "linux")]
