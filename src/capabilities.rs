@@ -30,8 +30,6 @@ pub struct Capabilities {
     pub cover_policies: CoverPolicies,
     /// The chapter policies a job can select.
     pub chapter_policies: ChapterPolicies,
-    /// The named processing-stamp presets accepted by a job.
-    pub processing_stamps: Vec<&'static str>,
 }
 
 /// One supported path token and what it substitutes.
@@ -59,6 +57,26 @@ pub struct CoverPolicies {
 pub struct ChapterPolicies {
     pub variants: Vec<&'static str>,
     pub constraint: &'static str,
+}
+
+/// The opt-in capability document for the CLI machine protocol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MachineCapabilitiesDocument<'a> {
+    #[serde(flatten)]
+    capabilities: &'a Capabilities,
+    /// Named processor-stamp presets accepted by machine job files.
+    pub processing_stamps: [&'static str; 1],
+    /// Whether machine job files can request an engine stamp.
+    pub engine_stamp: bool,
+    /// Whether machine job files can request custom freeform stamps.
+    pub custom_stamps: bool,
+}
+
+impl MachineCapabilitiesDocument<'_> {
+    /// Serialize the CLI machine capability document as compact JSON.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("capabilities are fully serializable")
+    }
 }
 
 impl Capabilities {
@@ -93,26 +111,22 @@ impl Capabilities {
                 variants: vec!["write", "preserve", "clear"],
                 constraint: "preserve requires a single natively-copyable input file",
             },
-            processing_stamps: vec!["bragibooks_v1"],
         }
     }
 
-    /// The stable JSON document, for `--capabilities`.
-    pub fn to_json(&self) -> String {
-        #[derive(Serialize)]
-        struct Document<'a> {
-            #[serde(flatten)]
-            capabilities: &'a Capabilities,
-            engine_stamp: bool,
-            custom_stamps: bool,
-        }
-
-        serde_json::to_string(&Document {
+    /// Build the opt-in machine capability document used by `--capabilities`.
+    pub fn machine_document(&self) -> MachineCapabilitiesDocument<'_> {
+        MachineCapabilitiesDocument {
             capabilities: self,
+            processing_stamps: ["bragibooks_v1"],
             engine_stamp: true,
             custom_stamps: true,
-        })
-        .expect("capabilities are fully serializable")
+        }
+    }
+
+    /// The stable library capability JSON document without machine options.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("capabilities are fully serializable")
     }
 }
 
@@ -182,7 +196,12 @@ mod tests {
     #[test]
     fn capabilities_document_is_stable_json() {
         let caps = Capabilities::build();
-        let json = caps.to_json();
+        let legacy: serde_json::Value = serde_json::to_value(&caps).unwrap();
+        assert!(legacy.get("processing_stamps").is_none());
+        assert!(legacy.get("engine_stamp").is_none());
+        assert!(legacy.get("custom_stamps").is_none());
+        let json = caps.machine_document().to_json();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&caps.to_json()).unwrap(), legacy);
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["resolver_version"], RESOLVER_VERSION);

@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -118,6 +119,23 @@ fn create_tagged_m4b(path: &Path) -> Vec<u8> {
     let unrelated_ident = mp4ameta::FreeformIdent::new_static("org.example", "KEEP");
     tag.set_data(unrelated_ident, mp4ameta::Data::Utf8("KeepThis".to_owned()));
     tag.write_to_path(path).expect("write synthetic M4B metadata");
+    m4b_merge::tagging::Tagger::new()
+        .embed_chapters(
+            path,
+            &[
+                m4b_merge::metadata::Chapter::new(
+                    "Fixture Chapter One",
+                    Duration::ZERO,
+                    Duration::from_millis(750),
+                ),
+                m4b_merge::metadata::Chapter::new(
+                    "Fixture Chapter Two",
+                    Duration::from_millis(750),
+                    Duration::from_millis(750),
+                ),
+            ],
+        )
+        .expect("write both chapter representations");
     cover
 }
 
@@ -167,6 +185,16 @@ fn run_job(job_dir: &Path, name: &str, job: serde_json::Value) -> (Output, serde
         )
     });
     (output, result)
+}
+
+fn run_job_without_machine(job_dir: &Path, name: &str, job: serde_json::Value) -> Output {
+    let job_path = job_dir.join(format!("{name}.json"));
+    fs::write(&job_path, serde_json::to_vec(&job).expect("serialize job")).expect("write job file");
+    Command::new(binary_path())
+        .arg("--job")
+        .arg(&job_path)
+        .output()
+        .expect("m4b-merge should start")
 }
 
 fn successful_job(result: &serde_json::Value, output: &Output) {
@@ -485,6 +513,53 @@ fn assert_stamp_io_preserved_media(
     let output_bytes = fs::read(path).expect("read stamped media");
     assert_eq!(mdat_payloads(&output_bytes), mdat_payloads(source_bytes));
     assert_eq!(chapter_list_payloads(&output_bytes).as_slice(), source_chapters);
+    let source_tag = mp4ameta::Tag::read_from(&mut std::io::Cursor::new(source_bytes))
+        .expect("read source tags");
+    let output_tag = mp4ameta::Tag::read_from_path(path).expect("read output tags");
+    assert_eq!(source_tag.chapter_track().len(), 2, "fixture needs a QuickTime chapter track");
+    assert_eq!(
+        output_tag.chapter_track(),
+        source_tag.chapter_track(),
+        "processing stamps must preserve QuickTime chapter titles and start times"
+    );
+}
+
+#[test]
+fn failed_stamp_write_does_not_report_unverified_stage() {
+    if !ffmpeg_available() {
+        return;
+    }
+
+    let temp = TempDir::new().expect("temporary fixture directory");
+    let source = temp.path().join("malformed-tail.m4b");
+    create_tagged_m4b(&source);
+    let mut input = std::fs::OpenOptions::new().append(true).open(&source).expect("open fixture");
+    input.write_all(&67_108_864_u32.to_be_bytes()).expect("write truncated free atom size");
+    input.write_all(b"free").expect("write free atom type");
+    input.write_all(&[0; 16]).expect("write truncated free atom payload");
+    drop(input);
+    let source_before = fs::read(&source).expect("read malformed input");
+
+    let output_root = temp.path().join("output");
+    let job = make_job(
+        std::slice::from_ref(&source),
+        "Fixture Book",
+        &output_root,
+        Some("bragibooks_v1"),
+        serde_json::json!("preserve"),
+        serde_json::json!("preserve"),
+    );
+    let (output, result) = run_job(temp.path(), "failed-stamp-write", job);
+    assert!(!output.status.success(), "malformed trailing atom must fail the stamp write");
+    assert_eq!(result["groups"][0]["outcome"], "failed");
+    assert!(result["groups"][0]["error"].as_str().unwrap().contains("processing stamp"));
+    assert!(
+        result["groups"][0].get("preserved_artifacts").is_none(),
+        "a stage changed by a failed stamp write is not verified recovery material"
+    );
+    assert!(!result["groups"][0]["input_files"].as_array().unwrap().is_empty());
+    assert!(!output_root.join("Fixture Book.m4b").exists());
+    assert_eq!(fs::read(&source).unwrap(), source_before, "failed job must preserve its input");
 }
 
 #[test]
@@ -503,6 +578,11 @@ fn processing_stamp_job_contract() {
     assert_eq!(
         source_tag.chapter_list().iter().map(|chapter| chapter.title.as_str()).collect::<Vec<_>>(),
         ["Fixture Chapter One", "Fixture Chapter Two"]
+    );
+    assert_eq!(
+        source_tag.chapter_track().iter().map(|chapter| chapter.title.as_str()).collect::<Vec<_>>(),
+        ["Fixture Chapter One", "Fixture Chapter Two"],
+        "fixture must include a QuickTime chapter track"
     );
     assert_preserved_cover(&source, &cover);
     let source_atoms = collect_freeforms(&source_before);
@@ -524,6 +604,21 @@ fn processing_stamp_job_contract() {
     assert_eq!(capabilities["processing_stamps"], serde_json::json!(["bragibooks_v1"]));
     assert_eq!(capabilities["engine_stamp"], true);
     assert_eq!(capabilities["custom_stamps"], true);
+    assert_eq!(
+        capabilities.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
+        vec![
+            "chapter_policies",
+            "cover_policies",
+            "custom_stamps",
+            "default_path_format",
+            "engine_stamp",
+            "field_policies",
+            "path_tokens",
+            "processing_stamps",
+            "resolver_version",
+            "schema_version",
+        ]
+    );
 
     let preserve_cover = serde_json::json!("preserve");
     let preserve_chapters = serde_json::json!("preserve");
@@ -604,6 +699,38 @@ fn processing_stamp_job_contract() {
     assert_eq!(unrelated.len(), 1);
     assert_eq!(unrelated[0].values.len(), 1);
     assert_eq!(unrelated[0].values[0].bytes, b"KeepThis");
+
+    let non_machine_output_root = temp.path().join("non-machine-output");
+    let mut non_machine_job = make_job(
+        std::slice::from_ref(&source),
+        "Fixture Book",
+        &non_machine_output_root,
+        Some("bragibooks_v1"),
+        preserve_cover.clone(),
+        preserve_chapters.clone(),
+    );
+    non_machine_job["engine_stamp"] = serde_json::json!(true);
+    non_machine_job["custom_stamps"] = serde_json::json!([{
+        "namespace": "com.example.audiobooks",
+        "name": "CLI_MODE",
+        "value": "non-machine"
+    }]);
+    let non_machine = run_job_without_machine(temp.path(), "non-machine-stamps", non_machine_job);
+    assert!(
+        non_machine.status.success(),
+        "non-machine job should succeed:\n{}\n{}",
+        String::from_utf8_lossy(&non_machine.stdout),
+        String::from_utf8_lossy(&non_machine.stderr)
+    );
+    let non_machine_output = non_machine_output_root.join("Fixture Book.m4b");
+    assert_stamp_atoms(&non_machine_output, "stream_copy");
+    assert_engine_stamp_atoms(&non_machine_output, "stream_copy", &cli_version());
+    assert_freeform_values(
+        &non_machine_output,
+        "com.example.audiobooks",
+        "CLI_MODE",
+        &["non-machine"],
+    );
 
     let sidecar_output_root = temp.path().join("sidecar-output");
     let chapter_write = serde_json::json!({
@@ -714,6 +841,8 @@ fn processing_stamp_job_contract() {
     assert_eq!(result["status"], "failed");
     assert!(result["groups"].as_array().unwrap().is_empty());
     assert!(!unsupported_root.exists(), "unknown preset must fail before output creation");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("future_preset"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("future_preset"));
     assert_eq!(fs::read(&source).unwrap(), unsupported_before);
 
     let recovery_root = temp.path().join("recovery-output");
