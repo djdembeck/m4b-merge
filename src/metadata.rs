@@ -68,6 +68,11 @@ pub struct BookMetadata {
     pub description: String,
     pub genres: Vec<String>,
     pub year: Option<u32>,
+    /// The publisher (`©pub`). Supplied mode carries the caller's captured
+    /// value; provider mode the catalog-resolved publisher. `None` means the
+    /// source carries no publisher, so a `write` policy is a diagnosed
+    /// failure and `clear` removes the atom.
+    pub publisher: Option<String>,
     pub cover_url: Option<String>,
     pub chapters: Vec<Chapter>,
 }
@@ -93,6 +98,7 @@ impl BookMetadata {
             description: description.into(),
             genres: Vec::new(),
             year: None,
+            publisher: None,
             cover_url: None,
             chapters: Vec::new(),
         }
@@ -144,6 +150,12 @@ impl BookMetadata {
     /// Set the cover URL
     pub fn with_cover_url(mut self, url: impl Into<String>) -> Self {
         self.cover_url = Some(url.into());
+        self
+    }
+
+    /// Set the publisher
+    pub fn with_publisher(mut self, publisher: impl Into<String>) -> Self {
+        self.publisher = Some(publisher.into());
         self
     }
 

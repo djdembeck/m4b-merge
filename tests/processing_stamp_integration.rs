@@ -525,7 +525,7 @@ fn assert_stamp_io_preserved_media(
 }
 
 #[test]
-fn failed_stamp_write_does_not_report_unverified_stage() {
+fn failed_media_writes_do_not_report_unverified_stages() {
     if !ffmpeg_available() {
         return;
     }
@@ -540,26 +540,39 @@ fn failed_stamp_write_does_not_report_unverified_stage() {
     drop(input);
     let source_before = fs::read(&source).expect("read malformed input");
 
-    let output_root = temp.path().join("output");
-    let job = make_job(
-        std::slice::from_ref(&source),
-        "Fixture Book",
-        &output_root,
-        Some("bragibooks_v1"),
-        serde_json::json!("preserve"),
-        serde_json::json!("preserve"),
-    );
-    let (output, result) = run_job(temp.path(), "failed-stamp-write", job);
-    assert!(!output.status.success(), "malformed trailing atom must fail the stamp write");
-    assert_eq!(result["groups"][0]["outcome"], "failed");
-    assert!(result["groups"][0]["error"].as_str().unwrap().contains("processing stamp"));
-    assert!(
-        result["groups"][0].get("preserved_artifacts").is_none(),
-        "a stage changed by a failed stamp write is not verified recovery material"
-    );
-    assert!(!result["groups"][0]["input_files"].as_array().unwrap().is_empty());
-    assert!(!output_root.join("Fixture Book.m4b").exists());
-    assert_eq!(fs::read(&source).unwrap(), source_before, "failed job must preserve its input");
+    for (name, expected_error) in [
+        ("stamp", "Failed to write processing stamp"),
+        ("metadata", "Failed to write tags"),
+        ("chapters", "Failed to write chapters"),
+    ] {
+        let output_root = temp.path().join(name);
+        let chapters = if name == "chapters" {
+            serde_json::json!({"write":{"chapters":[{"title":"Intro","start_millis":0,"duration_millis":750}]}})
+        } else {
+            serde_json::json!("preserve")
+        };
+        let mut job = make_job(
+            std::slice::from_ref(&source),
+            "Fixture Book",
+            &output_root,
+            (name == "stamp").then_some("bragibooks_v1"),
+            serde_json::json!("preserve"),
+            chapters,
+        );
+        if name == "metadata" {
+            job["title"] = serde_json::json!("write");
+        }
+        let (output, result) = run_job(temp.path(), name, job);
+        assert!(!output.status.success(), "{name}: malformed atom must fail the media write");
+        let group = &result["groups"][0];
+        assert_eq!(group["outcome"], "failed");
+        let error = group["error"].as_str().unwrap();
+        assert!(error.contains(expected_error), "{name}: {error}");
+        assert!(group.get("preserved_artifacts").is_none(), "{name}: unverified stage reported");
+        assert!(!group["input_files"].as_array().unwrap().is_empty());
+        assert!(!output_root.join("Fixture Book.m4b").exists());
+        assert_eq!(fs::read(&source).unwrap(), source_before, "{name}: input changed");
+    }
 }
 
 #[test]
@@ -612,6 +625,7 @@ fn processing_stamp_job_contract() {
             "custom_stamps",
             "default_path_format",
             "engine_stamp",
+            "extra_atom_policies",
             "field_policies",
             "path_tokens",
             "processing_stamps",
@@ -1100,6 +1114,7 @@ fn machine_stamp_options_job_contract() {
         .collect();
     let too_long_namespace = format!("{}.{}.c", "a".repeat(63), "b".repeat(63));
     let invalid_cases = vec![
+        ("unknown-preset", "processing_stamp", serde_json::json!(secret)),
         (
             "bad-namespace",
             "custom_stamps",

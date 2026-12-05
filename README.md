@@ -203,28 +203,31 @@ Field semantics:
   decoration and still refuses. A preserved subtitle
   paired with a written title is absent when the existing atoms carry none
   (the decorated base equals `©nam`, or the album has no `©nam`); the written
-  title becomes both `©nam` and `©alb`. A pair that stays ambiguous fails
-  before mutation instead of dropping tag data.
-- `authors`, `narrators`, `series`, `description`, `genres`, `year` —
-  `preserve` (default), `write`, or `clear`. A `write` requires the effective
-  value to be non-blank, and fails the job if it is not. `preserve` fields
-  keep the file's existing values even when the effective metadata lacks them.
-- `processing_stamp` — optional for CLI `--job` runs. Omit it or set it to
-  `null` to disable the preset. The only accepted non-null value is
-  `"bragibooks_v1"`, which `--capabilities` advertises. This option works with
-  and without `--machine`. The released library `Job::load` does not accept
-  machine stamp keys. Library callers use
-  `Job::load_with_machine_stamp_options` and pass its returned options to
-  `Processor::for_job_with_machine_stamp_options`.
-  The CLI rejects an unsupported value before it creates output files or
-  changes source media. The preset replaces the UTF-8 file-level MP4 freeform
-  atoms `BRAGIBOOKS_PROCESSOR` and `BRAGIBOOKS_AUDIO_ACTION` under
-  `mean=org.bragibooks`. It writes both atoms to staging before publication.
-  The action is `stream_copy` when the run keeps the encoded audio and
-  `transcode` when it encodes the output. If this is the only stamp request
-  and the other policies preserve their fields, it changes only these atoms.
-  Stamp writes use metadata-only I/O, so they do not rewrite chapters. The
-  embedded cover remains intact.
+  title becomes both `©nam` and `©alb`. A pair that stays ambiguous with a
+  written title degrades: the unrecoverable subtitle is dropped, the group
+  reports the degradation as a warning, and the run succeeds; the pair still
+  refuses when the title is also preserved and no base can be established.
+- `authors`, `narrators`, `series`, `description`, `genres`, `year`,
+  `publisher` — `preserve` (default), `write`, or `clear`. A `write` requires
+  the effective value to be non-blank, and fails the job if it is not.
+  `preserve` fields keep the file's existing values even when the effective
+  metadata lacks them. `publisher` owns `©pub`.
+- `extra_atoms` (optional) — `preserve` (default) or `clear`. `preserve`
+  leaves every atom the engine does not own untouched; `clear` removes them
+  all (encoder, lyrics, label, copyright, and the rest) from the staged file
+  before publication, keeping the freeform processing stamps.
+- `processing_stamp` — optional. Omit it or set it to `null` to keep the
+  current behavior. The only accepted non-null value is `"bragibooks_v1"`,
+  which `--capabilities` advertises.
+  An unsupported value fails while the engine loads the job, before it changes
+  source media or creates output files. The preset replaces one UTF-8,
+  file-level MP4 freeform atom for each of `BRAGIBOOKS_PROCESSOR` and
+  `BRAGIBOOKS_AUDIO_ACTION` under `mean=org.bragibooks`. It writes both atoms
+  to staging before publication. The action is `stream_copy` when processing
+  keeps the encoded audio and `transcode` when processing encodes output
+  audio. When it is the only stamp request and the other policies preserve,
+  it changes only these two atoms. Stamp writes use metadata-only I/O, so they
+  do not rewrite chapters. Embedded cover data is retained.
 - `engine_stamp` — optional boolean, default `false`. When `true`, the engine
   replaces `M4B_MERGE_PROCESSOR`, `M4B_MERGE_VERSION`, and
   `M4B_MERGE_AUDIO_ACTION` under `mean=org.m4b-merge`. The processor is
@@ -247,11 +250,9 @@ Field semantics:
   does not verify their claims or include them in machine results or logs.
   Invalid stamp requests fail before output creation or media changes.
 
-`processing_stamp`, `engine_stamp`, and `custom_stamps` are opt-in CLI job keys.
-Older readers reject unknown fields. Check `--capabilities` before sending them.
-Library callers use the dedicated machine-options loader and processor
-constructor; `Job::load` and the public `Job` struct retain their released
-shape.
+`engine_stamp` and `custom_stamps` are new job keys. Older job readers reject
+unknown fields. Read `--capabilities` first and include each key only when its
+capability is `true`.
 - `cover` — `write_url` (default; embeds the provider cover URL when the
   resolved metadata carries one — the legacy baseline), `{"write":
   "/absolute/path"}` (local file; the path must lie inside the job's
@@ -416,6 +417,7 @@ m4b-merge --check-ffmpeg
 | `©cmt`  | Description                                                   |
 | `©wrt`  | All narrators, joined by `, `                                 |
 | `©grp`  | `Series: <name>`, with ` #<position>` appended when a position exists; multiple kept segments joined with ` | ` |
+| `©pub`  | Publisher (removed when no publisher is known) |
 
 A tag with no corresponding metadata is removed, so retagging from a different
 source cannot leave stale values behind. The one exception is `©grp`: the group
@@ -483,24 +485,21 @@ back to `output.m4b`.
 
 ## Capabilities
 
-`m4b-merge --capabilities` prints the CLI machine document as JSON. It lists
-`schema_version`, `resolver_version`, the default template, and each path token
-with its substitution semantics. It also lists field policies, cover policies,
-chapter policies, and machine stamp options. The `processing_stamps` array
-includes `"bragibooks_v1"`. Boolean `engine_stamp` and `custom_stamps` fields
-show whether the parser accepts those job inputs. These flags describe parser
-acceptance, not runtime eligibility: structured-job execution requires Linux
-with procfs available. Check this document before sending optional machine
-keys because older readers reject unknown fields.
-
-The library's ordinary `Capabilities` Serde shape keeps the released fields.
-It does not include machine stamp options. Use `Capabilities::machine_document`
-when a library caller needs the same extended document as the CLI. Callers can
-build pickers, examples, and validation from that document instead of keeping
-a separate registry. They should reject protocol or resolver versions they do
-not understand. The command needs no FFmpeg, job, or network. `--job-preview`
-and `--machine` return the same `schema_version` and `resolver_version`, so a
-caller can verify which resolver produced a path.
+`m4b-merge --capabilities` prints the build's machine-readable identity and
+vocabulary as JSON: the accepted `schema_version`, the output-path
+`resolver_version`, the default template, every supported path token with its
+substitution semantics, the field, cover, and chapter policies, and the
+supported processing-stamp presets. The `processing_stamps` array includes
+`"bragibooks_v1"`. Boolean `engine_stamp` and `custom_stamps` fields show
+whether this build accepts those optional job inputs. Older job readers reject
+unknown fields, so callers should check these flags before sending the new
+keys.
+Callers build pickers, examples, and validation from this document instead of
+maintaining their own registry, and reject protocol/resolver versions they do
+not understand. The command is self-contained (no FFmpeg, job, or network).
+The `--job-preview` and `--machine` surfaces carry the same
+`schema_version`/`resolver_version` identity, so a caller can verify that a
+path came from the resolver version it validated.
 
 ## Exit Codes
 

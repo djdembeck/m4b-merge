@@ -226,6 +226,7 @@ impl ProgressHandler for NoOpProgressHandler {
 }
 
 /// Manages audio file merging operations
+#[derive(Clone)]
 pub struct Merger {
     ffmpeg: Arc<FFmpeg>,
 }

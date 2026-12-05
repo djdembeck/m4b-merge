@@ -30,6 +30,11 @@ pub struct Capabilities {
     pub cover_policies: CoverPolicies,
     /// The chapter policies a job can select.
     pub chapter_policies: ChapterPolicies,
+    /// The extra-atom policies a job can select: what happens to every
+    /// mp4ameta-named atom the engine does not own.
+    pub extra_atom_policies: ExtraAtomPolicies,
+    /// The named processing-stamp presets accepted by a job.
+    pub processing_stamps: Vec<&'static str>,
 }
 
 /// One supported path token and what it substitutes.
@@ -59,24 +64,10 @@ pub struct ChapterPolicies {
     pub constraint: &'static str,
 }
 
-/// The opt-in capability document for the CLI machine protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MachineCapabilitiesDocument<'a> {
-    #[serde(flatten)]
-    capabilities: &'a Capabilities,
-    /// Named processor-stamp presets accepted by machine job files.
-    pub processing_stamps: [&'static str; 1],
-    /// Whether machine job files can request an engine stamp.
-    pub engine_stamp: bool,
-    /// Whether machine job files can request custom freeform stamps.
-    pub custom_stamps: bool,
-}
-
-impl MachineCapabilitiesDocument<'_> {
-    /// Serialize the CLI machine capability document as compact JSON.
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("capabilities are fully serializable")
-    }
+pub struct ExtraAtomPolicies {
+    pub variants: Vec<&'static str>,
+    pub constraint: &'static str,
 }
 
 impl Capabilities {
@@ -98,6 +89,7 @@ impl Capabilities {
                     "description",
                     "genres",
                     "year",
+                    "publisher",
                 ],
             },
             cover_policies: CoverPolicies {
@@ -111,22 +103,30 @@ impl Capabilities {
                 variants: vec!["write", "preserve", "clear"],
                 constraint: "preserve requires a single natively-copyable input file",
             },
+            extra_atom_policies: ExtraAtomPolicies {
+                variants: vec!["preserve", "clear"],
+                constraint: "clear removes every mp4ameta-named atom the engine does not own; the freeform processing stamps are kept",
+            },
+            processing_stamps: vec!["bragibooks_v1"],
         }
     }
 
-    /// Build the opt-in machine capability document used by `--capabilities`.
-    pub fn machine_document(&self) -> MachineCapabilitiesDocument<'_> {
-        MachineCapabilitiesDocument {
+    /// The stable JSON document, for `--capabilities`.
+    pub fn to_json(&self) -> String {
+        #[derive(Serialize)]
+        struct Document<'a> {
+            #[serde(flatten)]
+            capabilities: &'a Capabilities,
+            engine_stamp: bool,
+            custom_stamps: bool,
+        }
+
+        serde_json::to_string(&Document {
             capabilities: self,
-            processing_stamps: ["bragibooks_v1"],
             engine_stamp: true,
             custom_stamps: true,
-        }
-    }
-
-    /// The stable library capability JSON document without machine options.
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("capabilities are fully serializable")
+        })
+        .expect("capabilities are fully serializable")
     }
 }
 
@@ -196,12 +196,7 @@ mod tests {
     #[test]
     fn capabilities_document_is_stable_json() {
         let caps = Capabilities::build();
-        let legacy: serde_json::Value = serde_json::to_value(&caps).unwrap();
-        assert!(legacy.get("processing_stamps").is_none());
-        assert!(legacy.get("engine_stamp").is_none());
-        assert!(legacy.get("custom_stamps").is_none());
-        let json = caps.machine_document().to_json();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&caps.to_json()).unwrap(), legacy);
+        let json = caps.to_json();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["resolver_version"], RESOLVER_VERSION);
@@ -236,6 +231,18 @@ mod tests {
         assert_eq!(
             parsed["chapter_policies"]["variants"],
             serde_json::json!(["write", "preserve", "clear"])
+        );
+        assert_eq!(
+            parsed["extra_atom_policies"]["variants"],
+            serde_json::json!(["preserve", "clear"])
+        );
+        // `publisher` is a scalar field the job vocabulary accepts.
+        assert!(
+            parsed["field_policies"]["scalar_fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f.as_str() == Some("publisher"))
         );
     }
 }

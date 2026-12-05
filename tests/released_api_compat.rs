@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use m4b_merge::capabilities::{
-    Capabilities, ChapterPolicies, CoverPolicies, FieldPolicies, TokenCapability,
+    Capabilities, ChapterPolicies, CoverPolicies, ExtraAtomPolicies, FieldPolicies, TokenCapability,
 };
 use m4b_merge::job::{
     Artifact, ChaptersPolicy, CoverPolicy, FieldPolicy, Job, SubtitlePolicy, TitlePolicy,
@@ -9,7 +9,7 @@ use m4b_merge::job::{
 use m4b_merge::processor::ProcessingResult;
 
 #[test]
-fn released_v2_3_2_struct_literals_still_compile() {
+fn released_v2_4_0_struct_literals_still_compile() {
     let _job = Job {
         schema_version: 1,
         inputs: vec![PathBuf::from("input.m4b")],
@@ -19,6 +19,7 @@ fn released_v2_3_2_struct_literals_still_compile() {
         output_root: PathBuf::from("output"),
         path_format: String::new(),
         completed_directory: None,
+        processing_stamp: None,
         source: None,
         title: TitlePolicy::default(),
         subtitle: SubtitlePolicy::default(),
@@ -28,12 +29,18 @@ fn released_v2_3_2_struct_literals_still_compile() {
         description: FieldPolicy::default(),
         genres: FieldPolicy::default(),
         year: FieldPolicy::default(),
+        publisher: FieldPolicy::default(),
+        extra_atoms: m4b_merge::job::ExtraAtomsPolicy::default(),
         cover: CoverPolicy::default(),
         chapters: ChaptersPolicy::default(),
     };
 
-    let artifact =
-        Artifact { relative_path: "Author/Book.m4b".to_owned(), kind: "audio", exists: true };
+    let artifact = Artifact {
+        relative_path: "Author/Book.m4b".to_owned(),
+        kind: "audio",
+        exists: true,
+        processing_stamp: None,
+    };
     assert_eq!(
         serde_json::to_value(&artifact).unwrap(),
         serde_json::json!({
@@ -50,6 +57,7 @@ fn released_v2_3_2_struct_literals_still_compile() {
         files_moved: false,
         artifacts: vec![PathBuf::from("output/Book.m4b")],
         publication_root: Some(PathBuf::from("output")),
+        processing_stamp: None,
     };
 
     let capabilities = Capabilities {
@@ -73,9 +81,14 @@ fn released_v2_3_2_struct_literals_still_compile() {
             variants: vec!["write", "preserve", "clear"],
             constraint: "preserve requires one input",
         },
+        extra_atom_policies: ExtraAtomPolicies {
+            variants: vec!["preserve", "clear"],
+            constraint: "preserve keeps every unowned atom",
+        },
+        processing_stamps: vec!["bragibooks_v1"],
     };
     let serialized = serde_json::to_value(capabilities).unwrap();
-    assert!(serialized.get("processing_stamps").is_none());
+    assert_eq!(serialized["processing_stamps"], serde_json::json!(["bragibooks_v1"]));
     assert!(serialized.get("engine_stamp").is_none());
     assert!(serialized.get("custom_stamps").is_none());
 }
