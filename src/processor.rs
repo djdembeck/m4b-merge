@@ -553,10 +553,11 @@ fn open_absolute_path_with_openat2(path: &std::path::Path) -> std::io::Result<st
 }
 
 /// Resolve the currently published pathname without following symlinks and
-/// return its regular-file identity. Linux first uses one `openat2` lookup;
-/// older kernels and other Unix targets use a fresh descriptor walk from `/`
-/// with identity checks before and after the final no-follow stat. That
-/// fallback is not atomic against a rename completed and reversed between checks.
+/// return its regular-file identity. Linux first uses one `openat2` lookup.
+/// On Linux, `ENOSYS` or `EPERM` selects the compatibility check. Other Unix
+/// targets also use this descriptor walk from `/`, with identity checks before and
+/// after the final no-follow stat. That fallback is not atomic against a
+/// rename completed and reversed between checks.
 #[cfg(unix)]
 fn published_file_identity_without_symlinks(
     path: &std::path::Path,
@@ -577,7 +578,7 @@ fn published_file_identity_without_symlinks(
             }
             Some((metadata.dev(), metadata.ino()))
         }
-        Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => None,
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => None,
         Err(_) => return None,
     };
     #[cfg(not(target_os = "linux"))]
@@ -4210,6 +4211,33 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn published_file_identity_accepts_same_file_when_openat2_is_unavailable() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDir::new().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let output = parent.join("Book.m4b");
+        std::fs::write(&output, b"published audio").unwrap();
+        let pinned_parent = open_directory_without_symlinks(&parent).unwrap();
+        let metadata = std::fs::metadata(&output).unwrap();
+        let expected = Some((metadata.dev(), metadata.ino()));
+
+        for errno in [libc::EPERM, libc::ENOSYS] {
+            crate::tagging::with_openat2_errno(errno, || {
+                assert_eq!(
+                    open_absolute_path_with_openat2(&output).unwrap_err().raw_os_error(),
+                    Some(errno)
+                );
+                assert_eq!(
+                    published_file_identity_without_symlinks(&output, &pinned_parent),
+                    expected
+                );
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn final_path_check_rejects_replaced_parent_with_same_file_inode() {
         let temp = TempDir::new().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
@@ -4232,11 +4260,15 @@ mod tests {
             original_identity,
             "the replacement path still names the pinned file inode"
         );
-        assert_eq!(
-            published_file_identity_without_symlinks(&output, &pinned_parent),
-            None,
-            "a same-inode path through a different parent must not inherit attribution"
-        );
+        let check_identity = || {
+            assert_eq!(
+                published_file_identity_without_symlinks(&output, &pinned_parent),
+                None,
+                "a same-inode path through a different parent must not inherit attribution"
+            );
+        };
+        check_identity();
+        crate::tagging::with_openat2_errno(libc::EPERM, check_identity);
     }
 
     #[cfg(target_os = "linux")]

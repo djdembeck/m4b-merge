@@ -3055,6 +3055,9 @@ fn is_cross_device_error(err: &std::io::Error) -> bool {
     err.raw_os_error() == Some(18) || (cfg!(windows) && err.raw_os_error() == Some(17))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::with_openat2_errno;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5725,7 +5728,7 @@ mod tests {
     /// syscall (`EPERM`) behaves. The filter is thread-local and the thread
     /// exits with the closure, so it cannot leak into other tests.
     #[cfg(target_os = "linux")]
-    fn with_openat2_errno<T, F>(errno: i32, f: F) -> T
+    pub(crate) fn with_openat2_errno<T, F>(errno: i32, f: F) -> T
     where
         T: Send,
         F: FnOnce() -> T + Send,
