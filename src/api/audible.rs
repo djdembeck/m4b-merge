@@ -336,6 +336,8 @@ struct ApiBookResponse {
     genres: Vec<ApiGenre>,
     #[serde(default, rename = "releaseDate")]
     release_date: Option<String>,
+    #[serde(default, rename = "publisherName")]
+    publisher_name: Option<String>,
     #[serde(default)]
     image: Option<String>,
 }
@@ -376,6 +378,12 @@ impl ApiBookResponse {
             description: self.summary.as_deref().map(strip_html).unwrap_or_default(),
             genres: self.genres.into_iter().map(|g| g.name).collect(),
             year,
+            publisher: self
+                .publisher_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
             cover_url: self.image,
             chapters: Vec::new(),
         }
@@ -644,6 +652,7 @@ mod tests {
             "summary": "Test description",
             "genres": [{"name": "Fiction"}],
             "releaseDate": "2023-01-15",
+            "publisherName": "Royal Guard Publishing",
             "image": "https://example.com/cover.jpg"
         }"#;
 
@@ -651,6 +660,7 @@ mod tests {
         assert_eq!(response.asin, "B08XYZ1234");
         assert_eq!(response.title, "Test Book");
         assert_eq!(response.subtitle, Some("A Test Subtitle".to_string()));
+        assert_eq!(response.publisher_name, Some("Royal Guard Publishing".to_string()));
         assert_eq!(response.authors.len(), 1);
         assert_eq!(response.authors[0].name, "Test Author");
 
@@ -666,6 +676,7 @@ mod tests {
         assert_eq!(metadata.release_id, None);
         // The book endpoint does not carry chapters; they come from `/chapters`.
         assert!(metadata.chapters.is_empty());
+        assert_eq!(metadata.publisher.as_deref(), Some("Royal Guard Publishing"));
     }
 
     #[test]

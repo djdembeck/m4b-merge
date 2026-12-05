@@ -153,6 +153,7 @@ book id is authoritative and a conflicting override is ignored.
   },
   "output_root": "/library",
   "path_format": "{author}/{title}",
+  "processing_stamp": "bragibooks_v1",
   "title": "write",
   "subtitle": "preserve",
   "authors": "write",
@@ -202,12 +203,56 @@ Field semantics:
   decoration and still refuses. A preserved subtitle
   paired with a written title is absent when the existing atoms carry none
   (the decorated base equals `©nam`, or the album has no `©nam`); the written
-  title becomes both `©nam` and `©alb`. A pair that stays ambiguous fails
-  before mutation instead of dropping tag data.
-- `authors`, `narrators`, `series`, `description`, `genres`, `year` —
-  `preserve` (default), `write`, or `clear`. A `write` requires the effective
-  value to be non-blank, and fails the job if it is not. `preserve` fields
-  keep the file's existing values even when the effective metadata lacks them.
+  title becomes both `©nam` and `©alb`. A pair that stays ambiguous with a
+  written title degrades: the unrecoverable subtitle is dropped, the group
+  reports the degradation as a warning, and the run succeeds; the pair still
+  refuses when the title is also preserved and no base can be established.
+- `authors`, `narrators`, `series`, `description`, `genres`, `year`,
+  `publisher` — `preserve` (default), `write`, or `clear`. A `write` requires
+  the effective value to be non-blank, and fails the job if it is not.
+  `preserve` fields keep the file's existing values even when the effective
+  metadata lacks them. `publisher` owns `©pub`.
+- `extra_atoms` (optional) — `preserve` (default) or `clear`. `preserve`
+  leaves every atom the engine does not own untouched; `clear` removes them
+  all (encoder, lyrics, label, copyright, and the rest) from the staged file
+  before publication, keeping the freeform processing stamps.
+- `processing_stamp` — optional. Omit it or set it to `null` to keep the
+  current behavior. The only accepted non-null value is `"bragibooks_v1"`,
+  which `--capabilities` advertises.
+  An unsupported value fails while the engine loads the job, before it changes
+  source media or creates output files. The preset replaces one UTF-8,
+  file-level MP4 freeform atom for each of `BRAGIBOOKS_PROCESSOR` and
+  `BRAGIBOOKS_AUDIO_ACTION` under `mean=org.bragibooks`. It writes both atoms
+  to staging before publication. The action is `stream_copy` when processing
+  keeps the encoded audio and `transcode` when processing encodes output
+  audio. When it is the only stamp request and the other policies preserve,
+  it changes only these two atoms. Stamp writes use metadata-only I/O, so they
+  do not rewrite chapters. Embedded cover data is retained.
+- `engine_stamp` — optional boolean, default `false`. When `true`, the engine
+  replaces `M4B_MERGE_PROCESSOR`, `M4B_MERGE_VERSION`, and
+  `M4B_MERGE_AUDIO_ACTION` under `mean=org.m4b-merge`. The processor is
+  `m4b-merge`, the version matches `--version`, and the action describes the
+  audio operation this run used. This option is separate from
+  `processing_stamp`; both can be requested. The machine result reports an
+  `engine_stamp` object on the published audio artifact only when this job
+  wrote it and the published file still matches at final reporting. Existing
+  engine atoms on inputs do not produce a result. The stamp records historical
+  run attribution. It does not prove provenance or file authenticity.
+- `custom_stamps` — optional array, default empty. Each entry has string
+  fields `namespace`, `name`, and `value`. The namespace must use reverse-DNS
+  style ASCII labels. The namespace and name are each limited to 128 bytes;
+  the name must be nonblank and contain no control characters. The value is
+  limited to 4096 UTF-8 bytes and cannot contain NUL. The list accepts at most
+  64 entries. Exact `(namespace, name)` pairs must be unique.
+  `org.m4b-merge` and `org.bragibooks` are reserved, with case-insensitive
+  matching. A request replaces only that exact freeform key. Other values
+  remain unchanged. Custom values are caller-supplied strings; the engine
+  does not verify their claims or include them in machine results or logs.
+  Invalid stamp requests fail before output creation or media changes.
+
+`engine_stamp` and `custom_stamps` are new job keys. Older job readers reject
+unknown fields. Read `--capabilities` first and include each key only when its
+capability is `true`.
 - `cover` — `write_url` (default; embeds the provider cover URL when the
   resolved metadata carries one — the legacy baseline), `{"write":
   "/absolute/path"}` (local file; the path must lie inside the job's
@@ -284,6 +329,25 @@ Every produced output and sidecar is enumerated; artifact paths are
 absolute-path fallback). `input_files` are relative to that root when they
 lie inside it and `[redacted]` otherwise; they are not artifacts. Errors use
 `output_root` in place of the root and redact other absolute filesystem paths.
+When the job requests a processing stamp, a successfully published audio
+artifact includes `processing_stamp`. Its value is
+`{"processor":"BragiBooks","audio_action":"stream_copy"}` or
+`{"processor":"BragiBooks","audio_action":"transcode"}`. Unstamped jobs do
+not report it, even when an input already has these atoms. Sidecars and staged
+or failed artifacts do not include it. This records this run's operation. It
+does not describe later changes made by another tool.
+
+When `engine_stamp` is `true`, the published audio artifact also includes
+`engine_stamp` with `processor`, `version`, and `audio_action`. The object has
+shape `{"processor":"m4b-merge","version":"<--version>","audio_action":"stream_copy"}`;
+`audio_action` is `"transcode"` when the engine encodes output audio. The version
+is the value printed by `--version`. The result appears only for the output
+produced by this job. Inherited engine atoms do not create a result. A later
+sidecar failure does not suppress it when the stamped audio remains at the
+published path. A failed or missing audio output, or a replaced file, does not
+receive one. Custom stamp values are not returned or logged. They are
+caller-supplied claims, not verified provenance.
+
 On job failure, `preserved_artifacts` lists recoverable non-empty staging
 files retained on disk, also relative to the validated root. Empty or invalid
 stages remain on disk but are not reported as recoverable artifacts. A
@@ -352,6 +416,7 @@ m4b-merge --check-ffmpeg
 | `©cmt`  | Description                                                   |
 | `©wrt`  | All narrators, joined by `, `                                 |
 | `©grp`  | `Series: <name>`, with ` #<position>` appended when a position exists; multiple kept segments joined with ` | ` |
+| `©pub`  | Publisher (removed when no publisher is known) |
 
 A tag with no corresponding metadata is removed, so retagging from a different
 source cannot leave stale values behind. The one exception is `©grp`: the group
@@ -422,7 +487,12 @@ back to `output.m4b`.
 `m4b-merge --capabilities` prints the build's machine-readable identity and
 vocabulary as JSON: the accepted `schema_version`, the output-path
 `resolver_version`, the default template, every supported path token with its
-substitution semantics, and the field/cover/chapter policy vocabulary.
+substitution semantics, the field, cover, and chapter policies, and the
+supported processing-stamp presets. The `processing_stamps` array includes
+`"bragibooks_v1"`. Boolean `engine_stamp` and `custom_stamps` fields show
+whether this build accepts those optional job inputs. Older job readers reject
+unknown fields, so callers should check these flags before sending the new
+keys.
 Callers build pickers, examples, and validation from this document instead of
 maintaining their own registry, and reject protocol/resolver versions they do
 not understand. The command is self-contained (no FFmpeg, job, or network).

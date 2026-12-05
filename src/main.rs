@@ -137,7 +137,39 @@ fn redact_job_path(job_path: &std::path::Path, diagnostic: &str) -> String {
 /// Print the machine result to stdout and exit: 0 when every group
 /// succeeded, 1 otherwise.
 fn machine_exit(result: &m4b_merge::job::JobResult) -> ! {
-    println!("{}", serde_json::to_string_pretty(result).expect("result serializes"));
+    machine_exit_with_engine_stamp(result, None)
+}
+
+fn machine_exit_with_engine_stamp(
+    result: &m4b_merge::job::JobResult,
+    engine_stamp: Option<&m4b_merge::job::EngineStampResult>,
+) -> ! {
+    let serialized = if let Some(engine_stamp) = engine_stamp {
+        // The processor returns this only when the typed run outcome has the
+        // matching published audio artifact for the pinned relative path.
+        let mut document = serde_json::to_value(result).expect("result serializes");
+        let audio = document
+            .get_mut("groups")
+            .and_then(serde_json::Value::as_array_mut)
+            .and_then(|groups| groups.first_mut())
+            .and_then(|group| group.get_mut("artifacts"))
+            .and_then(serde_json::Value::as_array_mut)
+            .and_then(|artifacts| {
+                artifacts.iter_mut().find(|artifact| {
+                    artifact.get("kind").and_then(serde_json::Value::as_str) == Some("audio")
+                })
+            })
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("engine attribution requires a published audio artifact");
+        audio.insert(
+            "engine_stamp".into(),
+            serde_json::to_value(engine_stamp).expect("engine stamp serializes"),
+        );
+        serde_json::to_string_pretty(&document).expect("result serializes")
+    } else {
+        serde_json::to_string_pretty(result).expect("result serializes")
+    };
+    println!("{serialized}");
     std::process::exit(if result.all_succeeded() { 0 } else { 1 });
 }
 
@@ -186,7 +218,7 @@ async fn main() {
 
     // Job mode: the job file owns inputs, output root, and metadata base.
     // The standalone flags that would fight the job are rejected up front.
-    let job = if let Some(job_path) = &args.job {
+    let (job, stamp_options) = if let Some(job_path) = &args.job {
         let conflicts = job_flag_conflicts(&args, &matches);
         if !conflicts.is_empty() {
             // `--machine` promises a parseable, path-free document on every
@@ -206,8 +238,8 @@ async fn main() {
             );
             std::process::exit(1);
         }
-        match m4b_merge::job::Job::load(job_path) {
-            Ok(job) => Some(job),
+        match m4b_merge::job::Job::load_with_machine_stamp_options(job_path) {
+            Ok((job, options)) => (Some(job), Some(options)),
             Err(e) => {
                 // `--machine` promises a parseable, path-free document on
                 // every failure path.
@@ -238,7 +270,7 @@ async fn main() {
             eprintln!("Use -i or --inputs to specify input paths, or --job for a job file.");
             std::process::exit(1);
         }
-        None
+        (None, None)
     };
 
     // In job mode the job file owns the input list; standalone mode keeps
@@ -373,25 +405,30 @@ async fn main() {
         }
         // --machine: JSON on stdout, progress on stderr; every failure path
         // (setup, run, group) prints a truthful document before exit(1).
-        let processor = match Processor::for_job(job.clone(), config) {
+        let processor = match Processor::for_job_with_machine_stamp_options(
+            job.clone(),
+            config,
+            stamp_options.unwrap_or_default(),
+        ) {
             Ok(processor) => processor,
             Err(e) => {
                 error!("Failed to create processor: {}", e);
                 machine_exit(&m4b_merge::job::JobResult::setup_failed(e.to_string(), Some(job)));
             }
         };
-        let run = match processor.run(job.inputs.clone(), &StderrProgressHandler).await {
+        let (run, engine_stamp) = match processor
+            .run_with_engine_stamp(job.inputs.clone(), &StderrProgressHandler)
+            .await
+        {
             Ok(run) => run,
             Err(e) => {
                 error!("Processing failed: {}", e);
                 machine_exit(&m4b_merge::job::JobResult::setup_failed(e.to_string(), Some(job)));
             }
         };
-        machine_exit(&m4b_merge::job::JobResult::from_run(
-            job.schema_version,
-            &run,
-            &job.output_root,
-        ));
+        let result =
+            m4b_merge::job::JobResult::from_run(job.schema_version, &run, &job.output_root);
+        machine_exit_with_engine_stamp(&result, engine_stamp.as_ref());
     }
 
     info!("m4b-merge starting with {} input(s)", run_inputs.len());
@@ -400,7 +437,11 @@ async fn main() {
     // file (its source selection and output root); standalone mode keeps the
     // legacy flag-driven behavior.
     let processor_result = match job {
-        Some(job) => Processor::for_job(job, config),
+        Some(job) => Processor::for_job_with_machine_stamp_options(
+            job,
+            config,
+            stamp_options.unwrap_or_default(),
+        ),
         None => Processor::new(config),
     };
 
@@ -408,8 +449,9 @@ async fn main() {
         Ok(processor) => {
             let progress_handler = ConsoleProgressHandler;
 
-            match processor.process_with_progress(run_inputs, &progress_handler).await {
-                Ok(results) => {
+            match processor.process_with_progress_and_outcomes(run_inputs, &progress_handler).await
+            {
+                Ok((results, run_outcomes)) => {
                     println!("\n=== Processing Complete ===");
                     println!("Successfully processed {} audiobook(s)", results.len());
 
@@ -424,6 +466,14 @@ async fn main() {
                             "   Source files moved: {}",
                             if result.files_moved { "Yes" } else { "No" }
                         );
+                    }
+                    // Non-fatal degradations are reported per group; the
+                    // human path prints them so a dropped preserved subtitle
+                    // is never silent.
+                    for group in &run_outcomes {
+                        for warning in &group.warnings {
+                            println!("   [{}] {}", group.group, warning);
+                        }
                     }
 
                     info!("m4b-merge completed successfully");

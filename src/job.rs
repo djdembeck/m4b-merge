@@ -24,6 +24,176 @@ use crate::metadata::BookMetadata;
 /// Schema version accepted by this build.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// A processing stamp preset accepted by a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessingStampPreset {
+    /// Add the BragiBooks processor and audio-action freeform atoms.
+    BragibooksV1,
+}
+
+/// The audio operation used to produce a job output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioAction {
+    /// The encoded audio was copied without re-encoding.
+    StreamCopy,
+    /// The output audio was encoded during processing.
+    Transcode,
+}
+
+/// Historical attribution for a successfully published audio artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ProcessingStampResult {
+    /// The processor name recorded by the selected preset.
+    processor: &'static str,
+    /// The operation that produced the audio stream.
+    audio_action: AudioAction,
+}
+
+impl ProcessingStampResult {
+    /// Build the result value for the BragiBooks v1 preset.
+    pub(crate) const fn bragibooks_v1(audio_action: AudioAction) -> Self {
+        Self { processor: "BragiBooks", audio_action }
+    }
+
+    /// Return the processor name recorded by the preset.
+    pub fn processor(&self) -> &'static str {
+        self.processor
+    }
+
+    /// Return the operation that produced the audio stream.
+    pub fn audio_action(&self) -> AudioAction {
+        self.audio_action
+    }
+}
+
+const MAX_CUSTOM_STAMPS: usize = 64;
+const MAX_CUSTOM_STAMP_NAMESPACE_OR_NAME_BYTES: usize = 128;
+const MAX_CUSTOM_STAMP_VALUE_BYTES: usize = 4096;
+pub(crate) const ENGINE_STAMP_PROCESSOR: &str = "m4b-merge";
+
+/// Additional stamp requests read from a machine job file.
+///
+/// Load this value with [`Job::load_with_machine_stamp_options`] and pass it
+/// to [`crate::processor::Processor::for_job_with_machine_stamp_options`].
+#[derive(Default, Clone)]
+pub struct MachineStampOptions {
+    pub(crate) engine_stamp: bool,
+    pub(crate) custom_stamps: Vec<CustomStamp>,
+}
+
+impl MachineStampOptions {
+    pub(crate) fn has_writes(&self) -> bool {
+        self.engine_stamp || !self.custom_stamps.is_empty()
+    }
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CustomStamp {
+    pub(crate) namespace: String,
+    pub(crate) name: String,
+    pub(crate) value: String,
+}
+
+/// Engine attribution for audio produced by the current job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct EngineStampResult {
+    /// The processor identifier written to the audio file.
+    pub processor: &'static str,
+    /// The build version written to the audio file.
+    pub version: &'static str,
+    /// The audio operation used to produce the file.
+    pub audio_action: AudioAction,
+}
+
+impl EngineStampResult {
+    pub(crate) const fn new(audio_action: AudioAction) -> Self {
+        Self { processor: ENGINE_STAMP_PROCESSOR, version: crate::VERSION, audio_action }
+    }
+}
+
+fn deserialize_engine_stamp<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer)
+        .map_err(|_| <D::Error as serde::de::Error>::custom("engine_stamp must be a boolean"))
+}
+
+fn deserialize_custom_stamps<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<CustomStamp>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CustomStampObject(CustomStamp);
+
+    impl<'de> Deserialize<'de> for CustomStampObject {
+        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct ObjectVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for ObjectVisitor {
+                type Value = CustomStampObject;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a custom stamp object")
+                }
+
+                fn visit_map<A>(self, map: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    CustomStamp::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                        .map(CustomStampObject)
+                }
+            }
+
+            deserializer.deserialize_map(ObjectVisitor)
+        }
+    }
+
+    struct CustomStampsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for CustomStampsVisitor {
+        type Value = Vec<CustomStamp>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an array of custom stamp objects")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut stamps =
+                Vec::with_capacity(seq.size_hint().unwrap_or_default().min(MAX_CUSTOM_STAMPS));
+            while stamps.len() < MAX_CUSTOM_STAMPS {
+                match seq.next_element::<CustomStampObject>()? {
+                    Some(CustomStampObject(stamp)) => stamps.push(stamp),
+                    None => return Ok(stamps),
+                }
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(<A::Error as serde::de::Error>::custom(
+                    "custom_stamps exceeds its entry limit",
+                ));
+            }
+            Ok(stamps)
+        }
+    }
+
+    deserializer.deserialize_seq(CustomStampsVisitor).map_err(|_| {
+        <D::Error as serde::de::Error>::custom(format!(
+            "custom_stamps must be an array with at most {MAX_CUSTOM_STAMPS} valid stamp objects"
+        ))
+    })
+}
+
 /// Job input errors.
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
@@ -97,6 +267,20 @@ pub struct WritePolicies {
     pub description: FieldPolicy,
     pub genres: FieldPolicy,
     pub year: FieldPolicy,
+    pub publisher: FieldPolicy,
+}
+
+/// Extra-atom policy: what the engine does with every mp4ameta-named atom it
+/// does not own. `Preserve` (the default) leaves every such atom untouched;
+/// `Clear` removes them all from the staged file before publication. The
+/// freeform processing stamps (`org.bragibooks.*`, `org.m4b-merge.*`) are
+/// engine-written and stay untouched by `Clear`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExtraAtomsPolicy {
+    #[default]
+    Preserve,
+    Clear,
 }
 
 /// Cover policy. `write_url` (the default) embeds the provider cover URL
@@ -294,6 +478,12 @@ impl WritePolicies {
     pub fn effective_subtitle(&self, metadata: &crate::metadata::BookMetadata) -> Option<String> {
         metadata.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
     }
+
+    /// The value a publisher `write` writes: the effective metadata publisher,
+    /// trimmed. Blank or absent is a diagnosed failure, not a silent preserve.
+    pub fn effective_publisher(&self, metadata: &crate::metadata::BookMetadata) -> Option<String> {
+        metadata.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    }
 }
 
 /// Provider base: an explicit book id with an optional exact release id.
@@ -329,6 +519,11 @@ pub struct SuppliedInput {
     pub genres: Vec<String>,
     #[serde(default)]
     pub year: Option<u32>,
+    /// The publisher the caller captured (e.g. from the matched catalog
+    /// record). Blank or absent means nothing supplied, so a `write` policy
+    /// for it is a diagnosed failure.
+    #[serde(default)]
+    pub publisher: Option<String>,
     /// The id the caller uses to name the book, when it has one. Naming data
     /// for the `{metadata_id}` token only: used as-is, never looked up or
     /// catalog-authenticated. Blank is treated as absent.
@@ -364,6 +559,8 @@ pub struct OverrideFields {
     pub description: Option<String>,
     pub genres: Option<Vec<String>>,
     pub year: Option<u32>,
+    /// Overrides the supplied base's publisher; blank is absent.
+    pub publisher: Option<String>,
     /// Overrides the supplied base's canonical book id; blank is absent.
     /// Ignored in provider mode, where the catalog-resolved id wins.
     pub book_id: Option<String>,
@@ -393,6 +590,9 @@ pub struct Job {
     pub path_format: String,
     #[serde(default)]
     pub completed_directory: Option<PathBuf>,
+    /// Optional named processor-stamp preset; unknown values fail job loading.
+    #[serde(default)]
+    pub processing_stamp: Option<ProcessingStampPreset>,
     #[serde(default)]
     pub source: Option<JobSource>,
     #[serde(default)]
@@ -412,12 +612,32 @@ pub struct Job {
     #[serde(default)]
     pub year: FieldPolicy,
     #[serde(default)]
+    pub publisher: FieldPolicy,
+    #[serde(default)]
+    pub extra_atoms: ExtraAtomsPolicy,
+    #[serde(default)]
     pub cover: CoverPolicy,
     #[serde(default)]
     pub chapters: ChaptersPolicy,
 }
 
 impl Job {
+    /// Read a machine job file, including its optional stamp requests.
+    ///
+    /// The returned [`MachineStampOptions`] contains the validated stamp
+    /// requests without changing the public [`Job`] data shape.
+    pub fn load_with_machine_stamp_options(
+        path: &std::path::Path,
+    ) -> Result<(Self, MachineStampOptions)> {
+        let raw = std::fs::read_to_string(path)?;
+        let wire: MachineJobWire = serde_json::from_str(&raw)
+            .map_err(|e| JobError::Parse(format!("{}: {e}", path.display())))?;
+        let (job, options) = wire.into_parts();
+        validate_custom_stamps(&options.custom_stamps)?;
+        job.validate()?;
+        Ok((job, options))
+    }
+
     /// Read and parse a job file, then validate it.
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
@@ -471,6 +691,25 @@ impl Job {
                 if effective.map(str::trim).unwrap_or_default().is_empty() {
                     return Err(JobError::Invalid(
                         "series policy 'write' requires a series name".into(),
+                    ));
+                }
+            }
+        }
+        // Supplied mode: the effective publisher value (base, with an override
+        // winning) is known now, so reject a blank write here, mirroring
+        // title/subtitle. Provider mode's value is only known after the fetch,
+        // so the tagger's pre-mutation check covers it.
+        if self.publisher == FieldPolicy::Write {
+            if let Some(supplied) = &self.input_supplied {
+                let effective = self
+                    .overrides
+                    .as_ref()
+                    .and_then(|o| o.publisher.as_deref())
+                    .filter(|p| !p.trim().is_empty())
+                    .or(supplied.publisher.as_deref());
+                if effective.map(str::trim).unwrap_or_default().is_empty() {
+                    return Err(JobError::Invalid(
+                        "publisher policy 'write' requires a publisher".into(),
                     ));
                 }
             }
@@ -550,6 +789,7 @@ impl Job {
         Ok(EffectiveJob {
             metadata: effective,
             policies: self.policies_from(),
+            extra_atoms: self.extra_atoms,
             cover: self.cover.clone(),
             chapters: self.chapters.clone(),
             path_format: self.path_format.clone(),
@@ -568,6 +808,7 @@ impl Job {
             description: self.description,
             genres: self.genres,
             year: self.year,
+            publisher: self.publisher,
         }
     }
 
@@ -672,10 +913,195 @@ impl Job {
             description: supplied.description.clone().unwrap_or_default(),
             genres: supplied.genres.clone(),
             year: supplied.year,
+            publisher: supplied.publisher.clone(),
             cover_url: None,
             chapters: Vec::new(),
         })
     }
+}
+
+/// Machine-only options stay outside the public `Job` type. Serde cannot
+/// combine `flatten` with `deny_unknown_fields`, so this strict wire mirror
+/// keeps the legacy loader's unknown- and duplicate-field behavior.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachineJobWire {
+    schema_version: u32,
+    inputs: Vec<PathBuf>,
+    input_provider: Option<ProviderInput>,
+    input_supplied: Option<SuppliedInput>,
+    overrides: Option<OverrideFields>,
+    output_root: PathBuf,
+    #[serde(default)]
+    path_format: String,
+    #[serde(default)]
+    completed_directory: Option<PathBuf>,
+    #[serde(default)]
+    processing_stamp: Option<ProcessingStampPreset>,
+    #[serde(default)]
+    source: Option<JobSource>,
+    #[serde(default)]
+    title: TitlePolicy,
+    #[serde(default)]
+    subtitle: SubtitlePolicy,
+    #[serde(default)]
+    authors: FieldPolicy,
+    #[serde(default)]
+    narrators: FieldPolicy,
+    #[serde(default)]
+    series: FieldPolicy,
+    #[serde(default)]
+    description: FieldPolicy,
+    #[serde(default)]
+    genres: FieldPolicy,
+    #[serde(default)]
+    year: FieldPolicy,
+    #[serde(default)]
+    publisher: FieldPolicy,
+    #[serde(default)]
+    extra_atoms: ExtraAtomsPolicy,
+    #[serde(default)]
+    cover: CoverPolicy,
+    #[serde(default)]
+    chapters: ChaptersPolicy,
+    #[serde(default, deserialize_with = "deserialize_engine_stamp")]
+    engine_stamp: bool,
+    #[serde(default, deserialize_with = "deserialize_custom_stamps")]
+    custom_stamps: Vec<CustomStamp>,
+}
+
+impl MachineJobWire {
+    fn into_parts(self) -> (Job, MachineStampOptions) {
+        let Self {
+            schema_version,
+            inputs,
+            input_provider,
+            input_supplied,
+            overrides,
+            output_root,
+            path_format,
+            completed_directory,
+            processing_stamp,
+            source,
+            title,
+            subtitle,
+            authors,
+            narrators,
+            series,
+            description,
+            genres,
+            year,
+            publisher,
+            extra_atoms,
+            cover,
+            chapters,
+            engine_stamp,
+            custom_stamps,
+        } = self;
+        (
+            Job {
+                schema_version,
+                inputs,
+                input_provider,
+                input_supplied,
+                overrides,
+                output_root,
+                path_format,
+                completed_directory,
+                processing_stamp,
+                source,
+                title,
+                subtitle,
+                authors,
+                narrators,
+                series,
+                description,
+                genres,
+                year,
+                publisher,
+                extra_atoms,
+                cover,
+                chapters,
+            },
+            MachineStampOptions { engine_stamp, custom_stamps },
+        )
+    }
+}
+
+fn validate_custom_stamps(stamps: &[CustomStamp]) -> Result<()> {
+    if stamps.len() > MAX_CUSTOM_STAMPS {
+        return Err(JobError::Invalid(format!(
+            "custom_stamps may contain at most {MAX_CUSTOM_STAMPS} entries"
+        )));
+    }
+
+    for (index, stamp) in stamps.iter().enumerate() {
+        if stamp.namespace.len() > MAX_CUSTOM_STAMP_NAMESPACE_OR_NAME_BYTES {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].namespace must be at most {MAX_CUSTOM_STAMP_NAMESPACE_OR_NAME_BYTES} bytes"
+            )));
+        }
+        if !is_reverse_dns_namespace(&stamp.namespace) {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].namespace must use reverse-DNS-style ASCII labels"
+            )));
+        }
+        if stamp.namespace.eq_ignore_ascii_case("org.m4b-merge")
+            || stamp.namespace.eq_ignore_ascii_case("org.bragibooks")
+        {
+            return Err(JobError::Invalid(format!("custom_stamps[{index}].namespace is reserved")));
+        }
+        if stamp.name.len() > MAX_CUSTOM_STAMP_NAMESPACE_OR_NAME_BYTES {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].name must be at most {MAX_CUSTOM_STAMP_NAMESPACE_OR_NAME_BYTES} bytes"
+            )));
+        }
+        if stamp.name.trim().is_empty() || stamp.name.chars().any(char::is_control) {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].name must be nonblank and contain no control characters"
+            )));
+        }
+        if stamp.value.len() > MAX_CUSTOM_STAMP_VALUE_BYTES {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].value must be at most {MAX_CUSTOM_STAMP_VALUE_BYTES} bytes"
+            )));
+        }
+        if stamp.value.contains('\0') {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].value must not contain NUL"
+            )));
+        }
+        if stamps[..index]
+            .iter()
+            .any(|previous| previous.namespace == stamp.namespace && previous.name == stamp.name)
+        {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}] duplicates an earlier namespace/name pair"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_reverse_dns_namespace(namespace: &str) -> bool {
+    if !namespace.is_ascii() {
+        return false;
+    }
+
+    let mut label_count = 0;
+    for label in namespace.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 63
+            || !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        {
+            return false;
+        }
+        label_count += 1;
+    }
+    label_count >= 2
 }
 
 /// A non-mutating preview of a job's resolved output path and effective
@@ -901,6 +1327,7 @@ impl JobResult {
                 error: o.error.as_ref().map(|error| {
                     redact_machine_error(error, Some(output_root), None, &o.input_files)
                 }),
+                warnings: o.warnings.clone(),
             })
             .collect();
         let status = if run.complete {
@@ -942,6 +1369,11 @@ pub struct GroupResult {
     /// A diagnosed error when the group failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Diagnosed non-fatal degradations (e.g. a preserved subtitle the
+    /// existing atoms cannot establish being dropped with a written title).
+    /// The group still succeeds.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// A single produced file.
@@ -953,6 +1385,9 @@ pub struct Artifact {
     pub kind: &'static str,
     /// True when the file exists on disk at result time.
     pub exists: bool,
+    /// Historical attribution for a requested stamp on published audio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub processing_stamp: Option<ProcessingStampResult>,
 }
 
 impl Artifact {
@@ -962,7 +1397,12 @@ impl Artifact {
     /// emit it), and a relative input is refused.
     pub fn from_absolute(root: &std::path::Path, path: &std::path::Path) -> Option<Self> {
         let relative_path = relative_in_root(root, path)?;
-        Some(Self { kind: kind_of(&relative_path), exists: path.exists(), relative_path })
+        Some(Self {
+            kind: kind_of(&relative_path),
+            exists: path.exists(),
+            relative_path,
+            processing_stamp: None,
+        })
     }
 }
 
@@ -1004,6 +1444,8 @@ pub struct EffectiveJob {
     pub metadata: BookMetadata,
     /// Per-atom write policies for the scalar metadata fields.
     pub policies: WritePolicies,
+    /// What happens to every mp4ameta-named atom the engine does not own.
+    pub extra_atoms: ExtraAtomsPolicy,
     pub cover: CoverPolicy,
     pub chapters: ChaptersPolicy,
     pub path_format: String,
@@ -1085,6 +1527,10 @@ fn apply_overrides(meta: &mut BookMetadata, overrides: Option<&OverrideFields>, 
     if let Some(year) = overrides.year {
         meta.year = Some(year);
     }
+    if let Some(publisher) = overrides.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        meta.publisher = Some(publisher.to_string());
+    }
     if supplied {
         if let Some(id) = overrides.book_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             meta.book_id = id.to_string();
@@ -1095,6 +1541,49 @@ fn apply_overrides(meta: &mut BookMetadata, overrides: Option<&OverrideFields>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processing_stamp_null_loads_like_omitted() {
+        let temp = tempfile::tempdir().expect("create job fixture directory");
+        let output_root = temp.path().join("output").to_string_lossy().into_owned();
+        let omitted_job = serde_json::json!({
+            "schema_version": 1,
+            "inputs": ["synthetic.m4b"],
+            "input_supplied": { "title": "Fixture Book" },
+            "output_root": output_root
+        });
+        let omitted_path = temp.path().join("omitted.json");
+        std::fs::write(&omitted_path, serde_json::to_vec(&omitted_job).unwrap())
+            .expect("write omitted job");
+        let omitted = Job::load(&omitted_path).expect("load omitted job");
+
+        let mut null_job = omitted_job;
+        null_job["processing_stamp"] = serde_json::Value::Null;
+        let null_path = temp.path().join("null.json");
+        std::fs::write(&null_path, serde_json::to_vec(&null_job).unwrap()).expect("write null job");
+        let explicit_null = Job::load(&null_path).expect("load null job");
+
+        assert_eq!(omitted.processing_stamp, None);
+        assert_eq!(explicit_null.processing_stamp, omitted.processing_stamp);
+        assert_eq!(explicit_null.inputs, omitted.inputs);
+        assert_eq!(explicit_null.output_root, omitted.output_root);
+    }
+
+    #[test]
+    fn processing_stamp_rejects_invalid_and_repeated_fields() {
+        let invalid_values = [
+            r#"{"schema_version":1,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":"future_preset"}"#,
+            r#"{"schema_version":1,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":7}"#,
+        ];
+        for raw in invalid_values {
+            assert!(serde_json::from_str::<Job>(raw).is_err());
+            assert!(serde_json::from_str::<MachineJobWire>(raw).is_err());
+        }
+
+        let duplicate = r#"{"schema_version":1,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":null,"processing_stamp":"bragibooks_v1"}"#;
+        assert!(serde_json::from_str::<Job>(duplicate).is_err());
+        assert!(serde_json::from_str::<MachineJobWire>(duplicate).is_err());
+    }
 
     #[test]
     fn redact_machine_error_protects_the_root_token_from_relative_roots() {
@@ -1749,6 +2238,81 @@ mod tests {
     }
 
     #[test]
+    fn custom_stamp_deserialization_is_strict_and_redacted() {
+        let invalid = [
+            r#"{"schema_version":1,"inputs":["in.m4b"],"output_root":"/out","custom_stamps":[{"namespace":"example.com","name":"ID","name":"DUPLICATE_SECRET","value":"VALUE_SECRET"}]}"#,
+            r#"{"schema_version":1,"inputs":["in.m4b"],"output_root":"/out","custom_stamps":[{"namespace":"example.com","name":"ID","value":"VALUE_SECRET","unexpected":"UNKNOWN_SECRET"}]}"#,
+        ];
+        for raw in invalid {
+            let error = match serde_json::from_str::<MachineJobWire>(raw) {
+                Ok(_) => panic!("duplicate and unknown custom stamp fields must be rejected"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("custom_stamps"), "{error}");
+            for secret in ["DUPLICATE_SECRET", "VALUE_SECRET", "UNKNOWN_SECRET"] {
+                assert!(!error.contains(secret), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn custom_stamp_validation_enforces_keys_and_limits_without_echoing_values() {
+        let make_stamp = |namespace: &str, name: &str, value: &str| CustomStamp {
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+            value: value.to_owned(),
+        };
+
+        let boundary_stamp = make_stamp(
+            &format!("{}.{}.c", "a".repeat(62), "b".repeat(63)),
+            &"n".repeat(128),
+            &"é".repeat(2048),
+        );
+        assert!(validate_custom_stamps(&[boundary_stamp]).is_ok());
+
+        let max_count: Vec<_> = (0..MAX_CUSTOM_STAMPS)
+            .map(|index| make_stamp("example.com", &format!("item-{index}"), "value"))
+            .collect();
+        assert!(validate_custom_stamps(&max_count).is_ok());
+        let over_count: Vec<_> = (0..=MAX_CUSTOM_STAMPS)
+            .map(|index| make_stamp("example.com", &format!("item-{index}"), "value"))
+            .collect();
+        assert!(validate_custom_stamps(&over_count).is_err());
+
+        let invalid_cases = [
+            make_stamp("single", "name", "SHOULD_NOT_ECHO"),
+            make_stamp("example..com", "name", "SHOULD_NOT_ECHO"),
+            make_stamp("exämple.com", "name", "SHOULD_NOT_ECHO"),
+            make_stamp("org.m4b-merge", "name", "SHOULD_NOT_ECHO"),
+            make_stamp("ORG.BRAGIBOOKS", "name", "SHOULD_NOT_ECHO"),
+            make_stamp("example.com", "   ", "SHOULD_NOT_ECHO"),
+            make_stamp("example.com", "bad\u{7f}name", "SHOULD_NOT_ECHO"),
+            make_stamp("example.com", &"n".repeat(129), "SHOULD_NOT_ECHO"),
+            make_stamp(
+                &format!("{}.{}.ccc", "a".repeat(63), "b".repeat(63)),
+                "name",
+                "SHOULD_NOT_ECHO",
+            ),
+            make_stamp("example.com", "name", &"é".repeat(2049)),
+            make_stamp("example.com", "name", "value\0hidden"),
+        ];
+        for stamp in invalid_cases {
+            let error = validate_custom_stamps(&[stamp]).unwrap_err().to_string();
+            assert!(!error.contains("SHOULD_NOT_ECHO"), "{error}");
+            assert!(!error.contains("hidden"), "{error}");
+        }
+
+        let duplicates = [
+            make_stamp("example.com", "same", "secret-one"),
+            make_stamp("example.com", "same", "secret-two"),
+        ];
+        let error = validate_custom_stamps(&duplicates).unwrap_err().to_string();
+        assert!(error.contains("duplicates"), "{error}");
+        assert!(!error.contains("secret-one"), "{error}");
+        assert!(!error.contains("secret-two"), "{error}");
+    }
+
+    #[test]
     fn artifact_validates_containment() {
         // Platform-native absolute root: `/...` is not absolute on Windows.
         let root = std::env::temp_dir().join("m4b-test-root");
@@ -1782,6 +2346,7 @@ mod tests {
             files_moved: false,
             outcome: if ok { GroupOutcome::Succeeded } else { GroupOutcome::Failed },
             error: (!ok).then(|| err.to_string()),
+            warnings: Vec::new(),
         };
         // Status is driven by the group outcomes, not the results count.
         let result = || crate::processor::ProcessingResult {
@@ -1791,6 +2356,7 @@ mod tests {
             files_moved: false,
             artifacts: Vec::new(),
             publication_root: None,
+            processing_stamp: None,
         };
         let run = |complete: bool, n: usize, outcomes: Vec<GroupOutcomes>| RunOutcome {
             results: vec![result(); n],
@@ -1806,7 +2372,44 @@ mod tests {
         );
         assert!(res.all_succeeded(), "all groups succeeded");
         assert_eq!(res.status, "succeeded");
-        assert_eq!(res.groups.len(), 2);
+
+        // A degraded group's warnings travel through `from_run` into the
+        // machine document, serialized (not skipped), and a clean group
+        // carries none.
+        let degraded = |group: &str, warnings: Vec<String>| GroupOutcomes {
+            group: group.into(),
+            artifacts: Vec::new(),
+            preserved_artifacts: Vec::new(),
+            input_files: Vec::new(),
+            files_moved: false,
+            outcome: GroupOutcome::Succeeded,
+            error: None,
+            warnings,
+        };
+        let res = JobResult::from_run(
+            1,
+            &run(
+                true,
+                1,
+                vec![degraded(
+                    "g1",
+                    vec!["Preserved subtitle dropped; both atoms carry the written title.".into()],
+                )],
+            ),
+            std::path::Path::new("/out"),
+        );
+        assert_eq!(res.groups[0].warnings.len(), 1);
+        let json = serde_json::to_string(&res).unwrap();
+        assert!(json.contains("Preserved subtitle dropped"), "{json}");
+        assert!(json.contains("\"warnings\""), "{json}");
+        // A clean group omits the field entirely (skip_serializing_if).
+        let clean = JobResult::from_run(
+            1,
+            &run(true, 1, vec![degraded("g1", Vec::new())]),
+            std::path::Path::new("/out"),
+        );
+        let json = serde_json::to_string(&clean).unwrap();
+        assert!(!json.contains("\"warnings\""), "{json}");
 
         let res = JobResult::from_run(
             1,
