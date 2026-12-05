@@ -1022,11 +1022,18 @@ impl Tagger {
         tag.remove_tv_show_name();
         tag.remove_tv_show_name_sort_order();
         // Track/disc number+total (`trkn`/`disk`), media type (`stik`), and
-        // advisory rating (`rtng`) are named atoms no policy owns.
+        // advisory rating (`rtng`) are named atoms no policy owns. The
+        // podcast atoms (`pcst`, `egid`, `purl`) and purchase date (`purd`)
+        // are named atoms too: an audio book carries none of them, but a
+        // podcast-shaped source does, and `clear` must remove them as well.
         tag.remove_data_of(&mp4ameta::ident::TRACK_NUMBER);
         tag.remove_data_of(&mp4ameta::ident::DISC_NUMBER);
         tag.remove_data_of(&mp4ameta::ident::MEDIA_TYPE);
         tag.remove_data_of(&mp4ameta::ident::ADVISORY_RATING);
+        tag.remove_data_of(&mp4ameta::ident::PODCAST);
+        tag.remove_data_of(&mp4ameta::ident::PODCAST_EPISODE_GLOBAL_UNIQUE_ID);
+        tag.remove_data_of(&mp4ameta::ident::PODCAST_URL);
+        tag.remove_data_of(&mp4ameta::ident::PURCHASE_DATE);
     }
 
     /// Write the requested processing stamps to a staged media file.
@@ -4940,6 +4947,17 @@ mod tests {
         tag.set_data(mp4ameta::ident::DISC_NUMBER, mp4ameta::Data::Reserved(vec![1, 0]));
         tag.set_data(mp4ameta::ident::MEDIA_TYPE, mp4ameta::Data::Utf8("Books".to_string()));
         tag.set_data(mp4ameta::ident::ADVISORY_RATING, mp4ameta::Data::Utf8("clean".to_string()));
+        // Podcast-shaped sources carry these; a clear job removes them too.
+        tag.set_data(mp4ameta::ident::PODCAST, mp4ameta::Data::Utf8("Some Podcast".to_string()));
+        tag.set_data(
+            mp4ameta::ident::PODCAST_EPISODE_GLOBAL_UNIQUE_ID,
+            mp4ameta::Data::Utf8("episode-guid".to_string()),
+        );
+        tag.set_data(
+            mp4ameta::ident::PODCAST_URL,
+            mp4ameta::Data::Utf8("https://example.com/podcast".to_string()),
+        );
+        tag.set_data(mp4ameta::ident::PURCHASE_DATE, mp4ameta::Data::Reserved(vec![0, 0]));
         // A freeform processing stamp: engine-written, never touched by clear.
         let ident = mp4ameta::FreeformIdent::new_static("org.m4b-merge", "M4B_MERGE_PROCESSOR");
         tag.set_data(ident, mp4ameta::Data::Utf8("Bragi".to_string()));
@@ -4994,6 +5012,10 @@ mod tests {
         assert!(tag.data_of(&mp4ameta::ident::DISC_NUMBER).next().is_none());
         assert!(tag.data_of(&mp4ameta::ident::MEDIA_TYPE).next().is_none());
         assert!(tag.data_of(&mp4ameta::ident::ADVISORY_RATING).next().is_none());
+        assert!(tag.data_of(&mp4ameta::ident::PODCAST).next().is_none());
+        assert!(tag.data_of(&mp4ameta::ident::PODCAST_EPISODE_GLOBAL_UNIQUE_ID).next().is_none());
+        assert!(tag.data_of(&mp4ameta::ident::PODCAST_URL).next().is_none());
+        assert!(tag.data_of(&mp4ameta::ident::PURCHASE_DATE).next().is_none());
         // The freeform processing stamp is untouched.
         assert_eq!(tag.strings_of(&ident).next().map(|s| s.to_string()), Some("Bragi".to_string()));
     }
