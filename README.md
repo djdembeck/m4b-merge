@@ -326,9 +326,10 @@ every setup and run-level failure of a machine-accepted invocation
 
 Every produced output and sidecar is enumerated; artifact paths are
 **relative to the job's `output_root`** and validated to lie inside it (no
-absolute-path fallback). `input_files` are relative to that root when they
-lie inside it and `[redacted]` otherwise; they are not artifacts. Errors use
-`output_root` in place of the root and redact other absolute filesystem paths.
+absolute-path fallback). `input_files` are relative to that root when they lie inside it and `[redacted]` otherwise; they are
+not artifacts. Errors use `output_root` in place of the root and redact other
+absolute filesystem paths. Each artifact's `exists` value is a snapshot taken
+when the result records it. It does not track later filesystem changes.
 When the job requests a processing stamp, a successfully published audio
 artifact includes `processing_stamp`. Its value is
 `{"processor":"BragiBooks","audio_action":"stream_copy"}` or

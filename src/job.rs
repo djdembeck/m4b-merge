@@ -25,11 +25,28 @@ use crate::metadata::BookMetadata;
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// A processing stamp preset accepted by a job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessingStampPreset {
     /// Add the BragiBooks processor and audio-action freeform atoms.
     BragibooksV1,
+}
+
+impl<'de> Deserialize<'de> for ProcessingStampPreset {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename = "ProcessingStampPreset", rename_all = "snake_case")]
+        enum WirePreset {
+            BragibooksV1,
+        }
+
+        match WirePreset::deserialize(deserializer) {
+            Ok(WirePreset::BragibooksV1) => Ok(Self::BragibooksV1),
+            Err(_) => Err(serde::de::Error::custom("unsupported processing_stamp value")),
+        }
+    }
 }
 
 /// The audio operation used to produce a job output.
