@@ -405,7 +405,7 @@ async fn main() {
         }
         // --machine: JSON on stdout, progress on stderr; every failure path
         // (setup, run, group) prints a truthful document before exit(1).
-        let processor = match Processor::for_job_with_machine_stamp_options(
+        let mut processor = match Processor::for_job_with_machine_stamp_options(
             job.clone(),
             config,
             stamp_options.unwrap_or_default(),
@@ -446,7 +446,7 @@ async fn main() {
     };
 
     match processor_result {
-        Ok(processor) => {
+        Ok(mut processor) => {
             let progress_handler = ConsoleProgressHandler;
 
             match processor.process_with_progress(run_inputs, &progress_handler).await {

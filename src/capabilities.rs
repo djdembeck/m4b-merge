@@ -30,6 +30,9 @@ pub struct Capabilities {
     pub cover_policies: CoverPolicies,
     /// The chapter policies a job can select.
     pub chapter_policies: ChapterPolicies,
+    /// The extra-atom policies a job can select: what happens to every
+    /// mp4ameta-named atom the engine does not own.
+    pub extra_atom_policies: ExtraAtomPolicies,
     /// The named processing-stamp presets accepted by a job.
     pub processing_stamps: Vec<&'static str>,
 }
@@ -61,6 +64,12 @@ pub struct ChapterPolicies {
     pub constraint: &'static str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExtraAtomPolicies {
+    pub variants: Vec<&'static str>,
+    pub constraint: &'static str,
+}
+
 impl Capabilities {
     /// Build the capability document for this build.
     pub fn build() -> Self {
@@ -80,6 +89,7 @@ impl Capabilities {
                     "description",
                     "genres",
                     "year",
+                    "publisher",
                 ],
             },
             cover_policies: CoverPolicies {
@@ -92,6 +102,10 @@ impl Capabilities {
             chapter_policies: ChapterPolicies {
                 variants: vec!["write", "preserve", "clear"],
                 constraint: "preserve requires a single natively-copyable input file",
+            },
+            extra_atom_policies: ExtraAtomPolicies {
+                variants: vec!["preserve", "clear"],
+                constraint: "clear removes every mp4ameta-named atom the engine does not own; the freeform processing stamps are kept",
             },
             processing_stamps: vec!["bragibooks_v1"],
         }
@@ -217,6 +231,18 @@ mod tests {
         assert_eq!(
             parsed["chapter_policies"]["variants"],
             serde_json::json!(["write", "preserve", "clear"])
+        );
+        assert_eq!(
+            parsed["extra_atom_policies"]["variants"],
+            serde_json::json!(["preserve", "clear"])
+        );
+        // `publisher` is a scalar field the job vocabulary accepts.
+        assert!(
+            parsed["field_policies"]["scalar_fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f.as_str() == Some("publisher"))
         );
     }
 }

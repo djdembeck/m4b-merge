@@ -152,6 +152,10 @@ pub struct GroupOutcomes {
     pub outcome: crate::job::GroupOutcome,
     /// A diagnosed error when the group failed.
     pub error: Option<String>,
+    /// Non-fatal degradations recorded during the group's writes (e.g. an
+    /// unresolvable preserved subtitle dropped with a written title). The
+    /// group still succeeds; the job log carries them.
+    pub warnings: Vec<String>,
 }
 
 /// Result type for processor operations
@@ -281,6 +285,7 @@ impl ProgressHandler for NoOpProgressHandler {
 }
 
 /// Main processor that orchestrates all operations
+#[derive(Clone)]
 pub struct Processor {
     config: Config,
     ffmpeg: Arc<FFmpeg>,
@@ -532,13 +537,13 @@ impl Processor {
     }
 
     /// Process all input paths
-    pub async fn process(&self, inputs: Vec<PathBuf>) -> Result<Vec<ProcessingResult>> {
+    pub async fn process(&mut self, inputs: Vec<PathBuf>) -> Result<Vec<ProcessingResult>> {
         self.process_with_progress(inputs, &NoOpProgressHandler).await
     }
 
     /// Process all input paths with progress reporting
     pub async fn process_with_progress(
-        &self,
+        &mut self,
         inputs: Vec<PathBuf>,
         progress_handler: &dyn ProgressHandler,
     ) -> Result<Vec<ProcessingResult>> {
@@ -561,7 +566,7 @@ impl Processor {
 
     /// The full run outcome; `process*` wraps this stable entry point.
     pub async fn run(
-        &self,
+        &mut self,
         inputs: Vec<PathBuf>,
         progress_handler: &dyn ProgressHandler,
     ) -> Result<RunOutcome> {
@@ -573,7 +578,7 @@ impl Processor {
     /// artifact with the same relative path exists in run outcomes. A later
     /// sidecar failure does not erase attribution for that audio.
     pub async fn run_with_engine_stamp(
-        &self,
+        &mut self,
         inputs: Vec<PathBuf>,
         progress_handler: &dyn ProgressHandler,
     ) -> Result<(RunOutcome, Option<crate::job::EngineStampResult>)> {
@@ -685,6 +690,9 @@ impl Processor {
                         files_moved: result.files_moved,
                         outcome: crate::job::GroupOutcome::Succeeded,
                         error: None,
+                        // The tagger's degradation log for this group; drained
+                        // here so a later group never inherits it.
+                        warnings: self.tagger.take_degradations(),
                     });
                     results.push(result);
                 }
@@ -740,6 +748,9 @@ impl Processor {
                         files_moved: false,
                         outcome: crate::job::GroupOutcome::Failed,
                         error: Some(diagnosed),
+                        // The tagger's degradation log for this group; drained
+                        // here so a later group never inherits it.
+                        warnings: self.tagger.take_degradations(),
                     });
                     progress_handler.on_progress(ProcessingProgress {
                         stage: ProcessingStage::Error,
@@ -797,7 +808,7 @@ impl Processor {
     /// Process a single audio group (audiobook)
     #[cfg(test)]
     async fn process_group(
-        &self,
+        &mut self,
         group: &AudioGroup,
         progress_handler: &dyn ProgressHandler,
         resolved_job: Option<&crate::job::EffectiveJob>,
@@ -808,15 +819,17 @@ impl Processor {
     }
 
     async fn process_group_with_pin(
-        &self,
+        &mut self,
         group: &AudioGroup,
         progress_handler: &dyn ProgressHandler,
         resolved_job: Option<&crate::job::EffectiveJob>,
         published_audio_pin: &mut Option<PublishedAudioPin>,
     ) -> Result<ProcessingResult> {
-        if let Some(job) = &self.job {
+        // Cloned because `process_group_job` takes `&mut self`: the borrow of
+        // `self.job` would conflict with the mutable borrow otherwise.
+        if let Some(job) = self.job.clone() {
             return self
-                .process_group_job(group, job, resolved_job, progress_handler, published_audio_pin)
+                .process_group_job(group, &job, resolved_job, progress_handler, published_audio_pin)
                 .await;
         }
 
@@ -1100,7 +1113,7 @@ impl Processor {
     ///   for a single input.
     /// - The source files move only after every write succeeded.
     async fn process_group_job(
-        &self,
+        &mut self,
         group: &AudioGroup,
         job: &crate::job::Job,
         resolved_job: Option<&crate::job::EffectiveJob>,
@@ -1308,11 +1321,12 @@ impl Processor {
         // failure before any atom is mutated; `preserve` fields keep the
         // file's existing values.
         self.tagger
-            .write_metadata_with_policies_file(
+            .write_metadata_with_policies_file_ext(
                 &mut staged_media,
                 &staged_path,
                 &effective.metadata,
                 &effective.policies,
+                effective.extra_atoms,
             )
             .map_err(|e| ProcessorError::RetainedStaged {
                 path: staged_path.clone(),
@@ -1618,9 +1632,14 @@ impl Processor {
         Ok(ProcessingResult {
             input_files: input_paths,
             output_file: output_path,
-            // A job whose policies are all `preserve` made no tag write;
-            // report that truthfully.
-            metadata_applied: !crate::tagging::Tagger::all_preserve_public(&effective.policies),
+            // A job whose policies are all `preserve` and whose extra atoms
+            // preserve made no tag write; report that truthfully. An
+            // `extra_atoms: clear` job is a real write even when every
+            // scalar preserves.
+            metadata_applied: !crate::tagging::Tagger::all_preserve_public_ext(
+                &effective.policies,
+                effective.extra_atoms,
+            ),
             files_moved,
             artifacts,
             publication_root: Some(publication_root),
@@ -2989,7 +3008,7 @@ mod tests {
             input, root
         );
         std::fs::write(&job_path, &job_json).unwrap();
-        let processor = Processor::for_job(
+        let mut processor = Processor::for_job(
             crate::job::Job::load(&job_path).unwrap(),
             job_config(&temp, &temp.path().join("cfg-done")),
         )
@@ -3330,7 +3349,7 @@ mod tests {
     async fn test_process_empty_inputs() {
         let temp_dir = TempDir::new().unwrap();
         let config = create_test_config(&temp_dir);
-        let processor = Processor::new(config).unwrap();
+        let mut processor = Processor::new(config).unwrap();
 
         let result = processor.process(vec![]).await;
         assert!(matches!(result, Err(ProcessorError::NoInputs)));
@@ -3340,7 +3359,7 @@ mod tests {
     async fn test_process_group_dry_run_no_metadata() {
         let temp_dir = TempDir::new().unwrap();
         let config = test_config(Some(temp_dir.path().join("output")), None, true, None);
-        let processor = Processor::new(config).unwrap();
+        let mut processor = Processor::new(config).unwrap();
 
         // Create a test group with a dummy file
         let test_dir = temp_dir.path().join("Test Book");
@@ -3368,7 +3387,7 @@ mod tests {
             true,
             Some("INVALID_ID".to_string()),
         );
-        let processor = Processor::new(config).unwrap();
+        let mut processor = Processor::new(config).unwrap();
 
         let test_dir = temp_dir.path().join("Test Book [INVALID_ID]");
         std::fs::create_dir(&test_dir).unwrap();
@@ -3390,7 +3409,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let output_dir = temp_dir.path().join("output");
         let config = test_config(Some(output_dir.clone()), None, true, None);
-        let processor = Processor::new(config).unwrap();
+        let mut processor = Processor::new(config).unwrap();
 
         // Create two test groups
         for name in &["Book One", "Book Two"] {
@@ -3436,7 +3455,7 @@ mod tests {
         let job = crate::job::Job::load(&job_path).unwrap();
 
         let config = test_config(Some(output_dir), None, true, None);
-        let processor = Processor::for_job(job, config).unwrap();
+        let mut processor = Processor::for_job(job, config).unwrap();
 
         let result = processor
             .process(vec![input_path.join("chapter1.mp3")])
@@ -3482,7 +3501,7 @@ mod tests {
         );
         std::fs::write(&job_path, job_json).unwrap();
         let job = crate::job::Job::load(&job_path).unwrap();
-        let processor =
+        let mut processor =
             Processor::for_job(job, job_config(&temp_dir, &temp_dir.path().join("cfg-done")))
                 .unwrap();
         let result =
@@ -3523,7 +3542,7 @@ mod tests {
         assert_eq!(preview.relative_path, "PA/Parity - SS (2019).m4b");
         assert!(!output_root.exists(), "preview created nothing");
         // Execution produces the previewed relative path, exactly.
-        let processor = Processor::for_job(job, config.clone()).unwrap();
+        let mut processor = Processor::for_job(job, config.clone()).unwrap();
         let run = processor.run(vec![input.clone()], &NoOpProgressHandler).await.unwrap();
         assert!(run.complete, "run must complete");
         let outcomes = &run.outcomes[0];
@@ -3563,7 +3582,7 @@ mod tests {
         std::fs::write(&existing, b"foreign content").unwrap();
 
         let job = crate::job::Job::load(&job_path).unwrap();
-        let processor = Processor::for_job(job, config).unwrap();
+        let mut processor = Processor::for_job(job, config).unwrap();
         let run = processor
             .run(vec![input.clone()], &NoOpProgressHandler)
             .await
@@ -4390,7 +4409,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn same_process_concurrent_runs_cannot_interfere() {
-        struct MeetAtTagging(std::sync::Barrier);
+        #[derive(Clone)]
+        struct MeetAtTagging(std::sync::Arc<std::sync::Barrier>);
         impl ProgressHandler for MeetAtTagging {
             fn on_progress(&self, progress: ProcessingProgress) {
                 if progress.stage == ProcessingStage::Tagging {
@@ -4406,18 +4426,38 @@ mod tests {
         let inputs = processor.job.as_ref().unwrap().inputs.clone();
         let foreign = output.with_file_name("external.m4b");
         std::fs::write(&foreign, b"foreign bytes").unwrap();
-        let handler = MeetAtTagging(std::sync::Barrier::new(2));
-        let attempt = || {
+        // Two independent clones: `run` takes `&mut self`, so each thread owns
+        // its own processor and the closures stay `Fn`. The stage name is
+        // pinned identically (pub_setup sets it), so both runs claim the same
+        // staging entry and the race is preserved.
+        let mut processor_a = processor.clone();
+        let mut processor_b = processor.clone();
+        let inputs_a = inputs.clone();
+        let inputs_b = inputs.clone();
+        // `MeetAtTagging` holds the barrier by value, so each closure gets its
+        // own clone; the barrier's `Arc` makes both halves meet at the same
+        // synchronization point.
+        let handler_a = MeetAtTagging(std::sync::Arc::new(std::sync::Barrier::new(2)));
+        let handler_b = handler_a.clone();
+        let attempt_a = move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(processor.run(inputs.clone(), &handler))
+                .block_on(processor_a.run(inputs_a, &handler_a))
+                .unwrap()
+        };
+        let attempt_b = move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(processor_b.run(inputs_b, &handler_b))
                 .unwrap()
         };
         let (first, second) = std::thread::scope(|scope| {
-            let first = scope.spawn(&attempt);
-            let second = scope.spawn(&attempt);
+            let first = scope.spawn(attempt_a);
+            let second = scope.spawn(attempt_b);
             (first.join().unwrap(), second.join().unwrap())
         });
         assert_ne!(first.complete, second.complete, "exactly one run wins publication");
@@ -4706,6 +4746,7 @@ mod tests {
                     files_moved: false,
                     outcome: crate::job::GroupOutcome::Failed,
                     error: Some("no reportable audio artifact".to_owned()),
+                    warnings: Vec::new(),
                 }],
                 complete: false,
                 detail: "no reportable audio artifact".to_owned(),
@@ -4727,6 +4768,7 @@ mod tests {
                 files_moved: false,
                 outcome: crate::job::GroupOutcome::Failed,
                 error: None,
+                warnings: Vec::new(),
             }],
             complete: false,
             detail: String::new(),
@@ -4988,7 +5030,7 @@ mod tests {
         }
 
         let temp = TempDir::new().unwrap();
-        let (processor, _root, output_path, _) = pub_setup(&temp);
+        let (mut processor, _root, output_path, _) = pub_setup(&temp);
         let inputs = processor.job.as_ref().unwrap().inputs.clone();
         let external = temp.path().join("external.m4b");
         std::fs::write(&external, b"external").unwrap();
@@ -5044,7 +5086,7 @@ mod tests {
             input, root
         );
         std::fs::write(&job_path, job_json).unwrap();
-        let processor = Processor::for_job(
+        let mut processor = Processor::for_job(
             crate::job::Job::load(&job_path).unwrap(),
             job_config(&temp, &temp.path().join("cfg-done")),
         )
@@ -5080,7 +5122,7 @@ mod tests {
             input, root
         );
         std::fs::write(&job_path, job_json).unwrap();
-        let processor = Processor::for_job(
+        let mut processor = Processor::for_job(
             crate::job::Job::load(&job_path).unwrap(),
             job_config(&temp, &temp.path().join("cfg-done")),
         )
@@ -5123,7 +5165,7 @@ mod tests {
         );
         std::fs::write(&job_path, job_json).unwrap();
         let job = crate::job::Job::load(&job_path).unwrap();
-        let processor =
+        let mut processor =
             Processor::for_job(job, job_config(&temp_dir, &temp_dir.path().join("cfg-done")))
                 .unwrap();
         let run = processor.run(vec![input.clone()], &NoOpProgressHandler).await.unwrap();
@@ -5164,7 +5206,7 @@ mod tests {
         );
         std::fs::write(&job_path, job_json).unwrap();
         let job = crate::job::Job::load(&job_path).unwrap();
-        let processor =
+        let mut processor =
             Processor::for_job(job, job_config(&temp_dir, &temp_dir.path().join("cfg-done")))
                 .unwrap();
         let run = processor.run(vec![input.clone()], &NoOpProgressHandler).await.unwrap();
@@ -5205,7 +5247,7 @@ mod tests {
         );
         std::fs::write(&job_path, job_json).unwrap();
         let job = crate::job::Job::load(&job_path).unwrap();
-        let processor =
+        let mut processor =
             Processor::for_job(job, job_config(&temp_dir, &temp_dir.path().join("cfg-done")))
                 .unwrap();
         let result = processor
@@ -5235,7 +5277,7 @@ mod tests {
         );
         std::fs::write(&job_path, job_json).unwrap();
         let job = crate::job::Job::load(&job_path).unwrap();
-        let processor = Processor::for_job(job, job_config(&temp_dir, &cfg_completed)).unwrap();
+        let mut processor = Processor::for_job(job, job_config(&temp_dir, &cfg_completed)).unwrap();
         let result = processor.process(vec![input.clone()]).await.expect("job must process");
         assert!(result[0].files_moved, "sources moved to the job's completed directory");
         assert!(job_completed.join("audio.m4b").exists(), "source moved to the job's directory");
@@ -5363,7 +5405,7 @@ mod tests {
     async fn test_process_group_rejects_out_of_range_chapters_before_tagging_or_move() {
         let temp_dir = TempDir::new().unwrap();
         let api_url = spawn_metadata_api();
-        let processor = Processor::new(api_test_config(&temp_dir, &api_url)).unwrap();
+        let mut processor = Processor::new(api_test_config(&temp_dir, &api_url)).unwrap();
 
         let book_dir = temp_dir.path().join("Bad Book [abc123def456]");
         let input = create_test_m4b(&book_dir, 10);
@@ -5428,7 +5470,7 @@ mod tests {
         std::fs::write(&job_path, job_json).unwrap();
         let job = crate::job::Job::load(&job_path).unwrap();
 
-        let processor = Processor::for_job(job, api_test_config(&temp_dir, &api_url)).unwrap();
+        let mut processor = Processor::for_job(job, api_test_config(&temp_dir, &api_url)).unwrap();
         let result = processor.process(vec![input.clone()]).await.expect(
             "a valid explicit chapter within the input duration must not be rejected pre-merge",
         );
@@ -5440,7 +5482,7 @@ mod tests {
     async fn test_process_group_rejects_out_of_range_source_chapters_without_metadata() {
         let temp_dir = TempDir::new().unwrap();
         // No API lookup: chapters come from the input file itself.
-        let processor = Processor::new(create_test_config(&temp_dir)).unwrap();
+        let mut processor = Processor::new(create_test_config(&temp_dir)).unwrap();
 
         let book_dir = temp_dir.path().join("Source Book");
         let input = create_test_m4b(&book_dir, 10);
@@ -5471,7 +5513,7 @@ mod tests {
     async fn test_process_group_fails_when_duration_probe_fails() {
         let temp_dir = TempDir::new().unwrap();
         let api_url = spawn_metadata_api();
-        let processor = Processor::new(api_test_config(&temp_dir, &api_url)).unwrap();
+        let mut processor = Processor::new(api_test_config(&temp_dir, &api_url)).unwrap();
 
         // Garbage M4B: the native single-file copy succeeds, but ffprobe cannot
         // read the merged output, so the range check must fail closed.
@@ -5505,7 +5547,7 @@ mod tests {
     async fn test_batch_continues_after_a_group_fails_chapter_validation() {
         let temp_dir = TempDir::new().unwrap();
         let api_url = spawn_metadata_api();
-        let processor = Processor::new(api_test_config(&temp_dir, &api_url)).unwrap();
+        let mut processor = Processor::new(api_test_config(&temp_dir, &api_url)).unwrap();
 
         let bad_dir = temp_dir.path().join("Bad Book [abc123def456]");
         create_test_m4b(&bad_dir, 10);
@@ -5539,7 +5581,7 @@ mod tests {
         // chapter-embed failure can be tested without a real file.
         let recorded = Arc::new(std::sync::Mutex::new(None));
         let recorded_in_hook = recorded.clone();
-        let processor = {
+        let mut processor = {
             let mut processor = Processor::with_components(config, ffmpeg, None);
             processor.embed_hook =
                 Some(Arc::new(move |file_path: &Path, _: &[crate::metadata::Chapter]| {
@@ -5610,7 +5652,7 @@ mod tests {
         // Supplied mode resolves offline, so resolve before the processor takes
         // ownership of the job; the group path requires the resolved job.
         let effective = job.resolve(None).await.unwrap();
-        let processor = Processor::for_job(job, config).unwrap();
+        let mut processor = Processor::for_job(job, config).unwrap();
         let group = AudioGroup {
             name: "P Book".to_string(),
             files: vec![AudioFile::new(input.clone()).unwrap()],
@@ -5659,7 +5701,7 @@ mod tests {
         ))
         .unwrap();
         let effective = job.resolve(None).await.unwrap();
-        let processor = Processor::for_job(job, config).unwrap();
+        let mut processor = Processor::for_job(job, config).unwrap();
         let group = AudioGroup {
             name: "Pub Book".to_string(),
             files: vec![AudioFile::new(input).unwrap()],
@@ -5728,7 +5770,7 @@ mod tests {
             ))
             .unwrap();
             let effective = job.resolve(None).await.unwrap();
-            let processor = Processor::for_job(job, config.clone()).unwrap();
+            let mut processor = Processor::for_job(job, config.clone()).unwrap();
             let group = AudioGroup {
                 name: "Ch Book".to_string(),
                 files: vec![AudioFile::new(input.clone()).unwrap()],
@@ -5783,7 +5825,7 @@ mod tests {
         ))
         .unwrap();
         let effective = job.resolve(None).await.unwrap();
-        let processor = Processor::for_job(job, config).unwrap();
+        let mut processor = Processor::for_job(job, config).unwrap();
         let group = AudioGroup {
             name: "Cover Book (multi)".to_string(),
             files: vec![AudioFile::new(f1).unwrap(), AudioFile::new(f2).unwrap()],
@@ -5826,7 +5868,7 @@ mod tests {
         ))
         .unwrap();
         let effective = job.resolve(None).await.unwrap();
-        let processor = Processor::for_job(job, config).unwrap();
+        let mut processor = Processor::for_job(job, config).unwrap();
         let group = AudioGroup {
             name: "Art Book".to_string(),
             files: vec![AudioFile::new(input.clone()).unwrap()],
@@ -5865,7 +5907,7 @@ mod tests {
             ))
             .unwrap();
             let effective = job.resolve(None).await.unwrap();
-            let processor = Processor::for_job(job, config.clone()).unwrap();
+            let mut processor = Processor::for_job(job, config.clone()).unwrap();
             let group = AudioGroup {
                 name: format!("{title} Book"),
                 files: vec![AudioFile::new(input).unwrap()],
@@ -5912,7 +5954,7 @@ mod tests {
         ))
         .unwrap();
         let effective = job.resolve(None).await.unwrap();
-        let processor = Processor::for_job(job, config).unwrap();
+        let mut processor = Processor::for_job(job, config).unwrap();
         let group = AudioGroup {
             name: "Explicit Book".to_string(),
             files: vec![AudioFile::new(input).unwrap()],
@@ -5965,7 +6007,7 @@ mod tests {
         ))
         .unwrap();
         let effective = job.resolve(None).await.unwrap();
-        let processor = Processor::for_job(job, config).unwrap();
+        let mut processor = Processor::for_job(job, config).unwrap();
         let group = AudioGroup {
             name: "Preserve Ch Book".to_string(),
             files: vec![AudioFile::new(input).unwrap()],
@@ -6007,7 +6049,7 @@ mod tests {
         ))
         .unwrap();
         let effective = job.resolve(None).await.unwrap();
-        let processor = Processor::for_job(job, config).unwrap();
+        let mut processor = Processor::for_job(job, config).unwrap();
         let group = AudioGroup {
             name: "MultiCh Book (multi)".to_string(),
             files: vec![AudioFile::new(f1).unwrap(), AudioFile::new(f2).unwrap()],
@@ -6048,7 +6090,7 @@ mod tests {
         ))
         .unwrap();
         let effective = job.resolve(None).await.unwrap();
-        let processor = Processor::for_job(job, config).unwrap();
+        let mut processor = Processor::for_job(job, config).unwrap();
         let group = AudioGroup {
             name: "SingleTranscoded".to_string(),
             files: vec![AudioFile::new(mp3).unwrap()],

@@ -64,6 +64,7 @@ impl std::fmt::Display for MetadataSourceKind {
 }
 
 /// Runtime dispatch over the two clients.
+#[derive(Clone)]
 pub enum MetadataSource {
     Audible(AudibleClient),
     Audiobookdb(AudiobookdbClient),

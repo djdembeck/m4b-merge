@@ -336,6 +336,8 @@ struct ApiBookResponse {
     genres: Vec<ApiGenre>,
     #[serde(default, rename = "releaseDate")]
     release_date: Option<String>,
+    #[serde(default, rename = "publisherName")]
+    publisher_name: Option<String>,
     #[serde(default)]
     image: Option<String>,
 }
@@ -376,6 +378,12 @@ impl ApiBookResponse {
             description: self.summary.as_deref().map(strip_html).unwrap_or_default(),
             genres: self.genres.into_iter().map(|g| g.name).collect(),
             year,
+            publisher: self
+                .publisher_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
             cover_url: self.image,
             chapters: Vec::new(),
         }

@@ -524,6 +524,18 @@ impl AudiobookdbClient {
             description: book.description.clone().unwrap_or_default(),
             genres,
             year,
+            publisher: release_data
+                .and_then(|r| r.publisher.as_deref())
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    book.publisher
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                }),
             cover_url,
             chapters,
         }
@@ -579,6 +591,9 @@ struct AudiobookdbBook {
     genres: Vec<AudiobookdbIdTitle>,
     #[serde(rename = "matchedReleaseId", default)]
     matched_release_id: Option<String>,
+    /// The book's publisher name (present on some records only).
+    #[serde(default)]
+    publisher: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -608,6 +623,10 @@ struct AudiobookdbRelease {
     cover_image: Option<AudiobookdbImage>,
     #[serde(default)]
     images: Vec<AudiobookdbImage>,
+    /// The release's publisher name (present on some records only); the
+    /// book's publisher is the fallback.
+    #[serde(default)]
+    publisher: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
