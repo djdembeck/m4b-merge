@@ -652,6 +652,7 @@ mod tests {
             "summary": "Test description",
             "genres": [{"name": "Fiction"}],
             "releaseDate": "2023-01-15",
+            "publisherName": "Royal Guard Publishing",
             "image": "https://example.com/cover.jpg"
         }"#;
 
@@ -659,6 +660,7 @@ mod tests {
         assert_eq!(response.asin, "B08XYZ1234");
         assert_eq!(response.title, "Test Book");
         assert_eq!(response.subtitle, Some("A Test Subtitle".to_string()));
+        assert_eq!(response.publisher_name, Some("Royal Guard Publishing".to_string()));
         assert_eq!(response.authors.len(), 1);
         assert_eq!(response.authors[0].name, "Test Author");
 
@@ -674,6 +676,7 @@ mod tests {
         assert_eq!(metadata.release_id, None);
         // The book endpoint does not carry chapters; they come from `/chapters`.
         assert!(metadata.chapters.is_empty());
+        assert_eq!(metadata.publisher.as_deref(), Some("Royal Guard Publishing"));
     }
 
     #[test]

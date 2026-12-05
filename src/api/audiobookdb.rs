@@ -1117,6 +1117,72 @@ mod tests {
     }
 
     #[test]
+    fn test_publisher_release_then_book_fallback() {
+        // The release's publisher wins; the book's publisher is the fallback;
+        // both absent yields None; blank values fall through.
+        let book_with_pub: AudiobookdbBook = serde_json::from_value(json(
+            r#"{"id": "abc123def456", "title": "T", "publisher": "Book Publisher"}"#,
+        ))
+        .unwrap();
+        let book_blank_pub: AudiobookdbBook = serde_json::from_value(json(
+            r#"{"id": "abc123def456", "title": "T", "publisher": "   "}"#,
+        ))
+        .unwrap();
+        let book_no_pub: AudiobookdbBook =
+            serde_json::from_value(json(r#"{"id": "abc123def456", "title": "T"}"#)).unwrap();
+        let release_with_pub: AudiobookdbRelease =
+            serde_json::from_value(json(r#"{"title": "R", "publisher": "Release Publisher"}"#))
+                .unwrap();
+        let release_blank_pub: AudiobookdbRelease =
+            serde_json::from_value(json(r#"{"title": "R", "publisher": "  "}"#)).unwrap();
+
+        // Release publisher wins.
+        assert_eq!(
+            AudiobookdbClient::map_book(
+                "abc123def456",
+                &book_with_pub,
+                Some(&release_with_pub),
+                false,
+                None
+            )
+            .publisher
+            .as_deref(),
+            Some("Release Publisher")
+        );
+        // A blank release publisher falls back to the book's.
+        assert_eq!(
+            AudiobookdbClient::map_book(
+                "abc123def456",
+                &book_with_pub,
+                Some(&release_blank_pub),
+                false,
+                None
+            )
+            .publisher
+            .as_deref(),
+            Some("Book Publisher")
+        );
+        // No release: the book's publisher is used.
+        assert_eq!(
+            AudiobookdbClient::map_book("abc123def456", &book_with_pub, None, false, None)
+                .publisher
+                .as_deref(),
+            Some("Book Publisher")
+        );
+        // A blank book publisher is absent.
+        assert_eq!(
+            AudiobookdbClient::map_book("abc123def456", &book_blank_pub, None, false, None)
+                .publisher,
+            None
+        );
+        // Both absent: None.
+        assert_eq!(
+            AudiobookdbClient::map_book("abc123def456", &book_no_pub, None, false, None).publisher,
+            None
+        );
+    }
+
+    #[test]
     fn test_release_chapters_sorted_by_ordinal_and_filtered() {
         let release: AudiobookdbRelease = serde_json::from_value(json(
             r#"{

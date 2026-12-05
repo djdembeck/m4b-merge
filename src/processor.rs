@@ -537,13 +537,13 @@ impl Processor {
     }
 
     /// Process all input paths
-    pub async fn process(&mut self, inputs: Vec<PathBuf>) -> Result<Vec<ProcessingResult>> {
+    pub async fn process(&self, inputs: Vec<PathBuf>) -> Result<Vec<ProcessingResult>> {
         self.process_with_progress(inputs, &NoOpProgressHandler).await
     }
 
     /// Process all input paths with progress reporting
     pub async fn process_with_progress(
-        &mut self,
+        &self,
         inputs: Vec<PathBuf>,
         progress_handler: &dyn ProgressHandler,
     ) -> Result<Vec<ProcessingResult>> {
@@ -564,9 +564,35 @@ impl Processor {
         Ok(run.results)
     }
 
+    /// Process all input paths with progress reporting, returning the run's
+    /// full outcome (per-group warnings included) alongside the results.
+    /// The human-facing CLI uses this so a non-fatal degradation (e.g. a
+    /// dropped preserved subtitle) is never silent.
+    pub async fn process_with_progress_and_outcomes(
+        &self,
+        inputs: Vec<PathBuf>,
+        progress_handler: &dyn ProgressHandler,
+    ) -> Result<(Vec<ProcessingResult>, Vec<GroupOutcomes>)> {
+        let run = self.run(inputs, progress_handler).await?;
+        if !run.complete {
+            if !run.results.is_empty() {
+                return Err(ProcessorError::PartialFailure {
+                    results: run.results,
+                    outcomes: run.outcomes,
+                    detail: run.detail,
+                });
+            }
+            return Err(ProcessorError::AllGroupsFailed {
+                outcomes: run.outcomes,
+                detail: run.detail,
+            });
+        }
+        Ok((run.results, run.outcomes))
+    }
+
     /// The full run outcome; `process*` wraps this stable entry point.
     pub async fn run(
-        &mut self,
+        &self,
         inputs: Vec<PathBuf>,
         progress_handler: &dyn ProgressHandler,
     ) -> Result<RunOutcome> {
@@ -578,7 +604,7 @@ impl Processor {
     /// artifact with the same relative path exists in run outcomes. A later
     /// sidecar failure does not erase attribution for that audio.
     pub async fn run_with_engine_stamp(
-        &mut self,
+        &self,
         inputs: Vec<PathBuf>,
         progress_handler: &dyn ProgressHandler,
     ) -> Result<(RunOutcome, Option<crate::job::EngineStampResult>)> {
@@ -808,7 +834,7 @@ impl Processor {
     /// Process a single audio group (audiobook)
     #[cfg(test)]
     async fn process_group(
-        &mut self,
+        &self,
         group: &AudioGroup,
         progress_handler: &dyn ProgressHandler,
         resolved_job: Option<&crate::job::EffectiveJob>,
@@ -819,17 +845,15 @@ impl Processor {
     }
 
     async fn process_group_with_pin(
-        &mut self,
+        &self,
         group: &AudioGroup,
         progress_handler: &dyn ProgressHandler,
         resolved_job: Option<&crate::job::EffectiveJob>,
         published_audio_pin: &mut Option<PublishedAudioPin>,
     ) -> Result<ProcessingResult> {
-        // Cloned because `process_group_job` takes `&mut self`: the borrow of
-        // `self.job` would conflict with the mutable borrow otherwise.
-        if let Some(job) = self.job.clone() {
+        if let Some(job) = &self.job {
             return self
-                .process_group_job(group, &job, resolved_job, progress_handler, published_audio_pin)
+                .process_group_job(group, job, resolved_job, progress_handler, published_audio_pin)
                 .await;
         }
 
@@ -1113,7 +1137,7 @@ impl Processor {
     ///   for a single input.
     /// - The source files move only after every write succeeded.
     async fn process_group_job(
-        &mut self,
+        &self,
         group: &AudioGroup,
         job: &crate::job::Job,
         resolved_job: Option<&crate::job::EffectiveJob>,

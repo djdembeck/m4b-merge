@@ -405,7 +405,7 @@ async fn main() {
         }
         // --machine: JSON on stdout, progress on stderr; every failure path
         // (setup, run, group) prints a truthful document before exit(1).
-        let mut processor = match Processor::for_job_with_machine_stamp_options(
+        let processor = match Processor::for_job_with_machine_stamp_options(
             job.clone(),
             config,
             stamp_options.unwrap_or_default(),
@@ -446,11 +446,12 @@ async fn main() {
     };
 
     match processor_result {
-        Ok(mut processor) => {
+        Ok(processor) => {
             let progress_handler = ConsoleProgressHandler;
 
-            match processor.process_with_progress(run_inputs, &progress_handler).await {
-                Ok(results) => {
+            match processor.process_with_progress_and_outcomes(run_inputs, &progress_handler).await
+            {
+                Ok((results, run_outcomes)) => {
                     println!("\n=== Processing Complete ===");
                     println!("Successfully processed {} audiobook(s)", results.len());
 
@@ -465,6 +466,14 @@ async fn main() {
                             "   Source files moved: {}",
                             if result.files_moved { "Yes" } else { "No" }
                         );
+                    }
+                    // Non-fatal degradations are reported per group; the
+                    // human path prints them so a dropped preserved subtitle
+                    // is never silent.
+                    for group in &run_outcomes {
+                        for warning in &group.warnings {
+                            println!("   [{}] {}", group.group, warning);
+                        }
                     }
 
                     info!("m4b-merge completed successfully");

@@ -2372,7 +2372,44 @@ mod tests {
         );
         assert!(res.all_succeeded(), "all groups succeeded");
         assert_eq!(res.status, "succeeded");
-        assert_eq!(res.groups.len(), 2);
+
+        // A degraded group's warnings travel through `from_run` into the
+        // machine document, serialized (not skipped), and a clean group
+        // carries none.
+        let degraded = |group: &str, warnings: Vec<String>| GroupOutcomes {
+            group: group.into(),
+            artifacts: Vec::new(),
+            preserved_artifacts: Vec::new(),
+            input_files: Vec::new(),
+            files_moved: false,
+            outcome: GroupOutcome::Succeeded,
+            error: None,
+            warnings,
+        };
+        let res = JobResult::from_run(
+            1,
+            &run(
+                true,
+                1,
+                vec![degraded(
+                    "g1",
+                    vec!["Preserved subtitle dropped; both atoms carry the written title.".into()],
+                )],
+            ),
+            std::path::Path::new("/out"),
+        );
+        assert_eq!(res.groups[0].warnings.len(), 1);
+        let json = serde_json::to_string(&res).unwrap();
+        assert!(json.contains("Preserved subtitle dropped"), "{json}");
+        assert!(json.contains("\"warnings\""), "{json}");
+        // A clean group omits the field entirely (skip_serializing_if).
+        let clean = JobResult::from_run(
+            1,
+            &run(true, 1, vec![degraded("g1", Vec::new())]),
+            std::path::Path::new("/out"),
+        );
+        let json = serde_json::to_string(&clean).unwrap();
+        assert!(!json.contains("\"warnings\""), "{json}");
 
         let res = JobResult::from_run(
             1,
