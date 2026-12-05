@@ -362,16 +362,46 @@ fn validate_and_sort_chapters(chapters: &mut [crate::metadata::Chapter]) -> Resu
 }
 
 /// Handles metadata tagging and file operations for audiobooks
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Tagger {
     /// Behavior when destination file exists
     overwrite_behavior: OverwriteBehavior,
+    /// Non-fatal degradations recorded during the last policy write (e.g. an
+    /// unresolvable preserved subtitle dropped with a written title). The job
+    /// pipeline drains these into the group's outcome after each write; a
+    /// failed write leaves nothing here because validation precedes mutation.
+    /// Interior mutability: the pipeline drains them under `&self`, so the
+    /// log survives a run's borrow of the processor.
+    degradations: std::sync::Mutex<Vec<String>>,
+}
+
+impl Clone for Tagger {
+    fn clone(&self) -> Self {
+        Self {
+            overwrite_behavior: self.overwrite_behavior,
+            degradations: std::sync::Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl Tagger {
     /// Create a new Tagger with default settings
     pub fn new() -> Self {
-        Self { overwrite_behavior: OverwriteBehavior::default() }
+        Self {
+            overwrite_behavior: OverwriteBehavior::default(),
+            degradations: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Drain the degradations recorded by the most recent policy write.
+    pub fn take_degradations(&self) -> Vec<String> {
+        std::mem::take(&mut *self.degradations.lock().unwrap())
+    }
+
+    /// Record a degradation from a completed write. Called after the tag
+    /// write succeeds, so a failed write never leaves a warning behind.
+    fn record_degradation(&self, warning: String) {
+        self.degradations.lock().unwrap().push(warning);
     }
 
     /// Ensure a file exists, returning an error if not
@@ -625,6 +655,13 @@ impl Tagger {
             tag.remove_composers();
         }
 
+        // Publisher (`©pub`), same removed-when-absent rule as every other
+        // atom so retagging cannot leave a stale publisher behind.
+        match metadata.publisher.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(publisher) => tag.set_publisher(publisher),
+            None => tag.remove_publisher(),
+        }
+
         // Series information. Grouping also carries any unrelated user content,
         // so rebuild the generated entry instead of appending: legacy
         // `Narrator: ...` segments are dropped and any existing `Series: ...`
@@ -721,14 +758,19 @@ impl Tagger {
     /// except a preserved subtitle paired with a `write` title: the subtitle
     /// is recovered through a decorated album's undecorated base, and an
     /// album with no `©nam` establishes an absent subtitle, so both atoms are
-    /// rebuilt from the written title. A pair that stays ambiguous still
-    /// refuses, so a real subtitle is never dropped silently.
+    /// rebuilt from the written title. When the pair stays ambiguous with a
+    /// written title, the unrecoverable subtitle is dropped and the degradation
+    /// is reported as a warning on the group (the run succeeds); the pair
+    /// still refuses when the title is also preserved and no base can be
+    /// established.
     ///
     /// Atom ownership: title/subtitle own `©nam` and `©alb`; authors own
     /// `©ART`/`©aART`; narrators own `©wrt`; series owns the `Series:` segment
-    /// of `©grp`; description owns `©cmt`; genres own `©gen`; year owns `©day`.
-    /// Unrelated `©grp` segments and every atom not named here are never
-    /// touched, so preserving one field cannot erase another.
+    /// of `©grp`; description owns `©cmt`; genres own `©gen`; year owns `©day`;
+    /// publisher owns `©pub`. Unrelated `©grp` segments and every atom not
+    /// named here are never touched (unless the job's `extra_atoms` policy is
+    /// `clear`, which removes every unowned mp4ameta-named atom), so
+    /// preserving one field cannot erase another.
     pub fn write_metadata_with_policies<P: AsRef<Path>>(
         &self,
         file_path: P,
@@ -751,19 +793,47 @@ impl Tagger {
         metadata: &BookMetadata,
         policies: &crate::job::WritePolicies,
     ) -> Result<()> {
+        self.write_metadata_with_policies_file_ext(
+            file,
+            path,
+            metadata,
+            policies,
+            crate::job::ExtraAtomsPolicy::Preserve,
+        )
+    }
+
+    /// The policy-driven write with an explicit extra-atom policy. The
+    /// `Preserve` extra-atom default makes this identical to
+    /// [`Self::write_metadata_with_policies_file`]; job execution passes the
+    /// job's own `extra_atoms` policy through.
+    pub fn write_metadata_with_policies_file_ext(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        metadata: &BookMetadata,
+        policies: &crate::job::WritePolicies,
+        extra_atoms: crate::job::ExtraAtomsPolicy,
+    ) -> Result<()> {
         // Validate every explicit `write` before mutating anything: a write
         // without a valid available value is an error, not a silent preserve.
         Self::validate_policies(metadata, policies)?;
 
         // An all-preserve set changes no atom, so do not rewrite the file at
         // all: rewriting would reserialize the whole tag and is not
-        // byte-identical to the input.
-        if Self::all_preserve(policies) {
+        // byte-identical to the input. An `extra_atoms: clear` set is a real
+        // write even when every scalar preserves, so it does not take the
+        // early return.
+        if Self::all_preserve(policies, extra_atoms) {
             debug!("All policies preserve; leaving {} untouched", path.display());
             return Ok(());
         }
 
         let mut tag = mp4ameta::Tag::read_from(file).unwrap_or_default();
+
+        // Set when the title/subtitle resolution degraded an unresolvable
+        // preserved subtitle; recorded only after the tag write succeeds, so
+        // a failed write never leaves a warning claiming the rewrite.
+        let mut subtitle_degraded = false;
 
         // When both components are preserved, the shared `©nam`/`©alb` pair
         // is left byte-for-byte untouched: rebuilding it would re-derive the
@@ -784,7 +854,7 @@ impl Tagger {
             // component uses the effective metadata value (the same string
             // that names the output path); a preserved component is read back
             // from the file.
-            let (title, subtitle) = Self::resolve_title_subtitle(
+            let (title, subtitle, degraded) = Self::resolve_title_subtitle(
                 path,
                 &tag,
                 &policies.title,
@@ -792,6 +862,7 @@ impl Tagger {
                 policies.effective_title(metadata),
                 policies.effective_subtitle(metadata),
             )?;
+            subtitle_degraded = degraded;
 
             // A subtitle without a title is the subtitle-only state: `©nam`
             // carries the subtitle alone and `©alb` is removed, because a
@@ -882,11 +953,80 @@ impl Tagger {
             crate::job::FieldPolicy::Preserve => {}
         }
 
+        match policies.publisher {
+            crate::job::FieldPolicy::Write => match policies.effective_publisher(metadata) {
+                Some(publisher) => tag.set_publisher(publisher),
+                None => unreachable!("validated: publisher write requires a value"),
+            },
+            crate::job::FieldPolicy::Clear => {
+                tag.remove_publisher();
+            }
+            crate::job::FieldPolicy::Preserve => {}
+        }
+
+        if extra_atoms == crate::job::ExtraAtomsPolicy::Clear {
+            Self::clear_extra_atoms(&mut tag);
+        }
+
         tag.write_to(file)
             .map_err(|e| TaggingError::Mp4Meta(format!("Failed to write tags: {}", e)))?;
 
+        if subtitle_degraded {
+            let warning = "Preserved subtitle could not be established from the existing \
+                           `©nam`/`©alb` atoms; it was dropped and both atoms now carry the \
+                           written title."
+                .to_string();
+            warn!("{warning}");
+            self.record_degradation(warning);
+        }
+
         info!("Successfully wrote policy-driven metadata to: {}", path.display());
         Ok(())
+    }
+
+    /// Remove every mp4ameta-named atom the engine does not own. The owned
+    /// set (title/subtitle `©nam`/`©alb`, authors `©ART`/`©aART`, narrators
+    /// `©wrt`, the `Series:` segment of `©grp`, description `©cmt`, genres
+    /// `©gen`/`gnre`, year `©day`, publisher `©pub`) is left to the per-field
+    /// policies, so the genres atom survives even a `preserve` genre policy
+    /// under a `clear` job. The freeform processing stamps are engine-written
+    /// and live in their own write step; they are not touched here.
+    fn clear_extra_atoms(tag: &mut mp4ameta::Tag) {
+        tag.remove_encoder();
+        tag.remove_lyrics();
+        tag.remove_label();
+        tag.remove_copyright();
+        tag.remove_work();
+        tag.remove_movement();
+        tag.remove_movement_count();
+        tag.remove_movement_index();
+        tag.remove_isrc();
+        tag.remove_keywords();
+        tag.remove_lyricists();
+        tag.remove_categories();
+        tag.remove_descriptions();
+        tag.remove_standard_genres();
+        tag.remove_compilation();
+        tag.remove_gapless_playback();
+        tag.remove_bpm();
+        tag.remove_show_movement();
+        tag.remove_album_sort_order();
+        tag.remove_album_artist_sort_orders();
+        tag.remove_artist_sort_orders();
+        tag.remove_composer_sort_orders();
+        tag.remove_title_sort_order();
+        tag.remove_tv_episode();
+        tag.remove_tv_season();
+        tag.remove_tv_episode_name();
+        tag.remove_tv_network_name();
+        tag.remove_tv_show_name();
+        tag.remove_tv_show_name_sort_order();
+        // Track/disc number+total (`trkn`/`disk`), media type (`stik`), and
+        // advisory rating (`rtng`) are named atoms no policy owns.
+        tag.remove_data_of(&mp4ameta::ident::TRACK_NUMBER);
+        tag.remove_data_of(&mp4ameta::ident::DISC_NUMBER);
+        tag.remove_data_of(&mp4ameta::ident::MEDIA_TYPE);
+        tag.remove_data_of(&mp4ameta::ident::ADVISORY_RATING);
     }
 
     /// Write the requested processing stamps to a staged media file.
@@ -970,11 +1110,20 @@ impl Tagger {
     /// file write entirely, keeping the output byte-identical to the input.
     /// The job pipeline uses this to report `metadata_applied` truthfully
     /// (an all-preserve job made no tag write).
-    pub(crate) fn all_preserve_public(policies: &crate::job::WritePolicies) -> bool {
-        Self::all_preserve(policies)
+    /// The job pipeline's view of the all-preserve early return, with the
+    /// job's extra-atom policy included: an `extra_atoms: clear` job is a
+    /// real write even when every scalar preserves.
+    pub(crate) fn all_preserve_public_ext(
+        policies: &crate::job::WritePolicies,
+        extra_atoms: crate::job::ExtraAtomsPolicy,
+    ) -> bool {
+        Self::all_preserve(policies, extra_atoms)
     }
 
-    fn all_preserve(policies: &crate::job::WritePolicies) -> bool {
+    fn all_preserve(
+        policies: &crate::job::WritePolicies,
+        extra_atoms: crate::job::ExtraAtomsPolicy,
+    ) -> bool {
         policies.title == crate::job::TitlePolicy::Preserve
             && policies.subtitle == crate::job::SubtitlePolicy::Preserve
             && policies.authors == crate::job::FieldPolicy::Preserve
@@ -983,6 +1132,8 @@ impl Tagger {
             && policies.description == crate::job::FieldPolicy::Preserve
             && policies.genres == crate::job::FieldPolicy::Preserve
             && policies.year == crate::job::FieldPolicy::Preserve
+            && policies.publisher == crate::job::FieldPolicy::Preserve
+            && extra_atoms == crate::job::ExtraAtomsPolicy::Preserve
     }
 
     /// Refuse a policy set whose `Write` has no valid available value.
@@ -1029,6 +1180,11 @@ impl Tagger {
         if policies.year == crate::job::FieldPolicy::Write && metadata.year.is_none() {
             return Err(TaggingError::WriteWithoutValue { field: "year" });
         }
+        if policies.publisher == crate::job::FieldPolicy::Write
+            && policies.effective_publisher(metadata).is_none()
+        {
+            return Err(TaggingError::WriteWithoutValue { field: "publisher" });
+        }
         Ok(())
     }
 
@@ -1048,11 +1204,18 @@ impl Tagger {
     /// recognized leading series bracket (`"[Series 02] - "`) or trailing
     /// parenthetical qualifier (`" (Unabridged)"`). The undecorated base must
     /// then match `©nam` exactly (no subtitle) or extend it by the documented
-    /// `" - "` separator (the subtitle). Any other `©nam`/`©alb` pair refuses
-    /// rather than dropping tag data. When the title is written, an album with
-    /// no `©nam` (nothing to lose) or a decorated album whose base matches
+    /// `" - "` separator (the subtitle). When the title is written, an album
+    /// with no `©nam` (nothing to lose) or a decorated album whose base matches
     /// establishes an absent subtitle, and both atoms are rebuilt from the
     /// written title.
+    ///
+    /// A pair that stays ambiguous degrades with a written title: the
+    /// unrecoverable subtitle is dropped and the caller records the
+    /// degradation (the returned third component is `true`). With a preserved
+    /// title the pair refuses — there is no written value to rebuild from.
+    ///
+    /// Returns `(title, subtitle, degraded)`; `degraded` is `true` only when
+    /// the preserve-subtitle degradation fired.
     fn resolve_title_subtitle(
         path: &Path,
         tag: &mp4ameta::Tag,
@@ -1060,7 +1223,7 @@ impl Tagger {
         subtitle_policy: &crate::job::SubtitlePolicy,
         title_value: Option<String>,
         subtitle_value: Option<String>,
-    ) -> Result<(Option<String>, Option<String>)> {
+    ) -> Result<(Option<String>, Option<String>, bool)> {
         let existing_title = tag.title().map(|t| t.to_string()).filter(|t| !t.is_empty());
         let existing_album = tag.album().map(|t| t.to_string()).filter(|t| !t.is_empty());
 
@@ -1111,7 +1274,7 @@ impl Tagger {
                         // writes and ffmpeg's concat carries over — not an
                         // error.
                         if t == album {
-                            return Ok((title, None));
+                            return Ok((title, None, false));
                         }
                         let sep = format!("{album} - ");
                         if let Some(stripped) = t.strip_prefix(&sep) {
@@ -1121,7 +1284,8 @@ impl Tagger {
                             // an all-whitespace suffix is treated as "no
                             // subtitle", not an error.
                             let sub = stripped.to_string();
-                            return Ok((title, (!sub.trim().is_empty()).then_some(sub)));
+                            let sub = (!sub.trim().is_empty()).then_some(sub);
+                            return Ok((title, sub, false));
                         }
                         // A decorated album masks the base title (a leading
                         // series bracket, a trailing parenthetical qualifier).
@@ -1134,12 +1298,15 @@ impl Tagger {
                         // series prefix stripped, only the trailing
                         // parenthetical stripped, and both stripped, tried in
                         // that order so the least-stripped match wins; a
-                        // title that matches none refuses before mutation
-                        // rather than drop tag data.
+                        // title that matches none degrades (the written title
+                        // is the pair's authority, so the unrecoverable
+                        // component is dropped and reported) or refuses when
+                        // the title is preserved too.
                         if title_written {
                             if let Some(subtitle) = match_decorated_album_candidates(album, t) {
-                                return Ok((title, subtitle));
+                                return Ok((title, subtitle, false));
                             }
+                            return Ok((title, None, true));
                         }
                         return Err(TaggingError::PreserveUnresolvable {
                             field: "subtitle",
@@ -1171,7 +1338,7 @@ impl Tagger {
             }
         };
 
-        Ok((title, subtitle))
+        Ok((title, subtitle, false))
     }
 
     /// Write the `Series:` segment of `©grp` per policy, keeping unrelated
@@ -3834,6 +4001,7 @@ mod tests {
             description: crate::job::FieldPolicy::Write,
             genres: crate::job::FieldPolicy::Write,
             year: crate::job::FieldPolicy::Write,
+            publisher: crate::job::FieldPolicy::Preserve,
         }
     }
 
@@ -3871,6 +4039,7 @@ mod tests {
             description: crate::job::FieldPolicy::Preserve,
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -3910,6 +4079,7 @@ mod tests {
             description: crate::job::FieldPolicy::Preserve,
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Write,
+            publisher: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -3935,6 +4105,7 @@ mod tests {
             description: crate::job::FieldPolicy::Preserve,
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -3962,6 +4133,7 @@ mod tests {
             description: crate::job::FieldPolicy::Preserve,
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -3990,6 +4162,7 @@ mod tests {
             description: crate::job::FieldPolicy::Preserve,
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -4014,6 +4187,7 @@ mod tests {
             description: crate::job::FieldPolicy::Preserve,
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -4044,6 +4218,7 @@ mod tests {
                 description: crate::job::FieldPolicy::Preserve,
                 genres: crate::job::FieldPolicy::Preserve,
                 year: crate::job::FieldPolicy::Preserve,
+                publisher: crate::job::FieldPolicy::Preserve,
             }
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
@@ -4057,6 +4232,7 @@ mod tests {
             description: crate::job::FieldPolicy::Preserve,
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
         };
         // A later all-preserve job: the file must not be rewritten...
         let before = std::fs::read(&path).unwrap();
@@ -4153,6 +4329,7 @@ mod tests {
             description: crate::job::FieldPolicy::Preserve,
             genres: crate::job::FieldPolicy::Clear,
             year: crate::job::FieldPolicy::Clear,
+            publisher: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -4183,6 +4360,7 @@ mod tests {
             description: crate::job::FieldPolicy::Preserve,
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
         };
         let empty_authors = BookMetadata::new("ID1234567890", "T", "");
         let err =
@@ -4214,6 +4392,7 @@ mod tests {
             description: crate::job::FieldPolicy::Preserve,
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
         };
         let err = tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap_err();
         assert!(matches!(err, TaggingError::PreserveUnresolvable { field: "title", .. }));
@@ -4340,17 +4519,18 @@ mod tests {
     }
 
     #[test]
-    fn policy_title_write_refuses_unbalanced_terminal_group_album() {
+    fn policy_title_write_degrades_unbalanced_terminal_group_album() {
         // An unbalanced terminal group is not a recognized decoration: the
-        // stripped base must not authorize the rewrite, and the pair refuses
-        // before mutation.
+        // stripped base cannot authorize the rewrite, and the existing pair
+        // carries no recoverable subtitle. With a written title the
+        // unresolvable component degrades: both atoms become the written
+        // title, the degradation is recorded, and the write succeeds.
         let temp_dir = TempDir::new().unwrap();
         let path = create_minimal_m4b(&temp_dir);
         let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
         tag.set_title("Exoplanet");
         tag.set_album("Exoplanet (Unabridged) - Different Book)");
         tag.write_to_path(&path).unwrap();
-        let before = std::fs::read(&path).unwrap();
 
         let tagger = Tagger::new();
         let policies = crate::job::WritePolicies {
@@ -4358,24 +4538,29 @@ mod tests {
             subtitle: crate::job::SubtitlePolicy::Preserve,
             ..all_write_policies()
         };
-        let err = tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap_err();
-        assert!(matches!(err, TaggingError::PreserveUnresolvable { field: "subtitle", .. }));
-        assert_eq!(std::fs::read(&path).unwrap(), before, "refusal must not mutate the file");
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(tag.album(), Some("New Title"));
+        let warnings = tagger.take_degradations();
+        assert_eq!(warnings.len(), 1, "the degradation must be reported");
+        assert!(warnings[0].contains("Preserved subtitle"), "{:?}", warnings[0]);
     }
 
     #[test]
-    fn policy_title_write_refuses_unbalanced_group_behind_series_prefix() {
+    fn policy_title_write_degrades_unbalanced_group_behind_series_prefix() {
         // The series-prefix-only candidate must not bypass the unbalanced
         // terminal-group refusal: the prefix is stripped, but the remainder
         // still carries a terminal group it never closes, so the candidate
-        // is excluded and the pair refuses before mutation.
+        // is excluded and the pair degrades (the written title becomes both
+        // atoms, with the recorded warning).
         let temp_dir = TempDir::new().unwrap();
         let path = create_minimal_m4b(&temp_dir);
         let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
         tag.set_title("Exoplanet (Unabridged) - Book) - A Field Guide");
         tag.set_album("[Series 02] - Exoplanet (Unabridged) - Book)");
         tag.write_to_path(&path).unwrap();
-        let before = std::fs::read(&path).unwrap();
 
         let tagger = Tagger::new();
         let policies = crate::job::WritePolicies {
@@ -4383,26 +4568,28 @@ mod tests {
             subtitle: crate::job::SubtitlePolicy::Preserve,
             ..all_write_policies()
         };
-        let err = tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap_err();
-        assert!(matches!(err, TaggingError::PreserveUnresolvable { field: "subtitle", .. }));
-        assert_eq!(std::fs::read(&path).unwrap(), before, "refusal must not mutate the file");
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(tag.album(), Some("New Title"));
+        assert_eq!(tagger.take_degradations().len(), 1);
     }
 
     #[test]
-    fn policy_title_write_refuses_blank_title_portion_before_terminal_group() {
+    fn policy_title_write_degrades_blank_title_portion_before_terminal_group() {
         // A trailing group that decorates nothing: with a series prefix the
         // title portion is blank (only the prefix's own trailing space), so
         // the group is not a qualifier on a real title. The series-prefix-only
         // base must not authorize the rewrite — pre-fix it matched `©nam` as
         // `base - subtitle` (prefix's trailing space plus the separator) and
-        // rewrote the file — so the pair refuses before mutation.
+        // rewrote the file — so the pair degrades instead.
         let temp_dir = TempDir::new().unwrap();
         let path = create_minimal_m4b(&temp_dir);
         let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
         tag.set_title("[Series (Vol. 2] -  - A Field Guide");
         tag.set_album("[Series (Vol. 2] -  (Unabridged)");
         tag.write_to_path(&path).unwrap();
-        let before = std::fs::read(&path).unwrap();
 
         let tagger = Tagger::new();
         let policies = crate::job::WritePolicies {
@@ -4410,9 +4597,12 @@ mod tests {
             subtitle: crate::job::SubtitlePolicy::Preserve,
             ..all_write_policies()
         };
-        let err = tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap_err();
-        assert!(matches!(err, TaggingError::PreserveUnresolvable { field: "subtitle", .. }));
-        assert_eq!(std::fs::read(&path).unwrap(), before, "refusal must not mutate the file");
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(tag.album(), Some("New Title"));
+        assert_eq!(tagger.take_degradations().len(), 1);
     }
 
     #[test]
@@ -4467,17 +4657,17 @@ mod tests {
     }
 
     #[test]
-    fn policy_title_write_refuses_unclosed_open_behind_emoticon() {
+    fn policy_title_write_degrades_unclosed_open_behind_emoticon() {
         // The stray `)` of an emoticon must not be credited to a later `(`:
         // the opener in `(Part` is never closed, so the qualifier was cut out
-        // of a malformed group and the pair refuses before mutation.
+        // of a malformed group and the pair degrades — the written title
+        // becomes both atoms, with the recorded warning.
         let temp_dir = TempDir::new().unwrap();
         let path = create_minimal_m4b(&temp_dir);
         let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
         tag.set_title("Smile :-) Today (Part - A Field Guide");
         tag.set_album("Smile :-) Today (Part (Unabridged)");
         tag.write_to_path(&path).unwrap();
-        let before = std::fs::read(&path).unwrap();
 
         let tagger = Tagger::new();
         let policies = crate::job::WritePolicies {
@@ -4485,25 +4675,28 @@ mod tests {
             subtitle: crate::job::SubtitlePolicy::Preserve,
             ..all_write_policies()
         };
-        let err = tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap_err();
-        assert!(matches!(err, TaggingError::PreserveUnresolvable { field: "subtitle", .. }));
-        assert_eq!(std::fs::read(&path).unwrap(), before, "refusal must not mutate the file");
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(tag.album(), Some("New Title"));
+        assert_eq!(tagger.take_degradations().len(), 1);
     }
 
     #[test]
-    fn policy_title_write_refuses_terminal_group_opening_inside_series_bracket() {
+    fn policy_title_write_degrades_terminal_group_opening_inside_series_bracket() {
         // The series bracket's own `(` belongs to the series name: a terminal
         // group whose opener is inside the bracket is not a decoration, so
         // the series-name fragment it would strip to must not authorize the
         // rewrite. `©nam` extends exactly that fragment, so this is the
-        // input that refuses before mutation.
+        // input that degrades (the written title becomes both atoms, with
+        // the recorded warning).
         let temp_dir = TempDir::new().unwrap();
         let path = create_minimal_m4b(&temp_dir);
         let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
         tag.set_title("[The Series - A Field Guide");
         tag.set_album("[The Series (Vol. 2] - Different Book)");
         tag.write_to_path(&path).unwrap();
-        let before = std::fs::read(&path).unwrap();
 
         let tagger = Tagger::new();
         let policies = crate::job::WritePolicies {
@@ -4511,24 +4704,26 @@ mod tests {
             subtitle: crate::job::SubtitlePolicy::Preserve,
             ..all_write_policies()
         };
-        let err = tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap_err();
-        assert!(matches!(err, TaggingError::PreserveUnresolvable { field: "subtitle", .. }));
-        assert_eq!(std::fs::read(&path).unwrap(), before, "refusal must not mutate the file");
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(tag.album(), Some("New Title"));
+        assert_eq!(tagger.take_degradations().len(), 1);
     }
 
     #[test]
-    fn policy_title_write_refuses_unpaired_terminal_close_after_series_prefix() {
+    fn policy_title_write_degrades_unpaired_terminal_close_after_series_prefix() {
         // A terminal `)` whose only `(` sits inside the series bracket is a
         // cross-prefix unmatched close, not a decoration: the prefix-only
         // candidate is a fragment and must not authorize the rewrite, so the
-        // pair refuses before mutation.
+        // pair degrades instead.
         let temp_dir = TempDir::new().unwrap();
         let path = create_minimal_m4b(&temp_dir);
         let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
         tag.set_title("Different Book) - A Field Guide");
         tag.set_album("[The Series (Vol. 2] - Different Book)");
         tag.write_to_path(&path).unwrap();
-        let before = std::fs::read(&path).unwrap();
 
         let tagger = Tagger::new();
         let policies = crate::job::WritePolicies {
@@ -4536,9 +4731,12 @@ mod tests {
             subtitle: crate::job::SubtitlePolicy::Preserve,
             ..all_write_policies()
         };
-        let err = tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap_err();
-        assert!(matches!(err, TaggingError::PreserveUnresolvable { field: "subtitle", .. }));
-        assert_eq!(std::fs::read(&path).unwrap(), before, "refusal must not mutate the file");
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(tag.album(), Some("New Title"));
+        assert_eq!(tagger.take_degradations().len(), 1);
     }
 
     #[test]
@@ -4603,17 +4801,17 @@ mod tests {
     }
 
     #[test]
-    fn policy_title_write_refuses_ambiguous_title_album_pair() {
+    fn policy_title_write_degrades_ambiguous_title_album_pair() {
         // Neither an exact match nor a recognized decoration: the pair cannot
-        // establish a subtitle, so a title write must still refuse before
-        // mutation rather than drop whatever the file carries.
+        // establish a subtitle. The written title is the pair's authority, so
+        // the unrecoverable component degrades with a warning instead of
+        // refusing the whole run.
         let temp_dir = TempDir::new().unwrap();
         let path = create_minimal_m4b(&temp_dir);
         let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
         tag.set_title("Completely Different Name");
         tag.set_album("Base Title");
         tag.write_to_path(&path).unwrap();
-        let before = std::fs::read(&path).unwrap();
 
         let tagger = Tagger::new();
         let policies = crate::job::WritePolicies {
@@ -4621,9 +4819,232 @@ mod tests {
             subtitle: crate::job::SubtitlePolicy::Preserve,
             ..all_write_policies()
         };
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(tag.album(), Some("New Title"));
+        let warnings = tagger.take_degradations();
+        assert_eq!(warnings.len(), 1, "the degradation must be reported");
+        assert!(warnings[0].contains("Preserved subtitle"), "{:?}", warnings[0]);
+    }
+
+    #[test]
+    fn policy_publisher_write_sets_clear_removes_preserve_keeps() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let tagger = Tagger::new();
+
+        // `write` creates `©pub` from the effective metadata.
+        let mut meta_with_pub = meta();
+        meta_with_pub.publisher = Some("Royal Guard Publishing".to_string());
+        let write_policies = crate::job::WritePolicies {
+            publisher: crate::job::FieldPolicy::Write,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta_with_pub, &write_policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.publisher(), Some("Royal Guard Publishing"));
+
+        // `clear` removes it even though a previous write installed it.
+        let clear_policies = crate::job::WritePolicies {
+            publisher: crate::job::FieldPolicy::Clear,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta_with_pub, &clear_policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.publisher(), None);
+
+        // `preserve` leaves a previously installed publisher untouched.
+        tagger.write_metadata_with_policies(&path, &meta_with_pub, &write_policies).unwrap();
+        let preserve_policies = crate::job::WritePolicies {
+            publisher: crate::job::FieldPolicy::Preserve,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta_with_pub, &preserve_policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.publisher(), Some("Royal Guard Publishing"));
+
+        // A publisher-only write is a real write: the all-preserve early
+        // return must not skip it.
+        let publisher_only = crate::job::WritePolicies {
+            publisher: crate::job::FieldPolicy::Write,
+            ..crate::job::WritePolicies {
+                title: crate::job::TitlePolicy::Preserve,
+                subtitle: crate::job::SubtitlePolicy::Preserve,
+                authors: crate::job::FieldPolicy::Preserve,
+                narrators: crate::job::FieldPolicy::Preserve,
+                series: crate::job::FieldPolicy::Preserve,
+                description: crate::job::FieldPolicy::Preserve,
+                genres: crate::job::FieldPolicy::Preserve,
+                year: crate::job::FieldPolicy::Preserve,
+                publisher: crate::job::FieldPolicy::Preserve,
+            }
+        };
+        assert!(
+            !Tagger::all_preserve_public_ext(
+                &publisher_only,
+                crate::job::ExtraAtomsPolicy::Preserve
+            ),
+            "a publisher-only write must not take the all-preserve early return"
+        );
+        tagger.write_metadata_with_policies(&path, &meta_with_pub, &publisher_only).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.publisher(), Some("Royal Guard Publishing"));
+    }
+
+    #[test]
+    fn policy_publisher_write_without_value_fails() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let tagger = Tagger::new();
+        let before = std::fs::read(&path).unwrap();
+        let policies = crate::job::WritePolicies {
+            publisher: crate::job::FieldPolicy::Write,
+            ..all_write_policies()
+        };
         let err = tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap_err();
-        assert!(matches!(err, TaggingError::PreserveUnresolvable { field: "subtitle", .. }));
-        assert_eq!(std::fs::read(&path).unwrap(), before, "refusal must not mutate the file");
+        assert!(matches!(err, TaggingError::WriteWithoutValue { field: "publisher" }));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "a failed write must not mutate");
+    }
+
+    #[test]
+    fn extra_atoms_clear_removes_unowned_and_keeps_freeform_stamps() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        // Owned atoms and the extra-atom set, all present before the clear.
+        tag.set_title("New Title");
+        tag.set_album("New Title");
+        tag.set_publisher("Royal Guard Publishing");
+        // The genres atom belongs to the genres policy, not the extra clear.
+        // `set_genre` replaces any standard genre with `©gen`, so seed a
+        // separate standard genre entry to exercise its removal.
+        tag.set_genre("New Genre");
+        tag.set_data(mp4ameta::ident::STANDARD_GENRE, mp4ameta::Data::Reserved(vec![0, 9]));
+        tag.set_encoder("some-encoder");
+        tag.set_lyrics("la la la");
+        tag.set_label("some-label");
+        tag.set_copyright("©2023 Someone");
+        tag.set_work("some-work");
+        tag.set_movement("some-movement");
+        tag.set_isrc("some-isrc");
+        tag.set_keyword("some-keyword");
+        tag.set_lyricist("some-lyricist");
+        tag.set_category("some-category");
+        tag.set_description("some-desc");
+        tag.set_standard_genre(9);
+        tag.set_bpm(120);
+        tag.set_tv_show_name("some-show");
+        tag.set_data(mp4ameta::ident::TRACK_NUMBER, mp4ameta::Data::Reserved(vec![1, 0]));
+        tag.set_data(mp4ameta::ident::DISC_NUMBER, mp4ameta::Data::Reserved(vec![1, 0]));
+        tag.set_data(mp4ameta::ident::MEDIA_TYPE, mp4ameta::Data::Utf8("Books".to_string()));
+        tag.set_data(mp4ameta::ident::ADVISORY_RATING, mp4ameta::Data::Utf8("clean".to_string()));
+        // A freeform processing stamp: engine-written, never touched by clear.
+        let ident = mp4ameta::FreeformIdent::new_static("org.m4b-merge", "M4B_MERGE_PROCESSOR");
+        tag.set_data(ident, mp4ameta::Data::Utf8("Bragi".to_string()));
+        tag.write_to_path(&path).unwrap();
+
+        let tagger = Tagger::new();
+        let all_preserve = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Preserve,
+            subtitle: crate::job::SubtitlePolicy::Preserve,
+            authors: crate::job::FieldPolicy::Preserve,
+            narrators: crate::job::FieldPolicy::Preserve,
+            series: crate::job::FieldPolicy::Preserve,
+            description: crate::job::FieldPolicy::Preserve,
+            genres: crate::job::FieldPolicy::Preserve,
+            year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
+        };
+        tagger
+            .write_metadata_with_policies_file_ext(
+                &mut std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap(),
+                &path,
+                &meta(),
+                &all_preserve,
+                crate::job::ExtraAtomsPolicy::Clear,
+            )
+            .unwrap();
+
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        // The owned set survives: title, publisher, and genres (the genres
+        // atom belongs to the genres policy, not the extra-atom clear).
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(tag.album(), Some("New Title"));
+        assert_eq!(tag.publisher(), Some("Royal Guard Publishing"));
+        assert_eq!(tag.genre(), Some("New Genre"));
+        // Every extra atom is removed.
+        assert_eq!(tag.encoder(), None);
+        assert_eq!(tag.lyrics(), None);
+        assert_eq!(tag.label(), None);
+        assert_eq!(tag.copyright(), None);
+        assert_eq!(tag.work(), None);
+        assert_eq!(tag.movement(), None);
+        assert_eq!(tag.isrc(), None);
+        assert_eq!(tag.keyword(), None);
+        assert_eq!(tag.lyricist(), None);
+        assert_eq!(tag.category(), None);
+        assert_eq!(tag.description(), None);
+        assert_eq!(tag.bpm(), None);
+        assert_eq!(tag.tv_show_name(), None);
+        // The standard genre atom (`gnre`) is unowned, so the clear removes it.
+        assert!(tag.data_of(&mp4ameta::ident::STANDARD_GENRE).next().is_none());
+        assert!(tag.data_of(&mp4ameta::ident::TRACK_NUMBER).next().is_none());
+        assert!(tag.data_of(&mp4ameta::ident::DISC_NUMBER).next().is_none());
+        assert!(tag.data_of(&mp4ameta::ident::MEDIA_TYPE).next().is_none());
+        assert!(tag.data_of(&mp4ameta::ident::ADVISORY_RATING).next().is_none());
+        // The freeform processing stamp is untouched.
+        assert_eq!(tag.strings_of(&ident).next().map(|s| s.to_string()), Some("Bragi".to_string()));
+    }
+
+    #[test]
+    fn extra_atoms_clear_reports_metadata_applied_when_scalars_preserve() {
+        let all_preserve = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Preserve,
+            subtitle: crate::job::SubtitlePolicy::Preserve,
+            authors: crate::job::FieldPolicy::Preserve,
+            narrators: crate::job::FieldPolicy::Preserve,
+            series: crate::job::FieldPolicy::Preserve,
+            description: crate::job::FieldPolicy::Preserve,
+            genres: crate::job::FieldPolicy::Preserve,
+            year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
+        };
+        assert!(Tagger::all_preserve_public_ext(
+            &all_preserve,
+            crate::job::ExtraAtomsPolicy::Preserve
+        ));
+        assert!(
+            !Tagger::all_preserve_public_ext(&all_preserve, crate::job::ExtraAtomsPolicy::Clear),
+            "an extra_atoms clear is a real write even when every scalar preserves"
+        );
+    }
+
+    #[test]
+    fn extra_atoms_preserve_leaves_file_byte_identical() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        tag.set_encoder("some-encoder");
+        tag.set_lyrics("la la la");
+        tag.write_to_path(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let tagger = Tagger::new();
+        let all_preserve = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Preserve,
+            subtitle: crate::job::SubtitlePolicy::Preserve,
+            authors: crate::job::FieldPolicy::Preserve,
+            narrators: crate::job::FieldPolicy::Preserve,
+            series: crate::job::FieldPolicy::Preserve,
+            description: crate::job::FieldPolicy::Preserve,
+            genres: crate::job::FieldPolicy::Preserve,
+            year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
+        };
+        tagger.write_metadata_with_policies(&path, &meta(), &all_preserve).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before, "preserve must be byte-identical");
     }
 
     #[test]
@@ -4757,6 +5178,7 @@ mod tests {
             description: crate::job::FieldPolicy::Preserve,
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -4787,6 +5209,7 @@ mod tests {
             description: crate::job::FieldPolicy::Preserve,
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -4812,6 +5235,7 @@ mod tests {
             description: crate::job::FieldPolicy::Preserve,
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
+            publisher: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta_no_sub, &policies).unwrap();
 

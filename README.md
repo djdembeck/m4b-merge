@@ -203,12 +203,19 @@ Field semantics:
   decoration and still refuses. A preserved subtitle
   paired with a written title is absent when the existing atoms carry none
   (the decorated base equals `©nam`, or the album has no `©nam`); the written
-  title becomes both `©nam` and `©alb`. A pair that stays ambiguous fails
-  before mutation instead of dropping tag data.
-- `authors`, `narrators`, `series`, `description`, `genres`, `year` —
-  `preserve` (default), `write`, or `clear`. A `write` requires the effective
-  value to be non-blank, and fails the job if it is not. `preserve` fields
-  keep the file's existing values even when the effective metadata lacks them.
+  title becomes both `©nam` and `©alb`. A pair that stays ambiguous with a
+  written title degrades: the unrecoverable subtitle is dropped, the group
+  reports the degradation as a warning, and the run succeeds; the pair still
+  refuses when the title is also preserved and no base can be established.
+- `authors`, `narrators`, `series`, `description`, `genres`, `year`,
+  `publisher` — `preserve` (default), `write`, or `clear`. A `write` requires
+  the effective value to be non-blank, and fails the job if it is not.
+  `preserve` fields keep the file's existing values even when the effective
+  metadata lacks them. `publisher` owns `©pub`.
+- `extra_atoms` (optional) — `preserve` (default) or `clear`. `preserve`
+  leaves every atom the engine does not own untouched; `clear` removes them
+  all (encoder, lyrics, label, copyright, and the rest) from the staged file
+  before publication, keeping the freeform processing stamps.
 - `processing_stamp` — optional. Omit it or set it to `null` to keep the
   current behavior. The only accepted non-null value is `"bragibooks_v1"`,
   which `--capabilities` advertises.
@@ -409,6 +416,7 @@ m4b-merge --check-ffmpeg
 | `©cmt`  | Description                                                   |
 | `©wrt`  | All narrators, joined by `, `                                 |
 | `©grp`  | `Series: <name>`, with ` #<position>` appended when a position exists; multiple kept segments joined with ` | ` |
+| `©pub`  | Publisher (removed when no publisher is known) |
 
 A tag with no corresponding metadata is removed, so retagging from a different
 source cannot leave stale values behind. The one exception is `©grp`: the group

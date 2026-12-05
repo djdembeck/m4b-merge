@@ -77,7 +77,7 @@ pub(crate) const ENGINE_STAMP_PROCESSOR: &str = "m4b-merge";
 ///
 /// Load this value with [`Job::load_with_machine_stamp_options`] and pass it
 /// to [`crate::processor::Processor::for_job_with_machine_stamp_options`].
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MachineStampOptions {
     pub(crate) engine_stamp: bool,
     pub(crate) custom_stamps: Vec<CustomStamp>,
@@ -89,7 +89,7 @@ impl MachineStampOptions {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CustomStamp {
     pub(crate) namespace: String,
@@ -267,6 +267,20 @@ pub struct WritePolicies {
     pub description: FieldPolicy,
     pub genres: FieldPolicy,
     pub year: FieldPolicy,
+    pub publisher: FieldPolicy,
+}
+
+/// Extra-atom policy: what the engine does with every mp4ameta-named atom it
+/// does not own. `Preserve` (the default) leaves every such atom untouched;
+/// `Clear` removes them all from the staged file before publication. The
+/// freeform processing stamps (`org.bragibooks.*`, `org.m4b-merge.*`) are
+/// engine-written and stay untouched by `Clear`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExtraAtomsPolicy {
+    #[default]
+    Preserve,
+    Clear,
 }
 
 /// Cover policy. `write_url` (the default) embeds the provider cover URL
@@ -464,6 +478,12 @@ impl WritePolicies {
     pub fn effective_subtitle(&self, metadata: &crate::metadata::BookMetadata) -> Option<String> {
         metadata.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
     }
+
+    /// The value a publisher `write` writes: the effective metadata publisher,
+    /// trimmed. Blank or absent is a diagnosed failure, not a silent preserve.
+    pub fn effective_publisher(&self, metadata: &crate::metadata::BookMetadata) -> Option<String> {
+        metadata.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    }
 }
 
 /// Provider base: an explicit book id with an optional exact release id.
@@ -499,6 +519,11 @@ pub struct SuppliedInput {
     pub genres: Vec<String>,
     #[serde(default)]
     pub year: Option<u32>,
+    /// The publisher the caller captured (e.g. from the matched catalog
+    /// record). Blank or absent means nothing supplied, so a `write` policy
+    /// for it is a diagnosed failure.
+    #[serde(default)]
+    pub publisher: Option<String>,
     /// The id the caller uses to name the book, when it has one. Naming data
     /// for the `{metadata_id}` token only: used as-is, never looked up or
     /// catalog-authenticated. Blank is treated as absent.
@@ -534,6 +559,8 @@ pub struct OverrideFields {
     pub description: Option<String>,
     pub genres: Option<Vec<String>>,
     pub year: Option<u32>,
+    /// Overrides the supplied base's publisher; blank is absent.
+    pub publisher: Option<String>,
     /// Overrides the supplied base's canonical book id; blank is absent.
     /// Ignored in provider mode, where the catalog-resolved id wins.
     pub book_id: Option<String>,
@@ -584,6 +611,10 @@ pub struct Job {
     pub genres: FieldPolicy,
     #[serde(default)]
     pub year: FieldPolicy,
+    #[serde(default)]
+    pub publisher: FieldPolicy,
+    #[serde(default)]
+    pub extra_atoms: ExtraAtomsPolicy,
     #[serde(default)]
     pub cover: CoverPolicy,
     #[serde(default)]
@@ -664,6 +695,25 @@ impl Job {
                 }
             }
         }
+        // Supplied mode: the effective publisher value (base, with an override
+        // winning) is known now, so reject a blank write here, mirroring
+        // title/subtitle. Provider mode's value is only known after the fetch,
+        // so the tagger's pre-mutation check covers it.
+        if self.publisher == FieldPolicy::Write {
+            if let Some(supplied) = &self.input_supplied {
+                let effective = self
+                    .overrides
+                    .as_ref()
+                    .and_then(|o| o.publisher.as_deref())
+                    .filter(|p| !p.trim().is_empty())
+                    .or(supplied.publisher.as_deref());
+                if effective.map(str::trim).unwrap_or_default().is_empty() {
+                    return Err(JobError::Invalid(
+                        "publisher policy 'write' requires a publisher".into(),
+                    ));
+                }
+            }
+        }
         if let CoverPolicy::Write(file) = &self.cover {
             if !file.is_absolute() {
                 return Err(JobError::Invalid(format!(
@@ -739,6 +789,7 @@ impl Job {
         Ok(EffectiveJob {
             metadata: effective,
             policies: self.policies_from(),
+            extra_atoms: self.extra_atoms,
             cover: self.cover.clone(),
             chapters: self.chapters.clone(),
             path_format: self.path_format.clone(),
@@ -757,6 +808,7 @@ impl Job {
             description: self.description,
             genres: self.genres,
             year: self.year,
+            publisher: self.publisher,
         }
     }
 
@@ -861,6 +913,7 @@ impl Job {
             description: supplied.description.clone().unwrap_or_default(),
             genres: supplied.genres.clone(),
             year: supplied.year,
+            publisher: supplied.publisher.clone(),
             cover_url: None,
             chapters: Vec::new(),
         })
@@ -904,6 +957,10 @@ struct MachineJobWire {
     #[serde(default)]
     year: FieldPolicy,
     #[serde(default)]
+    publisher: FieldPolicy,
+    #[serde(default)]
+    extra_atoms: ExtraAtomsPolicy,
+    #[serde(default)]
     cover: CoverPolicy,
     #[serde(default)]
     chapters: ChaptersPolicy,
@@ -934,6 +991,8 @@ impl MachineJobWire {
             description,
             genres,
             year,
+            publisher,
+            extra_atoms,
             cover,
             chapters,
             engine_stamp,
@@ -959,6 +1018,8 @@ impl MachineJobWire {
                 description,
                 genres,
                 year,
+                publisher,
+                extra_atoms,
                 cover,
                 chapters,
             },
@@ -1266,6 +1327,7 @@ impl JobResult {
                 error: o.error.as_ref().map(|error| {
                     redact_machine_error(error, Some(output_root), None, &o.input_files)
                 }),
+                warnings: o.warnings.clone(),
             })
             .collect();
         let status = if run.complete {
@@ -1307,6 +1369,11 @@ pub struct GroupResult {
     /// A diagnosed error when the group failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Diagnosed non-fatal degradations (e.g. a preserved subtitle the
+    /// existing atoms cannot establish being dropped with a written title).
+    /// The group still succeeds.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// A single produced file.
@@ -1377,6 +1444,8 @@ pub struct EffectiveJob {
     pub metadata: BookMetadata,
     /// Per-atom write policies for the scalar metadata fields.
     pub policies: WritePolicies,
+    /// What happens to every mp4ameta-named atom the engine does not own.
+    pub extra_atoms: ExtraAtomsPolicy,
     pub cover: CoverPolicy,
     pub chapters: ChaptersPolicy,
     pub path_format: String,
@@ -1457,6 +1526,10 @@ fn apply_overrides(meta: &mut BookMetadata, overrides: Option<&OverrideFields>, 
     }
     if let Some(year) = overrides.year {
         meta.year = Some(year);
+    }
+    if let Some(publisher) = overrides.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        meta.publisher = Some(publisher.to_string());
     }
     if supplied {
         if let Some(id) = overrides.book_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2273,6 +2346,7 @@ mod tests {
             files_moved: false,
             outcome: if ok { GroupOutcome::Succeeded } else { GroupOutcome::Failed },
             error: (!ok).then(|| err.to_string()),
+            warnings: Vec::new(),
         };
         // Status is driven by the group outcomes, not the results count.
         let result = || crate::processor::ProcessingResult {
@@ -2298,7 +2372,44 @@ mod tests {
         );
         assert!(res.all_succeeded(), "all groups succeeded");
         assert_eq!(res.status, "succeeded");
-        assert_eq!(res.groups.len(), 2);
+
+        // A degraded group's warnings travel through `from_run` into the
+        // machine document, serialized (not skipped), and a clean group
+        // carries none.
+        let degraded = |group: &str, warnings: Vec<String>| GroupOutcomes {
+            group: group.into(),
+            artifacts: Vec::new(),
+            preserved_artifacts: Vec::new(),
+            input_files: Vec::new(),
+            files_moved: false,
+            outcome: GroupOutcome::Succeeded,
+            error: None,
+            warnings,
+        };
+        let res = JobResult::from_run(
+            1,
+            &run(
+                true,
+                1,
+                vec![degraded(
+                    "g1",
+                    vec!["Preserved subtitle dropped; both atoms carry the written title.".into()],
+                )],
+            ),
+            std::path::Path::new("/out"),
+        );
+        assert_eq!(res.groups[0].warnings.len(), 1);
+        let json = serde_json::to_string(&res).unwrap();
+        assert!(json.contains("Preserved subtitle dropped"), "{json}");
+        assert!(json.contains("\"warnings\""), "{json}");
+        // A clean group omits the field entirely (skip_serializing_if).
+        let clean = JobResult::from_run(
+            1,
+            &run(true, 1, vec![degraded("g1", Vec::new())]),
+            std::path::Path::new("/out"),
+        );
+        let json = serde_json::to_string(&clean).unwrap();
+        assert!(!json.contains("\"warnings\""), "{json}");
 
         let res = JobResult::from_run(
             1,
