@@ -74,6 +74,21 @@ pub enum TaggingError {
 /// Result type for tagging operations
 pub type Result<T> = std::result::Result<T, TaggingError>;
 
+/// Internal error classification for structured-job media writes.
+///
+/// `Read` covers failures before the first potentially corrupting
+/// mp4ameta write call. `Write` covers failures returned by those calls;
+/// the destination may already have changed. Public `Tagger` signatures
+/// still return [`TaggingError`], and the processor converts this value
+/// internally to decide whether a stage remains recoverable.
+pub(crate) enum MediaMutationError {
+    Read(TaggingError),
+    Write(TaggingError),
+}
+
+/// Internal result for an in-place mp4ameta media mutation.
+pub(crate) type MediaResult<T> = std::result::Result<T, MediaMutationError>;
+
 /// Behavior when destination file already exists
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverwriteBehavior {
@@ -364,14 +379,11 @@ fn validate_and_sort_chapters(chapters: &mut [crate::metadata::Chapter]) -> Resu
 /// Handles metadata tagging and file operations for audiobooks
 #[derive(Debug)]
 pub struct Tagger {
-    /// Behavior when destination file exists
     overwrite_behavior: OverwriteBehavior,
     /// Non-fatal degradations recorded during the last policy write (e.g. an
-    /// unresolvable preserved subtitle dropped with a written title). The job
-    /// pipeline drains these into the group's outcome after each write; a
-    /// failed write leaves nothing here because validation precedes mutation.
-    /// Interior mutability: the pipeline drains them under `&self`, so the
-    /// log survives a run's borrow of the processor.
+    /// unresolvable preserved subtitle dropped with a written title). The
+    /// processor drains this after each group so the machine result can
+    /// report them without changing the group outcome.
     degradations: std::sync::Mutex<Vec<String>>,
 }
 
@@ -814,9 +826,30 @@ impl Tagger {
         policies: &crate::job::WritePolicies,
         extra_atoms: crate::job::ExtraAtomsPolicy,
     ) -> Result<()> {
+        self.write_metadata_with_policies_file_ext_inner(
+            file,
+            path,
+            metadata,
+            policies,
+            extra_atoms,
+        )
+        .map_err(|error| match error {
+            MediaMutationError::Read(error) | MediaMutationError::Write(error) => error,
+        })
+    }
+
+    /// Internal policy-driven write with mutation-aware error reporting.
+    pub(crate) fn write_metadata_with_policies_file_ext_inner(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        metadata: &BookMetadata,
+        policies: &crate::job::WritePolicies,
+        extra_atoms: crate::job::ExtraAtomsPolicy,
+    ) -> MediaResult<()> {
         // Validate every explicit `write` before mutating anything: a write
         // without a valid available value is an error, not a silent preserve.
-        Self::validate_policies(metadata, policies)?;
+        Self::validate_policies(metadata, policies).map_err(MediaMutationError::Read)?;
 
         // An all-preserve set changes no atom, so do not rewrite the file at
         // all: rewriting would reserialize the whole tag and is not
@@ -828,7 +861,9 @@ impl Tagger {
             return Ok(());
         }
 
-        let mut tag = mp4ameta::Tag::read_from(file).unwrap_or_default();
+        let mut tag = mp4ameta::Tag::read_from(file).map_err(|e| {
+            MediaMutationError::Read(TaggingError::Mp4Meta(format!("Failed to read tag: {e}")))
+        })?;
 
         // Set when the title/subtitle resolution degraded an unresolvable
         // preserved subtitle; recorded only after the tag write succeeds, so
@@ -861,7 +896,8 @@ impl Tagger {
                 &policies.subtitle,
                 policies.effective_title(metadata),
                 policies.effective_subtitle(metadata),
-            )?;
+            )
+            .map_err(MediaMutationError::Read)?;
             subtitle_degraded = degraded;
 
             // A subtitle without a title is the subtitle-only state: `©nam`
@@ -968,8 +1004,11 @@ impl Tagger {
             Self::clear_extra_atoms(&mut tag);
         }
 
-        tag.write_to(file)
-            .map_err(|e| TaggingError::Mp4Meta(format!("Failed to write tags: {}", e)))?;
+        tag.write_to(file).map_err(|e| {
+            MediaMutationError::Write(TaggingError::Mp4Meta(format!(
+                "Failed to write tags; retry from the source: {e}"
+            )))
+        })?;
 
         if subtitle_degraded {
             let warning = "Preserved subtitle could not be established from the existing \
@@ -1022,11 +1061,18 @@ impl Tagger {
         tag.remove_tv_show_name();
         tag.remove_tv_show_name_sort_order();
         // Track/disc number+total (`trkn`/`disk`), media type (`stik`), and
-        // advisory rating (`rtng`) are named atoms no policy owns.
+        // advisory rating (`rtng`) are named atoms no policy owns. The
+        // podcast atoms (`pcst`, `egid`, `purl`) and purchase date (`purd`)
+        // are named atoms too: an audio book carries none of them, but a
+        // podcast-shaped source does, and `clear` must remove them as well.
         tag.remove_data_of(&mp4ameta::ident::TRACK_NUMBER);
         tag.remove_data_of(&mp4ameta::ident::DISC_NUMBER);
         tag.remove_data_of(&mp4ameta::ident::MEDIA_TYPE);
         tag.remove_data_of(&mp4ameta::ident::ADVISORY_RATING);
+        tag.remove_data_of(&mp4ameta::ident::PODCAST);
+        tag.remove_data_of(&mp4ameta::ident::PODCAST_EPISODE_GLOBAL_UNIQUE_ID);
+        tag.remove_data_of(&mp4ameta::ident::PODCAST_URL);
+        tag.remove_data_of(&mp4ameta::ident::PURCHASE_DATE);
     }
 
     /// Write the requested processing stamps to a staged media file.
@@ -1040,14 +1086,16 @@ impl Tagger {
         audio_action: crate::job::AudioAction,
         write_bragibooks_stamp: bool,
         stamp_options: &crate::job::MachineStampOptions,
-    ) -> Result<()> {
+    ) -> MediaResult<()> {
         let read_config = mp4ameta::ReadConfig {
             read_meta_items: true,
             read_image_data: true,
             ..mp4ameta::ReadConfig::NONE
         };
         let mut tag = mp4ameta::Tag::read_with(file, &read_config).map_err(|e| {
-            TaggingError::Mp4Meta(format!("Failed to read tags for processing stamp: {e}"))
+            MediaMutationError::Read(TaggingError::Mp4Meta(format!(
+                "Failed to read tags for processing stamp: {e}"
+            )))
         })?;
 
         let action = match audio_action {
@@ -1096,8 +1144,11 @@ impl Tagger {
 
         let write_config =
             mp4ameta::WriteConfig { write_meta_items: true, ..mp4ameta::WriteConfig::NONE };
-        tag.write_with(file, &write_config)
-            .map_err(|e| TaggingError::Mp4Meta(format!("Failed to write processing stamp: {e}")))?;
+        tag.write_with(file, &write_config).map_err(|e| {
+            MediaMutationError::Write(TaggingError::Mp4Meta(format!(
+                "Failed to write processing stamp; retry from the source: {e}"
+            )))
+        })?;
         if write_bragibooks_stamp {
             info!("Wrote BragiBooks processing stamp to: {}", path.display());
         } else {
@@ -1106,13 +1157,10 @@ impl Tagger {
         Ok(())
     }
 
-    /// True when no policy mutates an atom: an all-preserve set can skip the
-    /// file write entirely, keeping the output byte-identical to the input.
-    /// The job pipeline uses this to report `metadata_applied` truthfully
-    /// (an all-preserve job made no tag write).
     /// The job pipeline's view of the all-preserve early return, with the
-    /// job's extra-atom policy included: an `extra_atoms: clear` job is a
-    /// real write even when every scalar preserves.
+    /// job's extra-atom policy included. An all-preserve set can skip the
+    /// file write and report no metadata write. An `extra_atoms: clear` job
+    /// is a real write even when every scalar preserves.
     pub(crate) fn all_preserve_public_ext(
         policies: &crate::job::WritePolicies,
         extra_atoms: crate::job::ExtraAtomsPolicy,
@@ -1403,15 +1451,26 @@ impl Tagger {
         path: &Path,
         cover_url: &str,
     ) -> Result<()> {
+        self.embed_cover_file_inner(file, path, cover_url).await.map_err(|error| match error {
+            MediaMutationError::Read(error) | MediaMutationError::Write(error) => error,
+        })
+    }
+
+    pub(crate) async fn embed_cover_file_inner(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        cover_url: &str,
+    ) -> MediaResult<()> {
         debug!("Downloading cover from: {}", cover_url);
 
         // Download cover image
-        let image_data = self.download_image(cover_url).await?;
+        let image_data = self.download_image(cover_url).await.map_err(MediaMutationError::Read)?;
 
         debug!("Downloaded cover image ({} bytes)", image_data.len());
 
         // Embed in file
-        self.embed_cover_data_file(file, path, &image_data)
+        self.embed_cover_data_file_inner(file, path, &image_data)
     }
 
     /// Maximum size of a local cover image in bytes (matches the URL limit).
@@ -1472,32 +1531,46 @@ impl Tagger {
         cover_path: &Path,
         asset_root: A,
     ) -> Result<()> {
+        self.embed_cover_local_file_inner(file, path, cover_path, asset_root).map_err(|error| {
+            match error {
+                MediaMutationError::Read(error) | MediaMutationError::Write(error) => error,
+            }
+        })
+    }
+
+    pub(crate) fn embed_cover_local_file_inner<A: AsRef<Path>>(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        cover_path: &Path,
+        asset_root: A,
+    ) -> MediaResult<()> {
         if !cover_path.is_absolute() {
-            return Err(TaggingError::CoverDownload(format!(
+            return Err(MediaMutationError::Read(TaggingError::CoverDownload(format!(
                 "Local cover path must be absolute, got {}",
                 cover_path.display()
-            )));
+            ))));
         }
         // A pathname with an interior NUL cannot be passed to any
         // path-resolving syscall: `openat2` and `openat` both stop at the
         // first NUL, so they would open a different entry than the caller
         // named. Refuse before either resolver runs.
         if cover_path.as_os_str().to_string_lossy().contains('\0') {
-            return Err(TaggingError::CoverDownload(format!(
+            return Err(MediaMutationError::Read(TaggingError::CoverDownload(format!(
                 "Local cover path contains a NUL byte: {:?}",
                 cover_path
-            )));
+            ))));
         }
         // The asset root must itself be canonicalizable so the
         // root-relative open is well-defined; a missing root is a job
         // configuration error, not a cover content error.
         let configured_root = asset_root.as_ref();
         let canonical_root = configured_root.canonicalize().map_err(|e| {
-            TaggingError::CoverDownload(format!(
+            MediaMutationError::Read(TaggingError::CoverDownload(format!(
                 "Asset root {} is not usable: {}",
                 configured_root.display(),
                 e
-            ))
+            )))
         })?;
         // The cover must stay under the asset root statically as well, so a
         // misspelled absolute path outside the area is refused before the
@@ -1511,31 +1584,34 @@ impl Tagger {
                 .strip_prefix(&canonical_root)
                 .map(|relative| relative.to_path_buf())
                 .map_err(|_| {
-                    TaggingError::CoverPathOutsideAssetRoot(cover_path.display().to_string())
+                    MediaMutationError::Read(TaggingError::CoverPathOutsideAssetRoot(
+                        cover_path.display().to_string(),
+                    ))
                 })?,
         };
-        let cover_file = Self::open_cover_in_root(cover_path, &relative, &canonical_root)?;
+        let cover_file = Self::open_cover_in_root(cover_path, &relative, &canonical_root)
+            .map_err(MediaMutationError::Read)?;
         // Bound the read to limit+1 bytes (a single open-then-bounded-read,
         // not a size-then-read TOCTOU window). If the buffer fills to the
         // limit+1 mark, the file is too large: refuse it.
         let mut data = Vec::with_capacity(Self::LOCAL_COVER_MAX_BYTES as usize + 1);
         let n = cover_file.take(Self::LOCAL_COVER_MAX_BYTES + 1).read_to_end(&mut data).map_err(
             |e| {
-                TaggingError::CoverDownload(format!(
+                MediaMutationError::Read(TaggingError::CoverDownload(format!(
                     "Failed to read local cover {}: {}",
                     cover_path.display(),
                     e
-                ))
+                )))
             },
         )?;
         if (n as u64) > Self::LOCAL_COVER_MAX_BYTES {
-            return Err(TaggingError::CoverDownload(format!(
+            return Err(MediaMutationError::Read(TaggingError::CoverDownload(format!(
                 "Local cover file {} exceeds the {} byte limit",
                 cover_path.display(),
                 Self::LOCAL_COVER_MAX_BYTES
-            )));
+            ))));
         }
-        self.embed_cover_data_file(file, path, &data)
+        self.embed_cover_data_file_inner(file, path, &data)
     }
 
     /// Directory-open flags for the per-component cover-root walk.
@@ -2257,13 +2333,27 @@ impl Tagger {
     /// `clear_cover` bound to an open file descriptor (see
     /// `write_metadata_with_policies_file` for why job execution uses it).
     pub fn clear_cover_file(&self, file: &mut std::fs::File, path: &Path) -> Result<()> {
-        let mut tag = mp4ameta::Tag::read_from(file)
-            .map_err(|e| TaggingError::Mp4Meta(format!("Failed to read tag: {}", e)))?;
+        self.clear_cover_file_inner(file, path).map_err(|error| match error {
+            MediaMutationError::Read(error) | MediaMutationError::Write(error) => error,
+        })
+    }
+
+    pub(crate) fn clear_cover_file_inner(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+    ) -> MediaResult<()> {
+        let mut tag = mp4ameta::Tag::read_from(file).map_err(|e| {
+            MediaMutationError::Read(TaggingError::Mp4Meta(format!("Failed to read tag: {e}")))
+        })?;
 
         tag.remove_artworks();
 
-        tag.write_to(file)
-            .map_err(|e| TaggingError::Mp4Meta(format!("Failed to write tags: {}", e)))?;
+        tag.write_to(file).map_err(|e| {
+            MediaMutationError::Write(TaggingError::Mp4Meta(format!(
+                "Failed to write tags; retry from the source: {e}"
+            )))
+        })?;
 
         info!("Cleared existing cover from: {}", path.display());
         Ok(())
@@ -2282,14 +2372,28 @@ impl Tagger {
     /// `clear_chapters` bound to an open file descriptor (see
     /// `write_metadata_with_policies_file` for why job execution uses it).
     pub fn clear_chapters_file(&self, file: &mut std::fs::File, path: &Path) -> Result<()> {
-        let mut tag = mp4ameta::Tag::read_from(file)
-            .map_err(|e| TaggingError::Mp4Meta(format!("Failed to read tag: {}", e)))?;
+        self.clear_chapters_file_inner(file, path).map_err(|error| match error {
+            MediaMutationError::Read(error) | MediaMutationError::Write(error) => error,
+        })
+    }
+
+    pub(crate) fn clear_chapters_file_inner(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+    ) -> MediaResult<()> {
+        let mut tag = mp4ameta::Tag::read_from(file).map_err(|e| {
+            MediaMutationError::Read(TaggingError::Mp4Meta(format!("Failed to read tag: {e}")))
+        })?;
 
         tag.chapter_list_mut().clear();
         tag.chapter_track_mut().clear();
 
-        tag.write_to(file)
-            .map_err(|e| TaggingError::Mp4Meta(format!("Failed to write chapters: {}", e)))?;
+        tag.write_to(file).map_err(|e| {
+            MediaMutationError::Write(TaggingError::Mp4Meta(format!(
+                "Failed to write chapters; retry from the source: {e}"
+            )))
+        })?;
 
         info!("Cleared existing chapters from: {}", path.display());
         Ok(())
@@ -2311,10 +2415,21 @@ impl Tagger {
         path: &Path,
         image_data: &[u8],
     ) -> Result<()> {
+        self.embed_cover_data_file_inner(file, path, image_data).map_err(|error| match error {
+            MediaMutationError::Read(error) | MediaMutationError::Write(error) => error,
+        })
+    }
+
+    pub(crate) fn embed_cover_data_file_inner(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        image_data: &[u8],
+    ) -> MediaResult<()> {
         debug!("Embedding cover art into: {}", path.display());
 
         // Detect image format
-        let format = detect_image_format(image_data)?;
+        let format = detect_image_format(image_data).map_err(MediaMutationError::Read)?;
 
         // `covr` atoms only carry JPEG/PNG/BMP; transcode anything else before
         // embedding instead of dropping the cover.
@@ -2323,19 +2438,27 @@ impl Tagger {
             ImageFormat::Png => (mp4ameta::ImgFmt::Png, image_data.to_vec()),
             ImageFormat::Webp | ImageFormat::Gif => {
                 debug!("Converting {format:?} cover to JPEG before embedding");
-                (mp4ameta::ImgFmt::Jpeg, convert_cover_to_jpeg(image_data)?)
+                (
+                    mp4ameta::ImgFmt::Jpeg,
+                    convert_cover_to_jpeg(image_data).map_err(MediaMutationError::Read)?,
+                )
             }
         };
 
         // Read existing tag or create new one
-        let mut tag = mp4ameta::Tag::read_from(file).unwrap_or_default();
+        let mut tag = mp4ameta::Tag::read_from(file).map_err(|e| {
+            MediaMutationError::Read(TaggingError::Mp4Meta(format!("Failed to read tag: {e}")))
+        })?;
 
         let artwork = mp4ameta::Img::new(img_fmt, data);
         tag.set_artwork(artwork);
 
         // Write the tag back to file
-        tag.write_to(file)
-            .map_err(|e| TaggingError::Mp4Meta(format!("Failed to embed cover: {}", e)))?;
+        tag.write_to(file).map_err(|e| {
+            MediaMutationError::Write(TaggingError::Mp4Meta(format!(
+                "Failed to embed cover; retry from the source: {e}"
+            )))
+        })?;
 
         info!("Successfully embedded cover art in: {}", path.display());
         Ok(())
@@ -2383,6 +2506,17 @@ impl Tagger {
         path: &Path,
         chapters: &[crate::metadata::Chapter],
     ) -> Result<()> {
+        self.embed_chapters_file_inner(file, path, chapters).map_err(|error| match error {
+            MediaMutationError::Read(error) | MediaMutationError::Write(error) => error,
+        })
+    }
+
+    pub(crate) fn embed_chapters_file_inner(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        chapters: &[crate::metadata::Chapter],
+    ) -> MediaResult<()> {
         // Skip if empty (with debug log)
         if chapters.is_empty() {
             debug!("No chapters to embed, skipping");
@@ -2391,7 +2525,7 @@ impl Tagger {
 
         // Validate and sort chapters by start time
         let mut chapters_vec = chapters.to_vec();
-        validate_and_sort_chapters(&mut chapters_vec)?;
+        validate_and_sort_chapters(&mut chapters_vec).map_err(MediaMutationError::Read)?;
 
         if chapters_vec.len() > CHAPTER_LIST_MAX_CHAPTERS {
             warn!(
@@ -2405,8 +2539,9 @@ impl Tagger {
         info!("Embedding {} chapters into: {}", chapters_vec.len(), path.display());
 
         // Read existing tag
-        let mut tag = mp4ameta::Tag::read_from(file)
-            .map_err(|e| TaggingError::Mp4Meta(format!("Failed to read tag: {}", e)))?;
+        let mut tag = mp4ameta::Tag::read_from(file).map_err(|e| {
+            MediaMutationError::Read(TaggingError::Mp4Meta(format!("Failed to read tag: {e}")))
+        })?;
 
         // Reject chapters at or beyond the file duration before writing. mp4ameta
         // stores start times verbatim, so such a chapter becomes an unplayable
@@ -2415,12 +2550,12 @@ impl Tagger {
         if let Some((count, details)) =
             describe_out_of_range_chapters(&chapters_vec, tag.info.duration)
         {
-            return Err(TaggingError::ChaptersOutOfRange {
+            return Err(MediaMutationError::Read(TaggingError::ChaptersOutOfRange {
                 path: path.to_path_buf(),
                 count,
                 playlength: format_duration(tag.info.duration),
                 details,
-            });
+            }));
         }
 
         // Clear existing chapters in both representations
@@ -2435,8 +2570,11 @@ impl Tagger {
         tag.chapter_track_mut().extend(mp4_chapters);
 
         // Write back to file
-        tag.write_to(file)
-            .map_err(|e| TaggingError::Mp4Meta(format!("Failed to write chapters: {}", e)))?;
+        tag.write_to(file).map_err(|e| {
+            MediaMutationError::Write(TaggingError::Mp4Meta(format!(
+                "Failed to write chapters; retry from the source: {e}"
+            )))
+        })?;
 
         info!("Successfully embedded {} chapters", chapters_vec.len());
         Ok(())
@@ -2916,6 +3054,9 @@ fn is_cross_device_error(err: &std::io::Error) -> bool {
     // Windows: errno 17 is ERROR_NOT_SAME_DEVICE
     err.raw_os_error() == Some(18) || (cfg!(windows) && err.raw_os_error() == Some(17))
 }
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::with_openat2_errno;
 
 #[cfg(test)]
 mod tests {
@@ -4940,6 +5081,17 @@ mod tests {
         tag.set_data(mp4ameta::ident::DISC_NUMBER, mp4ameta::Data::Reserved(vec![1, 0]));
         tag.set_data(mp4ameta::ident::MEDIA_TYPE, mp4ameta::Data::Utf8("Books".to_string()));
         tag.set_data(mp4ameta::ident::ADVISORY_RATING, mp4ameta::Data::Utf8("clean".to_string()));
+        // Podcast-shaped sources carry these; a clear job removes them too.
+        tag.set_data(mp4ameta::ident::PODCAST, mp4ameta::Data::Utf8("Some Podcast".to_string()));
+        tag.set_data(
+            mp4ameta::ident::PODCAST_EPISODE_GLOBAL_UNIQUE_ID,
+            mp4ameta::Data::Utf8("episode-guid".to_string()),
+        );
+        tag.set_data(
+            mp4ameta::ident::PODCAST_URL,
+            mp4ameta::Data::Utf8("https://example.com/podcast".to_string()),
+        );
+        tag.set_data(mp4ameta::ident::PURCHASE_DATE, mp4ameta::Data::Reserved(vec![0, 0]));
         // A freeform processing stamp: engine-written, never touched by clear.
         let ident = mp4ameta::FreeformIdent::new_static("org.m4b-merge", "M4B_MERGE_PROCESSOR");
         tag.set_data(ident, mp4ameta::Data::Utf8("Bragi".to_string()));
@@ -4994,6 +5146,10 @@ mod tests {
         assert!(tag.data_of(&mp4ameta::ident::DISC_NUMBER).next().is_none());
         assert!(tag.data_of(&mp4ameta::ident::MEDIA_TYPE).next().is_none());
         assert!(tag.data_of(&mp4ameta::ident::ADVISORY_RATING).next().is_none());
+        assert!(tag.data_of(&mp4ameta::ident::PODCAST).next().is_none());
+        assert!(tag.data_of(&mp4ameta::ident::PODCAST_EPISODE_GLOBAL_UNIQUE_ID).next().is_none());
+        assert!(tag.data_of(&mp4ameta::ident::PODCAST_URL).next().is_none());
+        assert!(tag.data_of(&mp4ameta::ident::PURCHASE_DATE).next().is_none());
         // The freeform processing stamp is untouched.
         assert_eq!(tag.strings_of(&ident).next().map(|s| s.to_string()), Some("Bragi".to_string()));
     }
@@ -5019,6 +5175,67 @@ mod tests {
             !Tagger::all_preserve_public_ext(&all_preserve, crate::job::ExtraAtomsPolicy::Clear),
             "an extra_atoms clear is a real write even when every scalar preserves"
         );
+    }
+
+    #[test]
+    fn media_write_errors_distinguish_read_from_potentially_corrupting_write() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let tagger = Tagger::new();
+        let metadata = meta();
+        let policies = all_write_policies();
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+
+        // Append a truncated free atom after the valid container. Reads and
+        // validation succeed; mp4ameta's in-place write then fails.
+        use std::io::Write;
+        let mut input = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        input.write_all(&67_108_864_u32.to_be_bytes()).unwrap();
+        input.write_all(b"free").unwrap();
+        input.write_all(&[0; 16]).unwrap();
+        drop(input);
+
+        let err = tagger
+            .write_metadata_with_policies_file_ext_inner(
+                &mut file,
+                &path,
+                &metadata,
+                &policies,
+                crate::job::ExtraAtomsPolicy::Preserve,
+            )
+            .unwrap_err();
+        assert!(matches!(err, MediaMutationError::Write(TaggingError::Mp4Meta(_))));
+
+        let mut invalid = metadata;
+        invalid.title = "   ".to_string();
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let err = tagger
+            .write_metadata_with_policies_file_ext_inner(
+                &mut file,
+                &path,
+                &invalid,
+                &policies,
+                crate::job::ExtraAtomsPolicy::Preserve,
+            )
+            .unwrap_err();
+        assert!(matches!(err, MediaMutationError::Read(TaggingError::WriteWithoutValue { .. })));
+    }
+
+    #[test]
+    fn chapter_validation_failure_is_not_a_potentially_corrupting_write() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let tagger = Tagger::new();
+        let before = std::fs::read(&path).unwrap();
+        let chapters = vec![
+            Chapter::new("Intro", Duration::ZERO, Duration::from_secs(5)),
+            Chapter::new("Intro", Duration::ZERO, Duration::from_secs(5)),
+        ];
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+
+        let err = tagger.embed_chapters_file_inner(&mut file, &path, &chapters).unwrap_err();
+        assert!(matches!(err, MediaMutationError::Read(TaggingError::DuplicateChapterTimes)));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]
@@ -5511,7 +5728,7 @@ mod tests {
     /// syscall (`EPERM`) behaves. The filter is thread-local and the thread
     /// exits with the closure, so it cannot leak into other tests.
     #[cfg(target_os = "linux")]
-    fn with_openat2_errno<T, F>(errno: i32, f: F) -> T
+    pub(crate) fn with_openat2_errno<T, F>(errno: i32, f: F) -> T
     where
         T: Send,
         F: FnOnce() -> T + Send,

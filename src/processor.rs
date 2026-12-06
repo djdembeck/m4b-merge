@@ -181,13 +181,30 @@ pub struct ProcessingResult {
     pub processing_stamp: Option<crate::job::ProcessingStampResult>,
 }
 
-/// Keeps a stamped publication inode alive until the run's final progress
-/// callback has completed and the reported path has been checked again.
+/// The internal publication details returned by a job's no-replace publish.
+#[derive(Debug)]
+struct PublishedJobOutput {
+    root: PathBuf,
+    audio_file: Option<std::fs::File>,
+    #[cfg(unix)]
+    root_dir: Option<DirFd>,
+    #[cfg(unix)]
+    parent_dir: Option<DirFd>,
+}
+
+/// Keeps a stamped publication inode and its original root/parent pinned until
+/// final reporting has validated the same no-symlink path.
 #[derive(Debug)]
 struct PublishedAudioPin {
     output_path: PathBuf,
     relative_path: Option<String>,
     audio_action: crate::job::AudioAction,
+    #[cfg(unix)]
+    publication_root: PathBuf,
+    #[cfg(unix)]
+    root_dir: DirFd,
+    #[cfg(unix)]
+    parent_dir: DirFd,
     _file: std::fs::File,
 }
 
@@ -199,17 +216,36 @@ impl PublishedAudioPin {
 
         #[cfg(unix)]
         {
-            let Ok(expected) = self._file.metadata() else {
+            use std::os::unix::fs::MetadataExt;
+
+            let Some(relative_path) = self.relative_path.as_deref() else {
                 return false;
             };
-            let Ok(actual) = std::fs::symlink_metadata(path) else {
+            let Some(current_root) = open_directory_without_symlinks(&self.publication_root) else {
                 return false;
             };
-            if !expected.file_type().is_file() || !actual.file_type().is_file() {
+            if !same_directory_identity(&current_root, &self.root_dir) {
                 return false;
             }
-            use std::os::unix::fs::MetadataExt;
-            (expected.dev(), expected.ino()) == (actual.dev(), actual.ino())
+            let Some(current_parent) =
+                open_relative_parent(&current_root, std::path::Path::new(relative_path))
+            else {
+                return false;
+            };
+            if !same_directory_identity(&current_parent, &self.parent_dir) {
+                return false;
+            }
+            let Ok(expected_file) = self._file.metadata() else {
+                return false;
+            };
+            if !expected_file.file_type().is_file() {
+                return false;
+            }
+            let Some(identity) = published_file_identity_without_symlinks(path, &self.parent_dir)
+            else {
+                return false;
+            };
+            expected_file.dev() == identity.0 && expected_file.ino() == identity.1
         }
         #[cfg(not(unix))]
         {
@@ -395,6 +431,226 @@ fn pin_parent_in_root(path: &std::path::Path, root: &std::path::Path) -> Option<
         return None;
     }
     Some(dirfd)
+}
+
+/// Directory handles used only for no-symlink attribution walks. Linux and
+/// Android `O_PATH` handles need search permission, not directory read access;
+/// other Unix targets use readable directory handles where supported.
+#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const ATTRIBUTION_DIR_OPEN_FLAGS: libc::c_int =
+    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+#[cfg(unix)]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const ATTRIBUTION_DIR_OPEN_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+/// Open an absolute directory by walking each component without following
+/// symlinks. Used only for optional final attribution checks.
+#[cfg(unix)]
+fn open_directory_without_symlinks(path: &std::path::Path) -> Option<DirFd> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    if !path.is_absolute() {
+        return None;
+    }
+    let slash = CString::new("/").ok()?;
+    // SAFETY: the path is a valid NUL-terminated literal and the descriptor
+    // is wrapped immediately so every early return closes it.
+    let root = unsafe { libc::open(slash.as_ptr(), ATTRIBUTION_DIR_OPEN_FLAGS) };
+    if root < 0 {
+        return None;
+    }
+    let mut current = DirFd(root);
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => {
+                let name = CString::new(name.as_bytes()).ok()?;
+                // SAFETY: `current` is an open directory and `name` is a
+                // single path component. O_NOFOLLOW refuses symlink parents.
+                let next =
+                    unsafe { libc::openat(current.0, name.as_ptr(), ATTRIBUTION_DIR_OPEN_FLAGS) };
+                if next < 0 {
+                    return None;
+                }
+                current = DirFd(next);
+            }
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(current)
+}
+
+/// Re-open a relative file's parent beneath the pinned root without following
+/// any component.
+#[cfg(unix)]
+fn open_relative_parent(root: &DirFd, relative_path: &std::path::Path) -> Option<DirFd> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let components: Vec<_> = relative_path.components().collect();
+    if components.is_empty()
+        || components.iter().any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let dot = CString::new(".").ok()?;
+    // SAFETY: `root` is an open directory and `.` names that directory.
+    let duplicate = unsafe { libc::openat(root.0, dot.as_ptr(), ATTRIBUTION_DIR_OPEN_FLAGS) };
+    if duplicate < 0 {
+        return None;
+    }
+    let mut current = DirFd(duplicate);
+    for component in &components[..components.len() - 1] {
+        let std::path::Component::Normal(name) = component else {
+            return None;
+        };
+        let name = CString::new(name.as_bytes()).ok()?;
+        // SAFETY: `current` is an open directory and `name` is one component.
+        let next = unsafe { libc::openat(current.0, name.as_ptr(), ATTRIBUTION_DIR_OPEN_FLAGS) };
+        if next < 0 {
+            return None;
+        }
+        current = DirFd(next);
+    }
+    Some(current)
+}
+
+#[cfg(target_os = "linux")]
+fn open_absolute_path_with_openat2(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    if !path.is_absolute() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `open_how` is a plain struct and zero initialization is the
+    // kernel-documented form for fields not used by this request.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64;
+    how.mode = 0;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: `name` is NUL-terminated, `how` is fully initialized, and
+    // `AT_FDCWD` with an absolute pathname asks the kernel to resolve the
+    // entire published name in the current namespace.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD as libc::c_long,
+            name.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of::<libc::open_how>() as libc::c_long,
+        ) as libc::c_int
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a non-negative openat2 result is an owned descriptor.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Resolve the currently published pathname without following symlinks and
+/// return its regular-file identity. Linux first uses one `openat2` lookup.
+/// On Linux, `ENOSYS` or `EPERM` selects the compatibility check. Other Unix
+/// targets also use this descriptor walk from `/`, with identity checks before and
+/// after the final no-follow stat. That fallback is not atomic against a
+/// rename completed and reversed between checks.
+#[cfg(unix)]
+fn published_file_identity_without_symlinks(
+    path: &std::path::Path,
+    pinned_parent: &DirFd,
+) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !path.is_absolute() {
+        return None;
+    }
+
+    #[cfg(target_os = "linux")]
+    let openat2_identity = match open_absolute_path_with_openat2(path) {
+        Ok(file) => {
+            let metadata = file.metadata().ok()?;
+            if !metadata.file_type().is_file() {
+                return None;
+            }
+            Some((metadata.dev(), metadata.ino()))
+        }
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => None,
+        Err(_) => return None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let openat2_identity: Option<(u64, u64)> = None;
+
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let parent_path = path.parent()?;
+    let current_parent = open_directory_without_symlinks(parent_path)?;
+    if !same_directory_identity(&current_parent, pinned_parent) {
+        return None;
+    }
+    let file_name = CString::new(path.file_name()?.as_bytes()).ok()?;
+    // SAFETY: `libc::stat` is valid zeroed output storage for `fstatat`.
+    let mut actual = unsafe { std::mem::zeroed() };
+    // SAFETY: `current_parent` is a live directory descriptor and `file_name`
+    // is one validated path component. AT_SYMLINK_NOFOLLOW refuses a link.
+    if unsafe {
+        libc::fstatat(current_parent.0, file_name.as_ptr(), &mut actual, libc::AT_SYMLINK_NOFOLLOW)
+    } != 0
+        || actual.st_mode & libc::S_IFMT != libc::S_IFREG
+        || !same_directory_identity(&current_parent, pinned_parent)
+    {
+        return None;
+    }
+    let identity = Processor::stat_identity(&actual);
+
+    // The parent descriptor is useful for the no-follow stat only while the
+    // absolute pathname still resolves to that same pinned directory. Reopen
+    // it from `/` after the stat so a detached descriptor cannot validate a
+    // file entry that is no longer published at the reported pathname.
+    let current_parent_path = open_directory_without_symlinks(parent_path)?;
+    if !same_directory_identity(&current_parent_path, pinned_parent)
+        || !same_directory_identity(&current_parent, &current_parent_path)
+        || openat2_identity.is_some_and(|opened| opened != identity)
+    {
+        return None;
+    }
+    Some(identity)
+}
+
+#[cfg(unix)]
+fn same_directory_identity(left: &DirFd, right: &DirFd) -> bool {
+    // SAFETY: `libc::stat` is valid zeroed output storage for `fstat`.
+    let mut left_meta = unsafe { std::mem::zeroed() };
+    let mut right_meta = unsafe { std::mem::zeroed() };
+    // SAFETY: both descriptors are live, owned directory handles and the
+    // metadata pointers are valid writable storage.
+    (unsafe { libc::fstat(left.0, &mut left_meta) }) == 0
+        && (unsafe { libc::fstat(right.0, &mut right_meta) }) == 0
+        && left_meta.st_mode & libc::S_IFMT == libc::S_IFDIR
+        && right_meta.st_mode & libc::S_IFMT == libc::S_IFDIR
+        && Processor::stat_identity(&left_meta) == Processor::stat_identity(&right_meta)
+}
+
+/// Convert a structured-job media mutation error into the processor's
+/// recovery contract. A read or validation failure leaves the stage intact,
+/// so the stage remains recoverable. An mp4ameta write failure may already
+/// have changed the stage, so the processor reports it without claiming the
+/// partial file as verified recovery material.
+fn media_mutation_fail(
+    path: &std::path::Path,
+    error: crate::tagging::MediaMutationError,
+) -> ProcessorError {
+    match error {
+        crate::tagging::MediaMutationError::Read(error) => ProcessorError::RetainedStaged {
+            path: path.to_path_buf(),
+            source: Box::new(ProcessorError::Tagging(error)),
+        },
+        crate::tagging::MediaMutationError::Write(error) => ProcessorError::Tagging(error),
+    }
 }
 
 /// Outcome of a pinned removal attempt.
@@ -1314,9 +1570,11 @@ impl Processor {
             crate::merge::MergeMode::Copy => crate::job::AudioAction::StreamCopy,
             crate::merge::MergeMode::Transcode => crate::job::AudioAction::Transcode,
         };
-        let processing_stamp = job
-            .processing_stamp
-            .map(|_| crate::job::ProcessingStampResult::bragibooks_v1(audio_action));
+        let processing_stamp = job.processing_stamp.map(|preset| match preset {
+            crate::job::ProcessingStampPreset::BragibooksV1 => {
+                crate::job::ProcessingStampResult::bragibooks_v1(audio_action)
+            }
+        });
         // Refuse a replaced staging entry even when the merge safely wrote
         // the reserved inode rather than the attacker's symlink target.
         self.verify_output_in_root(&staged_path).map_err(|source| {
@@ -1345,17 +1603,14 @@ impl Processor {
         // failure before any atom is mutated; `preserve` fields keep the
         // file's existing values.
         self.tagger
-            .write_metadata_with_policies_file_ext(
+            .write_metadata_with_policies_file_ext_inner(
                 &mut staged_media,
                 &staged_path,
                 &effective.metadata,
                 &effective.policies,
                 effective.extra_atoms,
             )
-            .map_err(|e| ProcessorError::RetainedStaged {
-                path: staged_path.clone(),
-                source: Box::new(ProcessorError::Tagging(e)),
-            })?;
+            .map_err(|e| media_mutation_fail(&staged_path, e))?;
 
         if processing_stamp.is_some() || self.stamp_options.has_writes() {
             self.tagger
@@ -1366,10 +1621,7 @@ impl Processor {
                     job.processing_stamp.is_some(),
                     &self.stamp_options,
                 )
-                .map_err(|e| ProcessorError::RetainedStaged {
-                    path: staged_path.clone(),
-                    source: Box::new(ProcessorError::Tagging(e)),
-                })?;
+                .map_err(|e| media_mutation_fail(&staged_path, e))?;
         }
 
         // Cover policy across the whole path. Sidecars are staged siblings,
@@ -1385,9 +1637,8 @@ impl Processor {
             file: std::fs::File,
         }
         let mut staged_sidecars: Vec<StagedSidecar> = Vec::new();
-        let tag_fail = |e: TaggingError| ProcessorError::RetainedStaged {
-            path: staged_path.clone(),
-            source: Box::new(ProcessorError::Tagging(e)),
+        let sidecar_fail = |e: TaggingError| {
+            media_mutation_fail(&staged_path, crate::tagging::MediaMutationError::Read(e))
         };
         // Policy-required final sidecar names to remove only after the media
         // publication has won, so a losing job can never delete a winner's
@@ -1406,7 +1657,7 @@ impl Processor {
                     let file = match self.copy_job_sidecar(&source_sidecar, &staged_sidecar) {
                         Ok(file) => file,
                         Err(e) => {
-                            return Err(tag_fail(e));
+                            return Err(sidecar_fail(e));
                         }
                     };
                     staged_sidecars.push(StagedSidecar {
@@ -1419,13 +1670,13 @@ impl Processor {
                 }
             }
             crate::job::CoverPolicy::Write(file) => {
-                if let Err(e) = self.tagger.embed_cover_local_file(
+                if let Err(e) = self.tagger.embed_cover_local_file_inner(
                     &mut staged_media,
                     &staged_path,
                     file,
                     &job.output_root,
                 ) {
-                    return Err(tag_fail(e));
+                    return Err(media_mutation_fail(&staged_path, e));
                 }
             }
             crate::job::CoverPolicy::WriteUrl(explicit) => {
@@ -1435,10 +1686,12 @@ impl Processor {
                 // is downloaded.
                 let url = explicit.clone().or_else(|| effective.metadata.cover_url.clone());
                 if let Some(url) = url {
-                    if let Err(e) =
-                        self.tagger.embed_cover_file(&mut staged_media, &staged_path, &url).await
+                    if let Err(e) = self
+                        .tagger
+                        .embed_cover_file_inner(&mut staged_media, &staged_path, &url)
+                        .await
                     {
-                        return Err(tag_fail(e));
+                        return Err(media_mutation_fail(&staged_path, e));
                     }
                 }
             }
@@ -1446,8 +1699,9 @@ impl Processor {
                 // Remove the copied/merged artwork so the clear promise
                 // holds; the stale sidecar is removed only after the media
                 // publication has claimed the final name.
-                if let Err(e) = self.tagger.clear_cover_file(&mut staged_media, &staged_path) {
-                    return Err(tag_fail(e));
+                if let Err(e) = self.tagger.clear_cover_file_inner(&mut staged_media, &staged_path)
+                {
+                    return Err(media_mutation_fail(&staged_path, e));
                 }
                 remove_after_publish.push(output_path.with_extension("cover.txt"));
             }
@@ -1465,21 +1719,22 @@ impl Processor {
                 // empty list leaves the source's chapters untouched.
                 let clear = explicit.as_ref().is_some_and(Vec::is_empty);
                 if clear {
-                    if let Err(e) = self.tagger.clear_chapters_file(&mut staged_media, &staged_path)
+                    if let Err(e) =
+                        self.tagger.clear_chapters_file_inner(&mut staged_media, &staged_path)
                     {
-                        return Err(tag_fail(e));
+                        return Err(media_mutation_fail(&staged_path, e));
                     }
                     // The stale sidecar is removed only after the media
                     // publication has claimed the final name, so a concurrent
                     // loser job can never delete the winner's sidecar.
                     remove_after_publish.push(output_path.with_extension("chapters.txt"));
                 } else if !write_chapters.is_empty() {
-                    if let Err(e) = self.tagger.embed_chapters_file(
+                    if let Err(e) = self.tagger.embed_chapters_file_inner(
                         &mut staged_media,
                         &staged_path,
                         &write_chapters,
                     ) {
-                        return Err(tag_fail(e));
+                        return Err(media_mutation_fail(&staged_path, e));
                     }
                     let artist = if effective.metadata.authors.is_empty() {
                         None
@@ -1502,8 +1757,9 @@ impl Processor {
                     let file = match sidecar_write {
                         Ok(file) => file,
                         Err(e) => {
-                            // Partial sidecars stay staged; report the media stage.
-                            return Err(tag_fail(e));
+                            // A failed sidecar write leaves the media stage
+                            // intact: report it as a recoverable stage.
+                            return Err(sidecar_fail(e));
                         }
                     };
                     staged_sidecars.push(StagedSidecar {
@@ -1516,8 +1772,10 @@ impl Processor {
                 // any carried sidecar untouched.
             }
             crate::job::ChaptersPolicy::Clear => {
-                if let Err(e) = self.tagger.clear_chapters_file(&mut staged_media, &staged_path) {
-                    return Err(tag_fail(e));
+                if let Err(e) =
+                    self.tagger.clear_chapters_file_inner(&mut staged_media, &staged_path)
+                {
+                    return Err(media_mutation_fail(&staged_path, e));
                 }
                 // A re-run with `clear` must not leave a sidecar that still
                 // advertises chapters at the deterministic output path; the
@@ -1538,7 +1796,7 @@ impl Processor {
                     let file = match self.copy_job_sidecar(&source_sidecar, &staged_sidecar) {
                         Ok(file) => file,
                         Err(e) => {
-                            return Err(tag_fail(e));
+                            return Err(sidecar_fail(e));
                         }
                     };
                     staged_sidecars.push(StagedSidecar {
@@ -1558,20 +1816,30 @@ impl Processor {
         // name. Staged sidecars are exposed at their final names only after
         // the media publication has won, so a job that loses publication
         // never writes, overwrites, or deletes a winner's sidecar.
-        let (publication_root, published_file) = self.publish_job_output(
+        let publication = self.publish_job_output(
             &output_path,
             &staged_path,
             staged_media,
             processing_stamp.is_some() || self.stamp_options.engine_stamp,
         )?;
-        if let Some(file) = published_file {
+        let publication_root = publication.root;
+        #[cfg(unix)]
+        if let (Some(file), Some(root_dir), Some(parent_dir)) =
+            (publication.audio_file, publication.root_dir, publication.parent_dir)
+        {
             *published_audio_pin = Some(PublishedAudioPin {
                 output_path: output_path.clone(),
                 relative_path: None,
                 audio_action,
+                publication_root: publication_root.clone(),
+                root_dir,
+                parent_dir,
                 _file: file,
             });
         }
+        #[cfg(not(unix))]
+        let _ = publication.audio_file;
+        let processing_stamp = processing_stamp.filter(|_| published_audio_pin.is_some());
         // Artifacts published so far: the media first, then each sidecar as
         // its final name wins. Any post-publication failure carries this
         // list, so the machine result reports every file left on disk. The
@@ -1984,7 +2252,7 @@ impl Processor {
         staged_path: &std::path::Path,
         staged_file: std::fs::File,
         retain_audio_pin: bool,
-    ) -> Result<(PathBuf, Option<std::fs::File>)> {
+    ) -> Result<PublishedJobOutput> {
         let job = self.job.as_ref().ok_or_else(|| self.output_root_escape(output_path))?;
         let root =
             std::fs::canonicalize(&job.output_root).unwrap_or_else(|_| job.output_root.clone());
@@ -2001,6 +2269,8 @@ impl Processor {
 
                 let dirfd = pin_parent_in_root(output_path, &root)
                     .ok_or_else(|| self.output_root_escape(output_path))?;
+                let root_dir =
+                    if retain_audio_pin { open_directory_without_symlinks(&root) } else { None };
                 let final_name = output_path
                     .file_name()
                     .and_then(|n| CString::new(n.as_bytes()).ok())
@@ -2156,7 +2426,13 @@ impl Processor {
                 }
                 // Leave the stage for caller-owned staging-tree cleanup (B1):
                 // the engine never unlinks staging pathnames.
-                Ok((root.clone(), published_file))
+                let parent_dir = root_dir.as_ref().map(|_| dirfd);
+                Ok(PublishedJobOutput {
+                    root: root.clone(),
+                    audio_file: published_file,
+                    root_dir,
+                    parent_dir,
+                })
             }
             #[cfg(not(unix))]
             {
@@ -2178,7 +2454,7 @@ impl Processor {
                         ))
                     }
                 })?;
-                Ok((root.clone(), None))
+                Ok(PublishedJobOutput { root: root.clone(), audio_file: None })
             }
         })();
         publish.map_err(|source| {
@@ -3884,11 +4160,115 @@ mod tests {
         // Publication leaves both names linked to the completed media.
         std::fs::remove_file(&output_path).unwrap();
         let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
-        let (_, pinned_file) =
+        let publication =
             processor.publish_job_output(&output_path, &staged, staged_file, false).unwrap();
-        assert!(pinned_file.is_none(), "unstamped publication must not retain a descriptor");
+        assert!(
+            publication.audio_file.is_none(),
+            "unstamped publication must not retain a descriptor"
+        );
         assert_eq!(std::fs::read(&output_path).unwrap(), b"staged audio");
         assert_eq!(std::fs::read(&staged).unwrap(), b"staged audio");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attribution_walks_search_only_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root's DAC override makes read-permission regressions invisible.
+        // Run the check as an ordinary user for a meaningful assertion.
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let search_only = root.join("search-only");
+        let leaf = search_only.join("child");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let output = leaf.join("Book.m4b");
+        std::fs::write(&output, b"published audio").unwrap();
+        let root_dir = open_directory_without_symlinks(&root).unwrap();
+        let pinned_parent = open_directory_without_symlinks(&leaf).unwrap();
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o111)).unwrap();
+        std::fs::set_permissions(&search_only, std::fs::Permissions::from_mode(0o111)).unwrap();
+
+        let absolute_walk = open_directory_without_symlinks(&leaf).is_some();
+        let relative_walk =
+            open_relative_parent(&root_dir, Path::new("search-only/child/Book.m4b")).is_some();
+        let final_lookup = published_file_identity_without_symlinks(&output, &pinned_parent);
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&search_only, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(absolute_walk, "absolute attribution walk needs search, not read, permission");
+        assert!(relative_walk, "root-relative attribution walk needs search, not read, permission");
+        assert!(
+            final_lookup.is_some(),
+            "full-path attribution lookup needs search, not read, permission"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn published_file_identity_accepts_same_file_when_openat2_is_unavailable() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDir::new().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let output = parent.join("Book.m4b");
+        std::fs::write(&output, b"published audio").unwrap();
+        let pinned_parent = open_directory_without_symlinks(&parent).unwrap();
+        let metadata = std::fs::metadata(&output).unwrap();
+        let expected = Some((metadata.dev(), metadata.ino()));
+
+        for errno in [libc::EPERM, libc::ENOSYS] {
+            crate::tagging::with_openat2_errno(errno, || {
+                assert_eq!(
+                    open_absolute_path_with_openat2(&output).unwrap_err().raw_os_error(),
+                    Some(errno)
+                );
+                assert_eq!(
+                    published_file_identity_without_symlinks(&output, &pinned_parent),
+                    expected
+                );
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn final_path_check_rejects_replaced_parent_with_same_file_inode() {
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let output = root.join("A/Pub.m4b");
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        std::fs::write(&output, b"published audio").unwrap();
+        let pinned_parent = open_directory_without_symlinks(output.parent().unwrap()).unwrap();
+        use std::os::unix::fs::MetadataExt;
+
+        let original_metadata = std::fs::metadata(&output).unwrap();
+        let original_identity = (original_metadata.dev(), original_metadata.ino());
+
+        let detached_parent = root.join("A.detached");
+        std::fs::rename(output.parent().unwrap(), &detached_parent).unwrap();
+        std::fs::create_dir(output.parent().unwrap()).unwrap();
+        std::fs::hard_link(detached_parent.join("Pub.m4b"), &output).unwrap();
+        let replacement_metadata = std::fs::metadata(&output).unwrap();
+        assert_eq!(
+            (replacement_metadata.dev(), replacement_metadata.ino()),
+            original_identity,
+            "the replacement path still names the pinned file inode"
+        );
+        let check_identity = || {
+            assert_eq!(
+                published_file_identity_without_symlinks(&output, &pinned_parent),
+                None,
+                "a same-inode path through a different parent must not inherit attribution"
+            );
+        };
+        check_identity();
+        crate::tagging::with_openat2_errno(libc::EPERM, check_identity);
     }
 
     #[cfg(target_os = "linux")]
@@ -3899,17 +4279,22 @@ mod tests {
         std::fs::write(&staged, b"staged audio").unwrap();
         let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
 
-        let (publication_root, pinned_file) =
+        let publication =
             processor.publish_job_output(&output, &staged, staged_file, true).unwrap();
         assert_eq!(
-            publication_root,
+            publication.root,
             std::fs::canonicalize(&processor.job.as_ref().unwrap().output_root).unwrap()
         );
         let pin = PublishedAudioPin {
             output_path: output.clone(),
-            relative_path: None,
+            relative_path: Some("A/Pub.m4b".to_owned()),
             audio_action: crate::job::AudioAction::StreamCopy,
-            _file: pinned_file.expect("stamped native publication retains its descriptor"),
+            publication_root: publication.root,
+            root_dir: publication.root_dir.expect("stamp attribution root pin"),
+            parent_dir: publication.parent_dir.expect("stamp attribution parent pin"),
+            _file: publication
+                .audio_file
+                .expect("stamped native publication retains its descriptor"),
         };
         assert!(pin.matches_path(&output), "the output must name the pinned inode");
         std::fs::remove_file(&staged).unwrap();
@@ -3930,18 +4315,21 @@ mod tests {
         let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
         std::fs::remove_file(&staged).unwrap();
 
-        let (publication_root, pinned_file) =
+        let publication =
             processor.publish_job_output(&output, &staged, staged_file, true).unwrap();
         assert_eq!(
-            publication_root,
+            publication.root,
             std::fs::canonicalize(&processor.job.as_ref().unwrap().output_root).unwrap()
         );
         assert_eq!(std::fs::read(&output).unwrap(), b"staged audio");
         let pin = PublishedAudioPin {
             output_path: output.clone(),
-            relative_path: None,
+            relative_path: Some("A/Pub.m4b".to_owned()),
             audio_action: crate::job::AudioAction::StreamCopy,
-            _file: pinned_file.expect("stamped copy publication retains its descriptor"),
+            publication_root: publication.root,
+            root_dir: publication.root_dir.expect("stamp attribution root pin"),
+            parent_dir: publication.parent_dir.expect("stamp attribution parent pin"),
+            _file: publication.audio_file.expect("stamped copy publication retains its descriptor"),
         };
         assert!(pin.matches_path(&output), "the copied output must name the pinned inode");
 
@@ -4736,13 +5124,17 @@ mod tests {
     #[test]
     fn engine_stamp_requires_reportable_audio_artifact() {
         let temp = tempfile::TempDir::new().unwrap();
-        let output_path = temp.path().join("A/Pub.m4b");
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let output_path = root.join("A/Pub.m4b");
         std::fs::create_dir_all(output_path.parent().unwrap()).unwrap();
         std::fs::write(&output_path, b"published audio").unwrap();
         let mut pin = PublishedAudioPin {
             output_path: output_path.clone(),
             relative_path: Some("A/Pub.m4b".to_owned()),
             audio_action: crate::job::AudioAction::StreamCopy,
+            publication_root: root.clone(),
+            root_dir: open_directory_without_symlinks(&root).unwrap(),
+            parent_dir: pin_parent_in_root(&output_path, &root).unwrap(),
             _file: std::fs::File::open(&output_path).unwrap(),
         };
         let artifact = |relative_path: &str, kind: &'static str, exists| crate::job::Artifact {
@@ -4989,9 +5381,9 @@ mod tests {
         processor.job.as_mut().unwrap().output_root = alias.clone();
         std::fs::write(&staged, b"staged audio").unwrap();
         let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
-        let (publication_root, _) =
+        let publication =
             processor.publish_job_output(&output, &staged, staged_file, false).unwrap();
-        assert_eq!(publication_root, std::fs::canonicalize(&root).unwrap());
+        assert_eq!(publication.root, std::fs::canonicalize(&root).unwrap());
         std::fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(&replacement, &alias).unwrap();
         let result = ProcessingResult {
@@ -5000,7 +5392,7 @@ mod tests {
             metadata_applied: true,
             files_moved: false,
             artifacts: vec![output],
-            publication_root: Some(publication_root),
+            publication_root: Some(publication.root),
             processing_stamp: None,
         };
         let artifacts = processor.artifacts_for_result(&result);

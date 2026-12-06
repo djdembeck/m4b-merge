@@ -167,6 +167,15 @@ Field semantics:
 
 - `inputs` (required, non-empty) — the audio files to merge.
 - `output_root` (required) — the output directory root; created if missing.
+  Use an application-controlled root whose ownership and write permissions
+  reflect what the storage actually enforces. The Linux local cover
+  compatibility walk (used when `openat2` is unavailable or refused, for
+  example on pre-5.6 kernels) fails closed unless the root and every
+  directory it traverses below the root are owned by the effective user or
+  root and are not writable by group or others, judged by the ownership and
+  mode bits the filesystem reports; a tree that another principal can rename
+  is unsupported. The `openat2` path does not apply these ownership and mode
+  checks.
 - `path_format` (optional) — output template inside the root; default
   `{author}/{title}` (see Path Format Variables).
 - `source` (optional) — `{"source": "audiobookdb" | "audnexus",
@@ -258,9 +267,11 @@ capability is `true`.
   "/absolute/path"}` (local file; the path must lie inside the job's
   `output_root`, which is the only asset area the job owns, and must be at
   most 5 MiB — a path that escapes the root, including via a symlink, is
-  rejected before any read), `{"write_url": "https://…"}` (override, under
-  the existing SSRF guards), `preserve` (a single natively-copyable input
-  file only; keeps the source
+  rejected before any read; for the fallback walk, the root and every
+  directory it traverses must be application-controlled and rename-stable,
+  as described under `output_root`), `{"write_url":
+  "https://…"}` (override, under the existing SSRF guards),
+  `preserve` (a single natively-copyable input file only; keeps the source
   M4B's embedded cover without a download), or `clear` (removes the cover).
   A `preserve` cover policy on a multi-file group is rejected; a strict
   preserve promise is only possible with a single natively-copyable input
@@ -326,9 +337,10 @@ every setup and run-level failure of a machine-accepted invocation
 
 Every produced output and sidecar is enumerated; artifact paths are
 **relative to the job's `output_root`** and validated to lie inside it (no
-absolute-path fallback). `input_files` are relative to that root when they
-lie inside it and `[redacted]` otherwise; they are not artifacts. Errors use
-`output_root` in place of the root and redact other absolute filesystem paths.
+absolute-path fallback). `input_files` are relative to that root when they lie inside it and `[redacted]` otherwise; they are
+not artifacts. Errors use `output_root` in place of the root and redact other
+absolute filesystem paths. Each artifact's `exists` value is a snapshot taken
+when the result records it. It does not track later filesystem changes.
 When the job requests a processing stamp, a successfully published audio
 artifact includes `processing_stamp`. Its value is
 `{"processor":"BragiBooks","audio_action":"stream_copy"}` or
