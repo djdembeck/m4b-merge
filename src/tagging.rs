@@ -727,9 +727,9 @@ impl Tagger {
             .split(" | ")
             .map(str::trim)
             .filter(|segment| {
-                !segment.is_empty()
-                    && !(drop_narrators && segment.starts_with("Narrator:"))
-                    && !segment.starts_with("Series:")
+                !(segment.is_empty()
+                    || segment.starts_with("Series:")
+                    || drop_narrators && segment.starts_with("Narrator:"))
             })
             .map(str::to_string)
             .collect()
