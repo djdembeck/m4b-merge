@@ -1060,5 +1060,5 @@ fn test_written_metadata_uses_composer_for_narrators() {
     let tag = mp4ameta::Tag::read_from_path(&m4b_path).expect("read back tags");
     assert_eq!(tag.composer(), Some("Narrator One, Narrator Two"));
     assert_eq!(tag.artist(), Some("Author One"));
-    assert_eq!(tag.grouping(), Some("Series: Series Name #2"));
+    assert_eq!(tag.grouping(), Some("Series Name #2"));
 }
