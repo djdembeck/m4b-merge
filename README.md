@@ -427,16 +427,24 @@ m4b-merge --check-ffmpeg
 | `©day`  | Release year                                                  |
 | `©cmt`  | Description                                                   |
 | `©wrt`  | All narrators, joined by `, `                                 |
-| `©grp`  | `Series: <name>`, with ` #<position>` appended when a position exists; multiple kept segments joined with ` | ` |
+| `©grp`  | `<name>`, with ` #<position>` appended when a position exists; multiple kept segments joined with ` | ` |
 | `©pub`  | Publisher (removed when no publisher is known) |
 
 A tag with no corresponding metadata is removed, so retagging from a different
 source cannot leave stale values behind. The one exception is `©grp`: the group
 is rebuilt only when the metadata carries a narrator or a series name; when it
 carries neither, the existing group is left as is (on a rebuild, legacy
-`Narrator:` and `Series:` segments are dropped, a new series entry is added
-when series metadata is present, and unrelated segments are kept, so a group
-holding only legacy content is cleared entirely).
+`Narrator:` and `Series:` segments are dropped, the series entry this engine
+wrote last is replaced, a new series entry is added when series metadata is
+present, and unrelated segments are kept, so a group holding only legacy
+content is cleared entirely).
+
+The bare series entry cannot be told apart from unrelated grouping text by its
+shape. The engine therefore records the exact entry it wrote in a freeform
+`SERIES_GROUPING` atom under `org.m4b-merge`, and uses that marker to replace
+the entry on a retag instead of appending a second one. Readers ignore the
+marker. Legacy files written with the `Series:` prefix are still recognised
+without it.
 
 When a job file drives processing, only the fields whose policy is `write` or
 `clear` are touched; `preserve` fields keep the file's existing values even
