@@ -685,7 +685,7 @@ impl Tagger {
         // stale data.
         if !metadata.narrators.is_empty() || metadata.series_name.is_some() {
             let series_info = Self::series_info(metadata);
-            let mut segments = Self::preserved_grouping_segments(tag, true, series_info.as_deref());
+            let mut segments = Self::preserved_grouping_segments(tag, true);
 
             if let Some(series_info) = &series_info {
                 segments.push(series_info.clone());
@@ -712,34 +712,64 @@ impl Tagger {
     ///
     /// `©grp` historically held `Narrator: ...` and `Series: ...` entries. The
     /// current series entry is the bare `Name #<position>`, which cannot be
-    /// told apart from unrelated grouping text by its shape. The freeform
-    /// marker atom records the exact entry this tool wrote, and the legacy
-    /// prefix is still recognised. `current_series` additionally drops an
-    /// entry equal to the one about to be written or cleared, so a file whose
-    /// marker was stripped by another tagger still replaces a same-named
-    /// entry.
+    /// told apart from unrelated grouping text by its shape. Ownership comes
+    /// only from the freeform marker atom that records the exact entry this
+    /// tool wrote, plus the legacy `Series:` prefix. An unmarked segment is
+    /// never dropped, even when its text matches the incoming metadata.
     ///
     /// `drop_narrators` is false for a series clear, which must keep legacy
     /// `Narrator:` content it does not own.
-    fn preserved_grouping_segments(
-        tag: &mp4ameta::Tag,
-        drop_narrators: bool,
-        current_series: Option<&str>,
-    ) -> Vec<String> {
+    fn preserved_grouping_segments(tag: &mp4ameta::Tag, drop_narrators: bool) -> Vec<String> {
         let previous_series = Self::series_grouping_marker(tag);
-        tag.grouping()
-            .unwrap_or_default()
+        let grouping = tag.grouping().unwrap_or_default();
+        let grouping = Self::grouping_without_marker_entry(grouping, previous_series.as_deref());
+        grouping
             .split(" | ")
             .map(str::trim)
             .filter(|segment| {
                 !segment.is_empty()
                     && !(drop_narrators && segment.starts_with("Narrator:"))
                     && !segment.starts_with("Series:")
-                    && Some(*segment) != previous_series.as_deref()
-                    && Some(*segment) != current_series
             })
             .map(str::to_string)
             .collect()
+    }
+
+    /// Remove the marker-recorded series entry from the raw grouping value.
+    ///
+    /// The entry is matched before the grouping is split on ` | `, because a
+    /// series name can itself contain that separator and the marker stores
+    /// the entry verbatim. Only an exact entry at a grouping boundary is
+    /// removed; a stale marker never deletes a different segment.
+    fn grouping_without_marker_entry(grouping: &str, marker: Option<&str>) -> String {
+        let Some(marker) = marker.filter(|value| !value.is_empty()) else {
+            return grouping.to_string();
+        };
+        if grouping == marker {
+            return String::new();
+        }
+        if let Some(prefix) = grouping.strip_suffix(marker) {
+            if prefix.is_empty() {
+                return String::new();
+            }
+            if let Some(prefix) = prefix.strip_suffix(" | ") {
+                return prefix.to_string();
+            }
+            // The marker is only a suffix of a longer segment, not an entry.
+        }
+        let middle = format!(" | {marker} | ");
+        if let Some(index) = grouping.find(&middle) {
+            let mut kept = String::with_capacity(grouping.len() - marker.len() - 3);
+            kept.push_str(&grouping[..index]);
+            kept.push_str(" | ");
+            kept.push_str(&grouping[index + middle.len()..]);
+            return kept;
+        }
+        if let Some(rest) = grouping.strip_prefix(marker).and_then(|rest| rest.strip_prefix(" | "))
+        {
+            return rest.to_string();
+        }
+        grouping.to_string()
     }
 
     /// Read the exact `©grp` series entry this tool last wrote.
@@ -1438,8 +1468,7 @@ impl Tagger {
             return;
         }
         if policy == crate::job::FieldPolicy::Clear {
-            let current_series = Self::series_info(metadata);
-            let kept = Self::preserved_grouping_segments(tag, false, current_series.as_deref());
+            let kept = Self::preserved_grouping_segments(tag, false);
             if kept.is_empty() {
                 tag.remove_groupings();
             } else {
@@ -1449,7 +1478,7 @@ impl Tagger {
             return;
         }
         let series_info = Self::series_info(metadata).expect("validated: series write");
-        let mut segments = Self::preserved_grouping_segments(tag, true, Some(&series_info));
+        let mut segments = Self::preserved_grouping_segments(tag, true);
         segments.push(series_info.clone());
         tag.set_grouping(segments.join(" | "));
         Self::set_series_grouping_marker(tag, Some(&series_info));
@@ -1458,7 +1487,8 @@ impl Tagger {
     /// The bare `Name #<position>` series entry written to `©grp`.
     fn series_info(metadata: &BookMetadata) -> Option<String> {
         let name = metadata.series_name.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
-        Some(match &metadata.series_position {
+        let position = metadata.series_position.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        Some(match position {
             Some(pos) => format!("{name} #{pos}"),
             None => name.to_string(),
         })
@@ -5512,6 +5542,72 @@ mod tests {
 
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
         assert_eq!(tag.grouping().unwrap(), "Narrator: X | Custom");
+    }
+
+    #[test]
+    fn policy_clear_series_keeps_an_unmarked_grouping_equal_to_the_series() {
+        // Incoming metadata never proves ownership: only the marker (or the
+        // legacy prefix) identifies an engine-written entry.
+        let mut metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
+        metadata.series_name = Some("Warlock".to_string());
+
+        let mut tag = mp4ameta::Tag::default();
+        tag.set_grouping("Warlock");
+        Tagger::new().write_series_policy(&mut tag, &metadata, crate::job::FieldPolicy::Clear);
+
+        assert_eq!(tag.grouping(), Some("Warlock"));
+    }
+
+    #[test]
+    fn policy_clear_series_does_not_strip_a_marker_from_a_longer_segment() {
+        // The marker is `Warlock #2`; the custom segment merely ends with it.
+        let mut metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
+        metadata.series_name = Some("Warlock".to_string());
+        metadata.series_position = Some("2".to_string());
+
+        let mut tag = mp4ameta::Tag::default();
+        tag.set_grouping("Not Warlock #2");
+        Tagger::set_series_grouping_marker(&mut tag, Some("Warlock #2"));
+        Tagger::new().write_series_policy(&mut tag, &metadata, crate::job::FieldPolicy::Clear);
+
+        assert_eq!(tag.grouping(), Some("Not Warlock #2"));
+    }
+
+    #[test]
+    fn policy_series_marker_matches_a_name_containing_the_grouping_separator() {
+        let mut first = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
+        first.series_name = Some("North | South".to_string());
+        first.series_position = Some("2".to_string());
+        let mut second = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
+        second.series_name = Some("Warlock".to_string());
+        second.series_position = Some("3".to_string());
+
+        let tagger = Tagger::new();
+        let mut tag = mp4ameta::Tag::default();
+        tag.set_grouping("User Grouping");
+        tagger.write_series_policy(&mut tag, &first, crate::job::FieldPolicy::Write);
+        assert_eq!(tag.grouping(), Some("User Grouping | North | South #2"));
+
+        tagger.write_series_policy(&mut tag, &second, crate::job::FieldPolicy::Write);
+        assert_eq!(tag.grouping(), Some("User Grouping | Warlock #3"));
+    }
+
+    #[test]
+    fn policy_series_trims_position_whitespace_and_retags_cleanly() {
+        let mut first = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
+        first.series_name = Some("Warlock".to_string());
+        first.series_position = Some("2 ".to_string());
+        let mut second = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
+        second.series_name = Some("Warlock".to_string());
+        second.series_position = Some("3".to_string());
+
+        let tagger = Tagger::new();
+        let mut tag = mp4ameta::Tag::default();
+        tagger.write_series_policy(&mut tag, &first, crate::job::FieldPolicy::Write);
+        assert_eq!(tag.grouping(), Some("Warlock #2"));
+
+        tagger.write_series_policy(&mut tag, &second, crate::job::FieldPolicy::Write);
+        assert_eq!(tag.grouping(), Some("Warlock #3"));
     }
 
     #[test]

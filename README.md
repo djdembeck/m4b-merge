@@ -427,7 +427,7 @@ m4b-merge --check-ffmpeg
 | `©day`  | Release year                                                  |
 | `©cmt`  | Description                                                   |
 | `©wrt`  | All narrators, joined by `, `                                 |
-| `©grp`  | `<name>`, with ` #<position>` appended when a position exists; multiple kept segments joined with ` | ` |
+| `©grp`  | `<name>`, with ` #<position>` appended when a position exists; multiple kept segments joined with ` \| ` |
 | `©pub`  | Publisher (removed when no publisher is known) |
 
 A tag with no corresponding metadata is removed, so retagging from a different
