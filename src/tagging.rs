@@ -809,8 +809,8 @@ impl Tagger {
     /// established.
     ///
     /// Atom ownership: title/subtitle own `©nam` and `©alb`; authors own
-    /// `©ART`/`©aART`; narrators own `©wrt`; series owns the `Series:` segment
-    /// of `©grp`; description owns `©cmt`; genres own `©gen`; year owns `©day`;
+    /// `©ART`/`©aART`; narrators own `©wrt`; series owns its entry in `©grp`;
+    /// description owns `©cmt`; genres own `©gen`; year owns `©day`;
     /// publisher owns `©pub`. Unrelated `©grp` segments and every atom not
     /// named here are never touched (unless the job's `extra_atoms` policy is
     /// `clear`, which removes every unowned mp4ameta-named atom), so
@@ -1057,7 +1057,7 @@ impl Tagger {
 
     /// Remove every mp4ameta-named atom the engine does not own. The owned
     /// set (title/subtitle `©nam`/`©alb`, authors `©ART`/`©aART`, narrators
-    /// `©wrt`, the `Series:` segment of `©grp`, description `©cmt`, genres
+    /// `©wrt`, the series entry of `©grp`, description `©cmt`, genres
     /// `©gen`/`gnre`, year `©day`, publisher `©pub`) is left to the per-field
     /// policies, so the genres atom survives even a `preserve` genre policy
     /// under a `clear` job. The freeform processing stamps are engine-written
@@ -4559,7 +4559,7 @@ mod tests {
         assert!(tag.composer().is_none());
         assert!(tag.genre().is_none());
         assert!(tag.year().is_none());
-        // The `Series:` segment is gone; the unrelated segment survives.
+        // The series entry is gone; the unrelated segment survives.
         assert_eq!(tag.grouping().unwrap(), "My Custom Segment");
         // Title/subtitle/description preserved.
         assert_eq!(tag.title().unwrap(), "Old Title - Old Sub");
@@ -5486,8 +5486,8 @@ mod tests {
 
     #[test]
     fn policy_clear_series_keeps_narrator_and_unrelated() {
-        // Clearing `series` removes only the `Series:` segment; the
-        // `Narrator:` and unrelated segments are not this field's to erase.
+        // Clearing `series` removes only the series entry; the `Narrator:`
+        // and unrelated segments are not this field's to erase.
         let temp_dir = TempDir::new().unwrap();
         // Title extends album by the documented ` - ` separator so the
         // preserved subtitle resolves.
