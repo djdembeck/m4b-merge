@@ -362,8 +362,18 @@ caller-supplied claims, not verified provenance.
 
 On job failure, `preserved_artifacts` lists recoverable non-empty staging
 files retained on disk, also relative to the validated root. Empty or invalid
-stages remain on disk but are not reported as recoverable artifacts. A
-failed group carries a diagnosed `error` (omitted when the group
+stages remain on disk but are not reported as recoverable artifacts, and a
+staging entry another writer replaced, such as a symlink, is not reported.
+`incomplete_artifacts` lists final entries this run created and left in place
+when the copy that fills them failed (out of space, for example). They stay
+separate from `artifacts`: the name exists but does not hold the completed
+output, so a retry sees it as a collision. An entry another writer replaced
+first is not reported. An `incomplete_artifacts` entry and a failed
+sidecar's preserved entry are validated against the descriptor this run
+still holds, resolved through the pinned parent; a media stage retained
+after a merge or publication failure is identified from its pathname. A
+failed group carries a diagnosed `error` (omitted
+when the group
 succeeded). `status`
 never claims success for a failed group; a partial or
 total failure exits 1 after the document is printed, and setup/run-level
@@ -389,8 +399,18 @@ The caller-facing guarantees:
   stage in `preserved_artifacts`.
 - **No suffixing, no rename**: a taken name is never silently suffixed,
   renamed, or overwritten, at any point.
+- **Hard links are optional**: the final name is claimed with a no-replace
+  hard link when the filesystem supports one, and otherwise the reserved
+  staging inode is copied into a name created with `O_EXCL`. Both are
+  no-clobber, so a filesystem without hard-link support (a FUSE user share
+  such as Unraid's `shfs`, FAT/exFAT, some network mounts) publishes
+  normally, at the cost of one extra copy of the media while the retained
+  stage exists. The copied name exists while the copy runs, so a reader that
+  opens it immediately can see a partial file. A copy that fails is reported
+  in `incomplete_artifacts`, and the complete stage stays recoverable.
 - **Staging entries are never deleted by the engine**: on success, each
-  staging entry remains as a hard link alongside the published output,
+  staging entry remains alongside the published output (the same inode
+  where the filesystem supports hard links),
   owned by the job's staging-tree cleanup, which the caller performs; on
   failure, the completed media stage is retained and reported in
   `preserved_artifacts`. Callers must clean their job-owned staging tree,
