@@ -3116,7 +3116,7 @@ fn is_cross_device_error(err: &std::io::Error) -> bool {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) use tests::{with_openat2_errno, with_syscall_errno};
+pub(crate) use tests::{with_openat2_errno, with_syscall_errno, with_syscall_errnos};
 
 #[cfg(test)]
 mod tests {
@@ -5919,43 +5919,54 @@ mod tests {
         assert_eq!(tag.album(), Some("New Title"));
     }
 
-    /// Run `f` on a thread where `syscall` fails with `errno`, the way a
-    /// kernel without the syscall (`ENOSYS`), a refusing seccomp profile
-    /// (`EPERM`), or a filesystem that lacks the operation (`EPERM` from a
-    /// FUSE driver, for example) behaves. The filter is thread-local and the
-    /// thread exits with the closure, so it cannot leak into other tests.
+    /// Run `f` on a thread where each `(syscall, errno)` pair fails with its
+    /// own errno, the way a kernel without the syscall (`ENOSYS`), a
+    /// refusing seccomp profile (`EPERM`), or a filesystem that lacks the
+    /// operation (`EPERM` from a FUSE driver, for example) behaves. The
+    /// filter is thread-local and the thread exits with the closure, so it
+    /// cannot leak into other tests.
     #[cfg(target_os = "linux")]
-    pub(crate) fn with_syscall_errno<T, F>(syscall: i32, errno: i32, f: F) -> T
+    pub(crate) fn with_syscall_errnos<T, F>(syscalls: &[(i32, i32)], f: F) -> T
     where
         T: Send,
         F: FnOnce() -> T + Send,
     {
+        let syscalls = syscalls.to_vec();
         std::thread::scope(|scope| {
             scope
                 .spawn(move || {
-                    // BPF: load the syscall number; return `errno` when it is
-                    // `syscall`, allow everything else.
+                    // BPF: load the syscall number; return the pair's errno
+                    // when it matches, allow everything else.
                     const BPF_LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
                     const BPF_JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
                     const BPF_RET_K: u16 = 0x06; // BPF_RET | BPF_K
                     const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
                     const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
                     const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
-                    let filter = [
-                        libc::sock_filter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
-                        libc::sock_filter { code: BPF_JEQ_K, jt: 0, jf: 1, k: syscall as u32 },
-                        libc::sock_filter {
+                    let mut filter =
+                        vec![libc::sock_filter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 }];
+                    for (syscall, errno) in &syscalls {
+                        filter.push(libc::sock_filter {
+                            code: BPF_JEQ_K,
+                            jt: 0,
+                            jf: 1,
+                            k: *syscall as u32,
+                        });
+                        filter.push(libc::sock_filter {
                             code: BPF_RET_K,
                             jt: 0,
                             jf: 0,
-                            k: SECCOMP_RET_ERRNO | errno as u32,
-                        },
-                        libc::sock_filter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
-                    ];
-                    let prog = libc::sock_fprog {
-                        len: filter.len() as u16,
-                        filter: filter.as_ptr().cast_mut(),
-                    };
+                            k: SECCOMP_RET_ERRNO | *errno as u32,
+                        });
+                    }
+                    filter.push(libc::sock_filter {
+                        code: BPF_RET_K,
+                        jt: 0,
+                        jf: 0,
+                        k: SECCOMP_RET_ALLOW,
+                    });
+                    let prog =
+                        libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
                     // SAFETY: `prctl` with kernel-defined option values; the
                     // filter and program outlive both calls, and the filter
                     // is installed on this thread only.
@@ -5977,7 +5988,17 @@ mod tests {
         })
     }
 
-    /// `with_syscall_errno` for `openat2`: a pre-5.6 kernel (`ENOSYS`) or a
+    /// `with_syscall_errnos` for one syscall.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_syscall_errno<T, F>(syscall: i32, errno: i32, f: F) -> T
+    where
+        T: Send,
+        F: FnOnce() -> T + Send,
+    {
+        with_syscall_errnos(&[(syscall, errno)], f)
+    }
+
+    /// `with_syscall_errnos` for `openat2`: a pre-5.6 kernel (`ENOSYS`) or a
     /// seccomp profile that refuses the syscall (`EPERM`).
     #[cfg(target_os = "linux")]
     pub(crate) fn with_openat2_errno<T, F>(errno: i32, f: F) -> T
@@ -5985,7 +6006,7 @@ mod tests {
         T: Send,
         F: FnOnce() -> T + Send,
     {
-        with_syscall_errno(libc::SYS_openat2 as i32, errno, f)
+        with_syscall_errnos(&[(libc::SYS_openat2 as i32, errno)], f)
     }
 
     /// `with_openat2_errno` for the pre-5.6 `ENOSYS` case.

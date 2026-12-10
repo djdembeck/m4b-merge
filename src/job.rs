@@ -1340,6 +1340,7 @@ impl JobResult {
                     .collect(),
                 artifacts: o.artifacts.clone(),
                 preserved_artifacts: o.preserved_artifacts.clone(),
+                incomplete_artifacts: o.incomplete_artifacts.clone(),
                 files_moved: o.files_moved,
                 error: o.error.as_ref().map(|error| {
                     redact_machine_error(error, Some(output_root), None, &o.input_files)
@@ -1381,6 +1382,11 @@ pub struct GroupResult {
     /// Valid completed staging files retained after publication failed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub preserved_artifacts: Vec<Artifact>,
+    /// Final entries a failed copy left incomplete, retained in place. The
+    /// name exists but does not hold the completed output, so a retry sees a
+    /// collision; they are never reported as `artifacts`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub incomplete_artifacts: Vec<Artifact>,
     /// `true` when the group's sources were moved to the completed directory.
     pub files_moved: bool,
     /// A diagnosed error when the group failed.
@@ -2330,6 +2336,57 @@ mod tests {
     }
 
     #[test]
+    fn machine_result_lists_incomplete_entries_separately() {
+        use crate::processor::{GroupOutcomes, RunOutcome};
+        let artifact = |relative: &str, kind: &'static str| Artifact {
+            relative_path: relative.to_owned(),
+            kind,
+            exists: true,
+            processing_stamp: None,
+        };
+        let run = |incomplete_artifacts: Vec<Artifact>| RunOutcome {
+            results: Vec::new(),
+            outcomes: vec![GroupOutcomes {
+                group: "job".into(),
+                artifacts: Vec::new(),
+                preserved_artifacts: Vec::new(),
+                incomplete_artifacts,
+                input_files: Vec::new(),
+                files_moved: false,
+                outcome: GroupOutcome::Failed,
+                error: Some("copy failed".into()),
+                warnings: Vec::new(),
+            }],
+            complete: false,
+            detail: String::new(),
+        };
+
+        let res = JobResult::from_run(
+            1,
+            &run(vec![artifact("A/Pub.m4b", "audio")]),
+            std::path::Path::new("/out"),
+        );
+        let json = serde_json::to_value(&res).unwrap();
+        assert_eq!(json["groups"][0]["incomplete_artifacts"][0]["relative_path"], "A/Pub.m4b");
+        assert_eq!(json["groups"][0]["incomplete_artifacts"][0]["exists"], true);
+        assert!(
+            json["groups"][0].get("artifacts").is_none(),
+            "an incomplete entry is never a published artifact"
+        );
+
+        let json = serde_json::to_value(JobResult::from_run(
+            1,
+            &run(Vec::new()),
+            std::path::Path::new("/out"),
+        ))
+        .unwrap();
+        assert!(
+            json["groups"][0].get("incomplete_artifacts").is_none(),
+            "a run without an incomplete copy omits the field"
+        );
+    }
+
+    #[test]
     fn artifact_validates_containment() {
         // Platform-native absolute root: `/...` is not absolute on Windows.
         let root = std::env::temp_dir().join("m4b-test-root");
@@ -2359,6 +2416,7 @@ mod tests {
             group: group.into(),
             artifacts: Vec::new(),
             preserved_artifacts: Vec::new(),
+            incomplete_artifacts: Vec::new(),
             input_files: Vec::new(),
             files_moved: false,
             outcome: if ok { GroupOutcome::Succeeded } else { GroupOutcome::Failed },
@@ -2397,6 +2455,7 @@ mod tests {
             group: group.into(),
             artifacts: Vec::new(),
             preserved_artifacts: Vec::new(),
+            incomplete_artifacts: Vec::new(),
             input_files: Vec::new(),
             files_moved: false,
             outcome: GroupOutcome::Succeeded,

@@ -362,8 +362,13 @@ caller-supplied claims, not verified provenance.
 
 On job failure, `preserved_artifacts` lists recoverable non-empty staging
 files retained on disk, also relative to the validated root. Empty or invalid
-stages remain on disk but are not reported as recoverable artifacts. A
-failed group carries a diagnosed `error` (omitted when the group
+stages remain on disk but are not reported as recoverable artifacts.
+`incomplete_artifacts` lists final entries this run created and left in place
+when the copy that fills them failed (out of space, for example). They stay
+separate from `artifacts`: the name exists but does not hold the completed
+output, so a retry sees it as a collision. An entry another writer replaced
+first is not reported. A failed group carries a diagnosed `error` (omitted
+when the group
 succeeded). `status`
 never claims success for a failed group; a partial or
 total failure exits 1 after the document is printed, and setup/run-level
@@ -395,7 +400,9 @@ The caller-facing guarantees:
   no-clobber, so a filesystem without hard-link support (a FUSE user share
   such as Unraid's `shfs`, FAT/exFAT, some network mounts) publishes
   normally, at the cost of one extra copy of the media while the retained
-  stage exists.
+  stage exists. The copied name exists while the copy runs, so a reader that
+  opens it immediately can see a partial file. A copy that fails is reported
+  in `incomplete_artifacts`, and the complete stage stays recoverable.
 - **Staging entries are never deleted by the engine**: on success, each
   staging entry remains alongside the published output (the same inode
   where the filesystem supports hard links),

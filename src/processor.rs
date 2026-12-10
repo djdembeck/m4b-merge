@@ -89,11 +89,16 @@ pub enum ProcessorError {
     /// at its final sibling name (e.g. a foreign entry installed by a
     /// concurrent winner). `artifacts` is the media plus the sidecars
     /// already published: all retained on disk and reported truthfully.
+    /// `preserved` is the failed sidecar's completed staging entry, and
+    /// `incomplete` a final entry this run created whose copy did not
+    /// finish.
     #[error("Published output but a sidecar publication failed: {source}")]
     SidecarFailed {
         #[source]
         source: Box<ProcessorError>,
         artifacts: Vec<crate::job::Artifact>,
+        preserved: Option<Box<crate::job::Artifact>>,
+        incomplete: Option<Box<crate::job::Artifact>>,
     },
 
     /// The media was published, but a policy-required removal of the final
@@ -122,8 +127,19 @@ pub enum ProcessorError {
     PublicationFailed {
         #[source]
         source: Box<ProcessorError>,
-        preserved: Option<crate::job::Artifact>,
+        preserved: Option<Box<crate::job::Artifact>>,
+        /// A final entry this run created whose copy did not finish. It is
+        /// left in place but never reported as a published artifact.
+        incomplete: Option<Box<crate::job::Artifact>>,
     },
+
+    /// The final name was created no-replace, but the copy of the reserved
+    /// inode's contents did not finish. The partial entry is left in place:
+    /// the engine never unlinks by pathname. `ours` is false when another
+    /// writer replaced the entry before the failure was diagnosed, and the
+    /// foreign entry is then neither claimed nor removed.
+    #[error("{message}")]
+    IncompleteOutput { path: PathBuf, ours: bool, message: String },
 }
 
 /// The full outcome of a run: the succeeded results plus every group's
@@ -147,6 +163,10 @@ pub struct GroupOutcomes {
     pub artifacts: Vec<crate::job::Artifact>,
     /// Recoverable staging files retained after a job failure.
     pub preserved_artifacts: Vec<crate::job::Artifact>,
+    /// Final entries a failed copy left incomplete, retained in place. They
+    /// are never mixed with the published artifacts: the name exists but
+    /// does not hold the completed output, so a retry sees a collision.
+    pub incomplete_artifacts: Vec<crate::job::Artifact>,
     pub input_files: Vec<PathBuf>,
     pub files_moved: bool,
     pub outcome: crate::job::GroupOutcome,
@@ -968,6 +988,7 @@ impl Processor {
                         group: group.name.clone(),
                         artifacts: self.artifacts_for_result(&result),
                         preserved_artifacts: Vec::new(),
+                        incomplete_artifacts: Vec::new(),
                         input_files: result.input_files.clone(),
                         files_moved: result.files_moved,
                         outcome: crate::job::GroupOutcome::Succeeded,
@@ -1021,8 +1042,16 @@ impl Processor {
                                     .into_iter()
                                     .collect()
                             }
-                            ProcessorError::PublicationFailed { preserved, .. } => {
-                                preserved.iter().cloned().collect()
+                            ProcessorError::PublicationFailed { preserved, .. }
+                            | ProcessorError::SidecarFailed { preserved, .. } => {
+                                preserved.iter().map(|artifact| (**artifact).clone()).collect()
+                            }
+                            _ => Vec::new(),
+                        },
+                        incomplete_artifacts: match &e {
+                            ProcessorError::PublicationFailed { incomplete, .. }
+                            | ProcessorError::SidecarFailed { incomplete, .. } => {
+                                incomplete.iter().map(|artifact| (**artifact).clone()).collect()
                             }
                             _ => Vec::new(),
                         },
@@ -1868,10 +1897,12 @@ impl Processor {
                 &staged_sidecar.file,
             );
             if let Err(e) = sidecar_result {
-                return Err(ProcessorError::SidecarFailed {
-                    source: Box::new(e),
-                    artifacts: published,
-                });
+                return Err(Self::sidecar_failure(
+                    e,
+                    published,
+                    &publication_root,
+                    &staged_sidecar.staged_path,
+                ));
             }
             if let Some(artifact) =
                 crate::job::Artifact::from_absolute(&publication_root, &staged_sidecar.final_path)
@@ -2238,6 +2269,36 @@ impl Processor {
         )
     }
 
+    /// The incomplete final entry a failed no-replace copy left behind, when
+    /// it still names the file this run created. An entry another writer
+    /// replaced is never claimed.
+    fn incomplete_final(error: &ProcessorError) -> Option<&std::path::Path> {
+        match error {
+            ProcessorError::IncompleteOutput { path, ours: true, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Wrap a failed sidecar publication with the artifacts already
+    /// published and the recovery entries the machine result reports: the
+    /// sidecar's retained stage and any incomplete final entry this run
+    /// created.
+    fn sidecar_failure(
+        source: ProcessorError,
+        artifacts: Vec<crate::job::Artifact>,
+        root: &std::path::Path,
+        staged: &std::path::Path,
+    ) -> ProcessorError {
+        let preserved = crate::job::Artifact::from_absolute(root, staged)
+            .filter(|artifact| artifact.exists)
+            .map(Box::new);
+        let incomplete = Self::incomplete_final(&source)
+            .and_then(|path| crate::job::Artifact::from_absolute(root, path))
+            .filter(|artifact| artifact.exists)
+            .map(Box::new);
+        ProcessorError::SidecarFailed { source: Box::new(source), artifacts, preserved, incomplete }
+    }
+
     /// Fresh per-attempt staging basename: pid, nanos, and a process-global
     /// counter. Retries and concurrent runs never reuse retained names.
     fn run_staging_base() -> String {
@@ -2449,15 +2510,19 @@ impl Processor {
                                     == Self::stat_identity(&created_meta);
                             let _ = final_file; // dropped: closes fd_final
                             let diagnosis = if name_still_ours {
-                                "; the partial output was left in place"
+                                "the partial output was left in place"
                             } else {
-                                "; the final name now names a foreign entry; the partial \
+                                "the final name now names a foreign entry; the partial \
                                  output was left in place"
                             };
-                            return Err(ProcessorError::OutputDirCreation(format!(
-                                "Failed to publish merged output {}: {other:?}{diagnosis}",
-                                output_path.display()
-                            )));
+                            return Err(ProcessorError::IncompleteOutput {
+                                path: output_path.to_path_buf(),
+                                ours: name_still_ours,
+                                message: format!(
+                                    "Failed to publish merged output {}: {other:?}; {diagnosis}",
+                                    output_path.display()
+                                ),
+                            });
                         }
                     }
                 };
@@ -2508,8 +2573,13 @@ impl Processor {
                         .flatten()
                         .filter(|root| produced.starts_with(root))
                         .find_map(|root| crate::job::Artifact::from_absolute(root, staged_path))
-                });
-            ProcessorError::PublicationFailed { source: Box::new(source), preserved }
+                })
+                .map(Box::new);
+            let incomplete = Self::incomplete_final(&source)
+                .and_then(|path| crate::job::Artifact::from_absolute(&root, path))
+                .filter(|artifact| artifact.exists)
+                .map(Box::new);
+            ProcessorError::PublicationFailed { source: Box::new(source), preserved, incomplete }
         })
     }
 
@@ -2639,11 +2709,40 @@ impl Processor {
         match copied {
             Ok(bytes) if bytes == staged_meta.st_size as u64 => Ok(()),
             other => {
+                // The partial entry is ours (opened through the `O_EXCL` fd)
+                // unless another writer replaced the name before this
+                // diagnosis; fstat/fstatat only enrich the report, they never
+                // decide a deletion.
+                let mut created_meta = unsafe { std::mem::zeroed() };
+                let created_is_our_fd =
+                    unsafe { libc::fstat(final_file.as_raw_fd(), &mut created_meta) } == 0
+                        && created_meta.st_mode & libc::S_IFMT == libc::S_IFREG;
+                let mut current = unsafe { std::mem::zeroed() };
+                let name_still_ours = created_is_our_fd
+                    && unsafe {
+                        libc::fstatat(
+                            dirfd.0,
+                            final_name.as_ptr(),
+                            &mut current,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } == 0
+                    && current.st_mode & libc::S_IFMT == libc::S_IFREG
+                    && Self::stat_identity(&current) == Self::stat_identity(&created_meta);
                 let _ = final_file; // dropped: closes fd_final
-                Err(ProcessorError::OutputDirCreation(format!(
-                    "Failed to publish sidecar {}: {other:?}; the partial output was left in place",
-                    final_sidecar.display()
-                )))
+                let diagnosis = if name_still_ours {
+                    "the partial output was left in place"
+                } else {
+                    "the final name now names a foreign entry; the partial output was left in place"
+                };
+                Err(ProcessorError::IncompleteOutput {
+                    path: final_sidecar.to_path_buf(),
+                    ours: name_still_ours,
+                    message: format!(
+                        "Failed to publish sidecar {}: {other:?}; {diagnosis}",
+                        final_sidecar.display()
+                    ),
+                })
             }
         }
     }
@@ -4490,6 +4589,106 @@ mod tests {
         assert_eq!(std::fs::read(&staged).unwrap(), b"staged audio");
     }
 
+    /// A copy that fails after the final name was created leaves an
+    /// incomplete entry. It is reported separately from the published
+    /// artifacts, together with the retained (complete) stage.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_copy_reports_the_incomplete_final_entry() {
+        let temp = TempDir::new().unwrap();
+        let (processor, _root, output, staged) = pub_setup_for_existing_input(&temp);
+        std::fs::write(&staged, b"staged audio").unwrap();
+        let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
+
+        // The filesystem refuses the no-replace link, and the copy that
+        // replaces it runs out of space at its first write. Every kernel
+        // copy path is refused with a fallback errno, so the copy reaches
+        // the read/write fallback that fails.
+        let error = crate::tagging::with_syscall_errnos(
+            &[
+                (libc::SYS_linkat as i32, libc::EPERM),
+                (libc::SYS_copy_file_range as i32, libc::EXDEV),
+                (libc::SYS_sendfile as i32, libc::EXDEV),
+                (libc::SYS_write as i32, libc::ENOSPC),
+            ],
+            || processor.publish_job_output(&output, &staged, staged_file, false),
+        )
+        .unwrap_err();
+
+        let ProcessorError::PublicationFailed { preserved, incomplete, .. } = &error else {
+            panic!("unexpected error: {error}");
+        };
+        let preserved = preserved.as_ref().expect("the complete stage is reported");
+        assert!(
+            preserved.relative_path.starts_with("A/.m4b-merge-staging-"),
+            "{}",
+            preserved.relative_path
+        );
+        let incomplete = incomplete.as_ref().expect("the incomplete final entry is reported");
+        assert_eq!(incomplete.relative_path, "A/Pub.m4b");
+        assert!(incomplete.exists);
+        assert!(error.to_string().contains("the partial output was left in place"), "{error}");
+        assert_eq!(
+            std::fs::metadata(&output).unwrap().len(),
+            0,
+            "the partial entry is retained, never unlinked"
+        );
+        assert_eq!(std::fs::read(&staged).unwrap(), b"staged audio");
+    }
+
+    /// The sidecar failure wrapper reports the retained stage and the
+    /// incomplete final entry, and never claims an entry another writer
+    /// replaced.
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_failure_reports_stage_and_incomplete_entry() {
+        let temp = TempDir::new().unwrap();
+        let (processor, root, output, staged) = pub_setup_for_existing_input(&temp);
+        let final_sidecar = output.with_extension("chapters.txt");
+        let staged_sidecar = staged.with_extension("chapters.txt");
+        let (mut staged_file, _identity) = processor.create_job_sidecar(&staged_sidecar).unwrap();
+        staged_file.write_all(b"our staged chapters").unwrap();
+        // The failed copy left its partial entry at the final name.
+        std::fs::write(&final_sidecar, b"partial").unwrap();
+
+        let error = Processor::sidecar_failure(
+            ProcessorError::IncompleteOutput {
+                path: final_sidecar.clone(),
+                ours: true,
+                message: "copy failed".to_owned(),
+            },
+            Vec::new(),
+            &root,
+            &staged_sidecar,
+        );
+        let ProcessorError::SidecarFailed { preserved, incomplete, artifacts, .. } = &error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(artifacts.is_empty());
+        let preserved = preserved.as_ref().expect("the staged sidecar is reported");
+        assert!(preserved.relative_path.starts_with("A/.m4b-merge-staging-"));
+        assert!(preserved.relative_path.ends_with(".chapters.txt"));
+        let incomplete = incomplete.as_ref().expect("the incomplete final sidecar is reported");
+        assert_eq!(incomplete.relative_path, "A/Pub.chapters.txt");
+        assert!(incomplete.exists);
+
+        // A final name another writer replaced is not claimed as ours.
+        let error = Processor::sidecar_failure(
+            ProcessorError::IncompleteOutput {
+                path: final_sidecar,
+                ours: false,
+                message: "copy failed".to_owned(),
+            },
+            Vec::new(),
+            &root,
+            &staged_sidecar,
+        );
+        let ProcessorError::SidecarFailed { incomplete, .. } = &error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(incomplete.is_none(), "a foreign replacement is never claimed");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn sidecar_publication_copies_when_filesystem_cannot_hard_link() {
@@ -5365,6 +5564,7 @@ mod tests {
                     group: "A/Pub".to_owned(),
                     artifacts,
                     preserved_artifacts,
+                    incomplete_artifacts: Vec::new(),
                     input_files: Vec::new(),
                     files_moved: false,
                     outcome: crate::job::GroupOutcome::Failed,
@@ -5387,6 +5587,7 @@ mod tests {
                 group: "A/Pub".to_owned(),
                 artifacts: Vec::new(),
                 preserved_artifacts: Vec::new(),
+                incomplete_artifacts: Vec::new(),
                 input_files: Vec::new(),
                 files_moved: false,
                 outcome: crate::job::GroupOutcome::Failed,
