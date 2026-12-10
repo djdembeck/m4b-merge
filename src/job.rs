@@ -1427,6 +1427,18 @@ impl Artifact {
             processing_stamp: None,
         })
     }
+    /// An artifact from a path whose identity this run already validated
+    /// through the open descriptor that produced it, or through the pinned
+    /// parent entry it checked. `exists` is true by construction: no
+    /// pathname is looked up again.
+    pub(crate) fn from_absolute_existing(
+        root: &std::path::Path,
+        path: &std::path::Path,
+    ) -> Option<Self> {
+        let relative_path = relative_in_root(root, path)?;
+        let kind = kind_of(&relative_path);
+        Some(Self { relative_path, kind, exists: true, processing_stamp: None })
+    }
 }
 
 fn relative_in_root(root: &std::path::Path, path: &std::path::Path) -> Option<String> {

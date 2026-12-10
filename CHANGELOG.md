@@ -140,7 +140,9 @@ All notable changes to this project will be documented in this file. See [standa
   paths: an existing final name is still a diagnosed collision. A copy that
   fails after it created the final name reports that partial entry in the
   machine result as `incomplete_artifacts` and retains the complete stage;
-  a failed sidecar now reports its retained stage too.
+  a failed sidecar now reports its retained stage too. Both entries are
+  validated against the descriptor this run holds, so a replaced entry,
+  symlink, or empty stage is not reported.
 - Local cover embedding from a `--job` cover `write` path now works on
   Linux kernels without `openat2` (pre-5.6, for example Synology DSM 7 on
   kernel 4.4): when the syscall is unavailable or a seccomp profile refuses

@@ -135,11 +135,12 @@ pub enum ProcessorError {
 
     /// The final name was created no-replace, but the copy of the reserved
     /// inode's contents did not finish. The partial entry is left in place:
-    /// the engine never unlinks by pathname. `ours` is false when another
-    /// writer replaced the entry before the failure was diagnosed, and the
-    /// foreign entry is then neither claimed nor removed.
+    /// the engine never unlinks by pathname. `artifact` is present only when
+    /// the advertised path still resolved through the pinned parent to the
+    /// file this run created, so a replaced entry or parent is never
+    /// claimed as this run's partial output.
     #[error("{message}")]
-    IncompleteOutput { path: PathBuf, ours: bool, message: String },
+    IncompleteOutput { artifact: Option<Box<crate::job::Artifact>>, message: String },
 }
 
 /// The full outcome of a run: the succeeded results plus every group's
@@ -1902,6 +1903,7 @@ impl Processor {
                     published,
                     &publication_root,
                     &staged_sidecar.staged_path,
+                    &staged_sidecar.file,
                 ));
             }
             if let Some(artifact) =
@@ -2269,13 +2271,48 @@ impl Processor {
         )
     }
 
-    /// The incomplete final entry a failed no-replace copy left behind, when
-    /// it still names the file this run created. An entry another writer
-    /// replaced is never claimed.
-    fn incomplete_final(error: &ProcessorError) -> Option<&std::path::Path> {
+    /// The incomplete final entry a failed no-replace copy left behind. The
+    /// failure site validates it against the descriptor it created, so a
+    /// replaced entry or parent is never claimed.
+    fn incomplete_artifact(error: &ProcessorError) -> Option<Box<crate::job::Artifact>> {
         match error {
-            ProcessorError::IncompleteOutput { path, ours: true, .. } => Some(path),
+            ProcessorError::IncompleteOutput { artifact, .. } => artifact.clone(),
             _ => None,
+        }
+    }
+
+    /// A stage's artifact, present only when its pathname still resolves
+    /// through a pinned parent to the open descriptor and names a non-empty
+    /// regular file. A replaced, symlinked, or empty stage is not
+    /// recoverable and is not reported.
+    fn recoverable_stage(
+        root: &std::path::Path,
+        staged: &std::path::Path,
+        staged_file: &std::fs::File,
+    ) -> Option<Box<crate::job::Artifact>> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let dirfd = pin_parent_in_root(staged, root)?;
+            let mut meta = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(staged_file.as_raw_fd(), &mut meta) } != 0
+                || meta.st_mode & libc::S_IFMT != libc::S_IFREG
+                || meta.st_size == 0
+            {
+                return None;
+            }
+            if published_file_identity_without_symlinks(staged, &dirfd)
+                != Some(Self::stat_identity(&meta))
+            {
+                return None;
+            }
+            crate::job::Artifact::from_absolute_existing(root, staged).map(Box::new)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (root, staged, staged_file);
+            None
         }
     }
 
@@ -2288,14 +2325,10 @@ impl Processor {
         artifacts: Vec<crate::job::Artifact>,
         root: &std::path::Path,
         staged: &std::path::Path,
+        staged_file: &std::fs::File,
     ) -> ProcessorError {
-        let preserved = crate::job::Artifact::from_absolute(root, staged)
-            .filter(|artifact| artifact.exists)
-            .map(Box::new);
-        let incomplete = Self::incomplete_final(&source)
-            .and_then(|path| crate::job::Artifact::from_absolute(root, path))
-            .filter(|artifact| artifact.exists)
-            .map(Box::new);
+        let preserved = Self::recoverable_stage(root, staged, staged_file);
+        let incomplete = Self::incomplete_artifact(&source);
         ProcessorError::SidecarFailed { source: Box::new(source), artifacts, preserved, incomplete }
     }
 
@@ -2495,29 +2528,28 @@ impl Processor {
                                 unsafe { libc::fstat(final_file.as_raw_fd(), &mut created_meta) }
                                     == 0
                                     && created_meta.st_mode & libc::S_IFMT == libc::S_IFREG;
-                            let mut current = unsafe { std::mem::zeroed() };
-                            let name_still_ours = created_is_our_fd
-                                && unsafe {
-                                    libc::fstatat(
-                                        dirfd.0,
-                                        final_name.as_ptr(),
-                                        &mut current,
-                                        libc::AT_SYMLINK_NOFOLLOW,
-                                    )
-                                } == 0
-                                && current.st_mode & libc::S_IFMT == libc::S_IFREG
-                                && Self::stat_identity(&current)
-                                    == Self::stat_identity(&created_meta);
+                            // The report is built while the created descriptor
+                            // is still open: the advertised absolute path must
+                            // resolve through the pinned parent, without
+                            // following a symlink, to this run's inode. A
+                            // swapped entry or parent is not claimed.
+                            let still_ours = created_is_our_fd
+                                && published_file_identity_without_symlinks(output_path, &dirfd)
+                                    == Some(Self::stat_identity(&created_meta));
+                            let artifact = if still_ours {
+                                crate::job::Artifact::from_absolute_existing(&root, output_path)
+                            } else {
+                                None
+                            };
                             let _ = final_file; // dropped: closes fd_final
-                            let diagnosis = if name_still_ours {
+                            let diagnosis = if still_ours {
                                 "the partial output was left in place"
                             } else {
-                                "the final name now names a foreign entry; the partial \
-                                 output was left in place"
+                                "the final name no longer names this run's partial output; \
+                                 the partial output was left in place"
                             };
                             return Err(ProcessorError::IncompleteOutput {
-                                path: output_path.to_path_buf(),
-                                ours: name_still_ours,
+                                artifact: artifact.map(Box::new),
                                 message: format!(
                                     "Failed to publish merged output {}: {other:?}; {diagnosis}",
                                     output_path.display()
@@ -2575,10 +2607,7 @@ impl Processor {
                         .find_map(|root| crate::job::Artifact::from_absolute(root, staged_path))
                 })
                 .map(Box::new);
-            let incomplete = Self::incomplete_final(&source)
-                .and_then(|path| crate::job::Artifact::from_absolute(&root, path))
-                .filter(|artifact| artifact.exists)
-                .map(Box::new);
+            let incomplete = Self::incomplete_artifact(&source);
             ProcessorError::PublicationFailed { source: Box::new(source), preserved, incomplete }
         })
     }
@@ -2652,6 +2681,7 @@ impl Processor {
                     &dirfd,
                     &final_name,
                     staged_file,
+                    &root,
                 );
             }
             return Err(ProcessorError::OutputDirCreation(format!(
@@ -2673,6 +2703,7 @@ impl Processor {
         dirfd: &DirFd,
         final_name: &std::ffi::CString,
         staged_file: &std::fs::File,
+        root: &std::path::Path,
     ) -> Result<()> {
         use std::io::{Seek, SeekFrom};
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -2717,27 +2748,23 @@ impl Processor {
                 let created_is_our_fd =
                     unsafe { libc::fstat(final_file.as_raw_fd(), &mut created_meta) } == 0
                         && created_meta.st_mode & libc::S_IFMT == libc::S_IFREG;
-                let mut current = unsafe { std::mem::zeroed() };
-                let name_still_ours = created_is_our_fd
-                    && unsafe {
-                        libc::fstatat(
-                            dirfd.0,
-                            final_name.as_ptr(),
-                            &mut current,
-                            libc::AT_SYMLINK_NOFOLLOW,
-                        )
-                    } == 0
-                    && current.st_mode & libc::S_IFMT == libc::S_IFREG
-                    && Self::stat_identity(&current) == Self::stat_identity(&created_meta);
+                let still_ours = created_is_our_fd
+                    && published_file_identity_without_symlinks(final_sidecar, dirfd)
+                        == Some(Self::stat_identity(&created_meta));
+                let artifact = if still_ours {
+                    crate::job::Artifact::from_absolute_existing(root, final_sidecar)
+                } else {
+                    None
+                };
                 let _ = final_file; // dropped: closes fd_final
-                let diagnosis = if name_still_ours {
+                let diagnosis = if still_ours {
                     "the partial output was left in place"
                 } else {
-                    "the final name now names a foreign entry; the partial output was left in place"
+                    "the final name no longer names this run's partial output; \
+                     the partial output was left in place"
                 };
                 Err(ProcessorError::IncompleteOutput {
-                    path: final_sidecar.to_path_buf(),
-                    ours: name_still_ours,
+                    artifact: artifact.map(Box::new),
                     message: format!(
                         "Failed to publish sidecar {}: {other:?}; {diagnosis}",
                         final_sidecar.display()
@@ -4638,28 +4665,31 @@ mod tests {
 
     /// The sidecar failure wrapper reports the retained stage and the
     /// incomplete final entry, and never claims an entry another writer
-    /// replaced.
+    /// replaced. A replaced, symlinked, or empty stage is not recoverable.
     #[cfg(unix)]
     #[test]
     fn sidecar_failure_reports_stage_and_incomplete_entry() {
         let temp = TempDir::new().unwrap();
         let (processor, root, output, staged) = pub_setup_for_existing_input(&temp);
+        let root = std::fs::canonicalize(&root).unwrap();
         let final_sidecar = output.with_extension("chapters.txt");
         let staged_sidecar = staged.with_extension("chapters.txt");
         let (mut staged_file, _identity) = processor.create_job_sidecar(&staged_sidecar).unwrap();
         staged_file.write_all(b"our staged chapters").unwrap();
         // The failed copy left its partial entry at the final name.
         std::fs::write(&final_sidecar, b"partial").unwrap();
+        let partial = crate::job::Artifact::from_absolute_existing(&root, &final_sidecar)
+            .expect("the partial entry maps inside the root");
 
         let error = Processor::sidecar_failure(
             ProcessorError::IncompleteOutput {
-                path: final_sidecar.clone(),
-                ours: true,
+                artifact: Some(Box::new(partial)),
                 message: "copy failed".to_owned(),
             },
             Vec::new(),
             &root,
             &staged_sidecar,
+            &staged_file,
         );
         let ProcessorError::SidecarFailed { preserved, incomplete, artifacts, .. } = &error else {
             panic!("unexpected error: {error}");
@@ -4672,21 +4702,50 @@ mod tests {
         assert_eq!(incomplete.relative_path, "A/Pub.chapters.txt");
         assert!(incomplete.exists);
 
-        // A final name another writer replaced is not claimed as ours.
+        // The wrapper trusts the failure site's validation: no incomplete
+        // entry means a foreign name was not claimed.
         let error = Processor::sidecar_failure(
-            ProcessorError::IncompleteOutput {
-                path: final_sidecar,
-                ours: false,
-                message: "copy failed".to_owned(),
-            },
+            ProcessorError::IncompleteOutput { artifact: None, message: "copy failed".to_owned() },
             Vec::new(),
             &root,
             &staged_sidecar,
+            &staged_file,
         );
         let ProcessorError::SidecarFailed { incomplete, .. } = &error else {
             panic!("unexpected error: {error}");
         };
         assert!(incomplete.is_none(), "a foreign replacement is never claimed");
+
+        // A symlink installed at the staging name is not the reserved file.
+        std::fs::remove_file(&staged_sidecar).unwrap();
+        std::os::unix::fs::symlink(&final_sidecar, &staged_sidecar).unwrap();
+        let error = Processor::sidecar_failure(
+            ProcessorError::IncompleteOutput { artifact: None, message: "copy failed".to_owned() },
+            Vec::new(),
+            &root,
+            &staged_sidecar,
+            &staged_file,
+        );
+        let ProcessorError::SidecarFailed { preserved, .. } = &error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(preserved.is_none(), "a replaced stage is not recoverable");
+
+        // An empty staged sidecar contradicts the non-empty recovery
+        // contract, even though its pathname still names the reservation.
+        let empty_sidecar = staged.with_extension("empty.txt");
+        let (empty_file, _identity) = processor.create_job_sidecar(&empty_sidecar).unwrap();
+        let error = Processor::sidecar_failure(
+            ProcessorError::IncompleteOutput { artifact: None, message: "copy failed".to_owned() },
+            Vec::new(),
+            &root,
+            &empty_sidecar,
+            &empty_file,
+        );
+        let ProcessorError::SidecarFailed { preserved, .. } = &error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(preserved.is_none(), "an empty stage is not recoverable");
     }
 
     #[cfg(target_os = "linux")]
