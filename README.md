@@ -368,9 +368,11 @@ staging entry another writer replaced, such as a symlink, is not reported.
 when the copy that fills them failed (out of space, for example). They stay
 separate from `artifacts`: the name exists but does not hold the completed
 output, so a retry sees it as a collision. An entry another writer replaced
-first is not reported. Both lists are built from files this run still holds
-open and validated through the pinned parent, never from a later pathname
-lookup. A failed group carries a diagnosed `error` (omitted
+first is not reported. An `incomplete_artifacts` entry and a failed
+sidecar's preserved entry are validated against the descriptor this run
+still holds, resolved through the pinned parent; a media stage retained
+after a merge or publication failure is identified from its pathname. A
+failed group carries a diagnosed `error` (omitted
 when the group
 succeeded). `status`
 never claims success for a failed group; a partial or

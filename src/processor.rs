@@ -4671,7 +4671,13 @@ mod tests {
     fn sidecar_failure_reports_stage_and_incomplete_entry() {
         let temp = TempDir::new().unwrap();
         let (processor, root, output, staged) = pub_setup_for_existing_input(&temp);
+        // Every path is rebuilt from the canonical spelling: a lexical root
+        // check must not fail on a host where the temp directory is reached
+        // through a symlink.
         let root = std::fs::canonicalize(&root).unwrap();
+        let parent = std::fs::canonicalize(output.parent().unwrap()).unwrap();
+        let output = parent.join(output.file_name().unwrap());
+        let staged = parent.join(staged.file_name().unwrap());
         let final_sidecar = output.with_extension("chapters.txt");
         let staged_sidecar = staged.with_extension("chapters.txt");
         let (mut staged_file, _identity) = processor.create_job_sidecar(&staged_sidecar).unwrap();
