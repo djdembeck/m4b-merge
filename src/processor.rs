@@ -89,11 +89,16 @@ pub enum ProcessorError {
     /// at its final sibling name (e.g. a foreign entry installed by a
     /// concurrent winner). `artifacts` is the media plus the sidecars
     /// already published: all retained on disk and reported truthfully.
+    /// `preserved` is the failed sidecar's completed staging entry, and
+    /// `incomplete` a final entry this run created whose copy did not
+    /// finish.
     #[error("Published output but a sidecar publication failed: {source}")]
     SidecarFailed {
         #[source]
         source: Box<ProcessorError>,
         artifacts: Vec<crate::job::Artifact>,
+        preserved: Option<Box<crate::job::Artifact>>,
+        incomplete: Option<Box<crate::job::Artifact>>,
     },
 
     /// The media was published, but a policy-required removal of the final
@@ -122,8 +127,20 @@ pub enum ProcessorError {
     PublicationFailed {
         #[source]
         source: Box<ProcessorError>,
-        preserved: Option<crate::job::Artifact>,
+        preserved: Option<Box<crate::job::Artifact>>,
+        /// A final entry this run created whose copy did not finish. It is
+        /// left in place but never reported as a published artifact.
+        incomplete: Option<Box<crate::job::Artifact>>,
     },
+
+    /// The final name was created no-replace, but the copy of the reserved
+    /// inode's contents did not finish. The partial entry is left in place:
+    /// the engine never unlinks by pathname. `artifact` is present only when
+    /// the advertised path still resolved through the pinned parent to the
+    /// file this run created, so a replaced entry or parent is never
+    /// claimed as this run's partial output.
+    #[error("{message}")]
+    IncompleteOutput { artifact: Option<Box<crate::job::Artifact>>, message: String },
 }
 
 /// The full outcome of a run: the succeeded results plus every group's
@@ -147,6 +164,10 @@ pub struct GroupOutcomes {
     pub artifacts: Vec<crate::job::Artifact>,
     /// Recoverable staging files retained after a job failure.
     pub preserved_artifacts: Vec<crate::job::Artifact>,
+    /// Final entries a failed copy left incomplete, retained in place. They
+    /// are never mixed with the published artifacts: the name exists but
+    /// does not hold the completed output, so a retry sees a collision.
+    pub incomplete_artifacts: Vec<crate::job::Artifact>,
     pub input_files: Vec<PathBuf>,
     pub files_moved: bool,
     pub outcome: crate::job::GroupOutcome,
@@ -968,6 +989,7 @@ impl Processor {
                         group: group.name.clone(),
                         artifacts: self.artifacts_for_result(&result),
                         preserved_artifacts: Vec::new(),
+                        incomplete_artifacts: Vec::new(),
                         input_files: result.input_files.clone(),
                         files_moved: result.files_moved,
                         outcome: crate::job::GroupOutcome::Succeeded,
@@ -1021,8 +1043,16 @@ impl Processor {
                                     .into_iter()
                                     .collect()
                             }
-                            ProcessorError::PublicationFailed { preserved, .. } => {
-                                preserved.iter().cloned().collect()
+                            ProcessorError::PublicationFailed { preserved, .. }
+                            | ProcessorError::SidecarFailed { preserved, .. } => {
+                                preserved.iter().map(|artifact| (**artifact).clone()).collect()
+                            }
+                            _ => Vec::new(),
+                        },
+                        incomplete_artifacts: match &e {
+                            ProcessorError::PublicationFailed { incomplete, .. }
+                            | ProcessorError::SidecarFailed { incomplete, .. } => {
+                                incomplete.iter().map(|artifact| (**artifact).clone()).collect()
                             }
                             _ => Vec::new(),
                         },
@@ -1868,10 +1898,13 @@ impl Processor {
                 &staged_sidecar.file,
             );
             if let Err(e) = sidecar_result {
-                return Err(ProcessorError::SidecarFailed {
-                    source: Box::new(e),
-                    artifacts: published,
-                });
+                return Err(Self::sidecar_failure(
+                    e,
+                    published,
+                    &publication_root,
+                    &staged_sidecar.staged_path,
+                    &staged_sidecar.file,
+                ));
             }
             if let Some(artifact) =
                 crate::job::Artifact::from_absolute(&publication_root, &staged_sidecar.final_path)
@@ -2223,6 +2256,82 @@ impl Processor {
         (meta.st_dev as u64, meta.st_ino as u64)
     }
 
+    /// `true` when a failed no-replace link means the filesystem cannot
+    /// create a hard link at all, so the `O_EXCL` descriptor copy is the
+    /// equivalent publication. A FUSE filesystem without hard-link support
+    /// answers the kernel's link request with `ENOSYS`, which surfaces as
+    /// `EPERM`; FAT/exFAT, some SMB and NFS mounts, and a link-count limit
+    /// refuse the same way. Anything else — a swapped staging entry
+    /// (`ENOENT`) or a real permission problem — stays an error.
+    #[cfg(unix)]
+    fn link_refusal_allows_copy(error: &std::io::Error) -> bool {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::EPERM | libc::ENOSYS | libc::EOPNOTSUPP | libc::EXDEV | libc::EMLINK)
+        )
+    }
+
+    /// The incomplete final entry a failed no-replace copy left behind. The
+    /// failure site validates it against the descriptor it created, so a
+    /// replaced entry or parent is never claimed.
+    fn incomplete_artifact(error: &ProcessorError) -> Option<Box<crate::job::Artifact>> {
+        match error {
+            ProcessorError::IncompleteOutput { artifact, .. } => artifact.clone(),
+            _ => None,
+        }
+    }
+
+    /// A stage's artifact, present only when its pathname still resolves
+    /// through a pinned parent to the open descriptor and names a non-empty
+    /// regular file. A replaced, symlinked, or empty stage is not
+    /// recoverable and is not reported.
+    fn recoverable_stage(
+        root: &std::path::Path,
+        staged: &std::path::Path,
+        staged_file: &std::fs::File,
+    ) -> Option<Box<crate::job::Artifact>> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let dirfd = pin_parent_in_root(staged, root)?;
+            let mut meta = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(staged_file.as_raw_fd(), &mut meta) } != 0
+                || meta.st_mode & libc::S_IFMT != libc::S_IFREG
+                || meta.st_size == 0
+            {
+                return None;
+            }
+            if published_file_identity_without_symlinks(staged, &dirfd)
+                != Some(Self::stat_identity(&meta))
+            {
+                return None;
+            }
+            crate::job::Artifact::from_absolute_existing(root, staged).map(Box::new)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (root, staged, staged_file);
+            None
+        }
+    }
+
+    /// Wrap a failed sidecar publication with the artifacts already
+    /// published and the recovery entries the machine result reports: the
+    /// sidecar's retained stage and any incomplete final entry this run
+    /// created.
+    fn sidecar_failure(
+        source: ProcessorError,
+        artifacts: Vec<crate::job::Artifact>,
+        root: &std::path::Path,
+        staged: &std::path::Path,
+        staged_file: &std::fs::File,
+    ) -> ProcessorError {
+        let preserved = Self::recoverable_stage(root, staged, staged_file);
+        let incomplete = Self::incomplete_artifact(&source);
+        ProcessorError::SidecarFailed { source: Box::new(source), artifacts, preserved, incomplete }
+    }
+
     /// Fresh per-attempt staging basename: pid, nanos, and a process-global
     /// counter. Retries and concurrent runs never reuse retained names.
     fn run_staging_base() -> String {
@@ -2311,12 +2420,56 @@ impl Processor {
                     && path_stat.st_mode & libc::S_IFMT == libc::S_IFREG
                     && path_stat.st_ino == fd_meta.st_ino
                     && path_stat.st_dev == fd_meta.st_dev;
-                let published_file;
-                if !path_is_reserved_inode {
-                    // The staging path no longer names our inode: create
-                    // the final name with O_EXCL and copy the reserved
-                    // inode's contents into it. Any pre-existing final
-                    // entry fails with a collision, never a replacement.
+                // No-replace link first: the final name is created by the
+                // link itself, naming the open inode through procfs. Not
+                // every filesystem can create hard links — a FUSE user
+                // share such as Unraid's `shfs` answers the kernel's link
+                // request with `ENOSYS`, which surfaces as `EPERM`, and
+                // FAT/exFAT and some network mounts refuse it too — so any
+                // refusal other than an existing final name falls through
+                // to the descriptor copy, which keeps the no-replace
+                // guarantee through `O_EXCL`.
+                let linked = path_is_reserved_inode
+                    && {
+                        let source = CString::new(format!("/proc/self/fd/{fd}"))
+                            .map_err(|_| self.output_root_escape(staged_path))?;
+                        let linked = unsafe {
+                            libc::linkat(
+                                libc::AT_FDCWD,
+                                source.as_ptr(),
+                                dirfd.0,
+                                final_name.as_ptr(),
+                                libc::AT_SYMLINK_FOLLOW,
+                            )
+                        };
+                        if linked != 0 {
+                            let error = std::io::Error::last_os_error();
+                            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                                return Err(ProcessorError::OutputCollision {
+                                    path: output_path.to_path_buf(),
+                                });
+                            }
+                            if !Self::link_refusal_allows_copy(&error) {
+                                return Err(ProcessorError::OutputDirCreation(format!(
+                                    "Failed to publish merged output {} without replacement: {error}",
+                                    output_path.display()
+                                )));
+                            }
+                            debug!(
+                                "Hard-link publication of {} refused ({error}); copying the reserved inode",
+                                output_path.display()
+                            );
+                        }
+                        linked == 0
+                    };
+                let published_file = if linked {
+                    if retain_audio_pin { staged_file.take() } else { None }
+                } else {
+                    // The staging path no longer names our inode, or the
+                    // filesystem cannot create the hard link: create the
+                    // final name with O_EXCL and copy the reserved inode's
+                    // contents into it. Any pre-existing final entry fails
+                    // with a collision, never a replacement.
                     use std::io::{Seek, SeekFrom};
                     use std::os::fd::FromRawFd;
                     let fd_final = unsafe {
@@ -2353,7 +2506,11 @@ impl Processor {
                     })();
                     match copied {
                         Ok(bytes) if bytes == fd_meta.st_size as u64 => {
-                            published_file = if retain_audio_pin { Some(final_file) } else { None };
+                            if retain_audio_pin {
+                                Some(final_file)
+                            } else {
+                                None
+                            }
                         }
                         other => {
                             // A failed copy retains the partial file: the
@@ -2371,59 +2528,36 @@ impl Processor {
                                 unsafe { libc::fstat(final_file.as_raw_fd(), &mut created_meta) }
                                     == 0
                                     && created_meta.st_mode & libc::S_IFMT == libc::S_IFREG;
-                            let mut current = unsafe { std::mem::zeroed() };
-                            let name_still_ours = created_is_our_fd
-                                && unsafe {
-                                    libc::fstatat(
-                                        dirfd.0,
-                                        final_name.as_ptr(),
-                                        &mut current,
-                                        libc::AT_SYMLINK_NOFOLLOW,
-                                    )
-                                } == 0
-                                && current.st_mode & libc::S_IFMT == libc::S_IFREG
-                                && Self::stat_identity(&current)
-                                    == Self::stat_identity(&created_meta);
-                            let _ = final_file; // dropped: closes fd_final
-                            let diagnosis = if name_still_ours {
-                                "; the partial output was left in place"
+                            // The report is built while the created descriptor
+                            // is still open: the advertised absolute path must
+                            // resolve through the pinned parent, without
+                            // following a symlink, to this run's inode. A
+                            // swapped entry or parent is not claimed.
+                            let still_ours = created_is_our_fd
+                                && published_file_identity_without_symlinks(output_path, &dirfd)
+                                    == Some(Self::stat_identity(&created_meta));
+                            let artifact = if still_ours {
+                                crate::job::Artifact::from_absolute_existing(&root, output_path)
                             } else {
-                                "; the final name now names a foreign entry; the partial \
-                                 output was left in place"
+                                None
                             };
-                            return Err(ProcessorError::OutputDirCreation(format!(
-                                "Failed to publish merged output {}: {other:?}{diagnosis}",
-                                output_path.display()
-                            )));
+                            let _ = final_file; // dropped: closes fd_final
+                            let diagnosis = if still_ours {
+                                "the partial output was left in place"
+                            } else {
+                                "the final name no longer names this run's partial output; \
+                                 the partial output was left in place"
+                            };
+                            return Err(ProcessorError::IncompleteOutput {
+                                artifact: artifact.map(Box::new),
+                                message: format!(
+                                    "Failed to publish merged output {}: {other:?}; {diagnosis}",
+                                    output_path.display()
+                                ),
+                            });
                         }
                     }
-                } else {
-                    // No-replace link: the final name is created by the
-                    // link itself, naming the open inode through procfs.
-                    let source = CString::new(format!("/proc/self/fd/{fd}"))
-                        .map_err(|_| self.output_root_escape(staged_path))?;
-                    let linked = unsafe {
-                        libc::linkat(
-                            libc::AT_FDCWD,
-                            source.as_ptr(),
-                            dirfd.0,
-                            final_name.as_ptr(),
-                            libc::AT_SYMLINK_FOLLOW,
-                        )
-                    };
-                    if linked != 0 {
-                        let error = std::io::Error::last_os_error();
-                        return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
-                            ProcessorError::OutputCollision { path: output_path.to_path_buf() }
-                        } else {
-                            ProcessorError::OutputDirCreation(format!(
-                                "Failed to publish merged output {} without replacement: {error}",
-                                output_path.display()
-                            ))
-                        });
-                    }
-                    published_file = if retain_audio_pin { staged_file.take() } else { None };
-                }
+                };
                 // Leave the stage for caller-owned staging-tree cleanup (B1):
                 // the engine never unlinks staging pathnames.
                 let parent_dir = root_dir.as_ref().map(|_| dirfd);
@@ -2471,8 +2605,10 @@ impl Processor {
                         .flatten()
                         .filter(|root| produced.starts_with(root))
                         .find_map(|root| crate::job::Artifact::from_absolute(root, staged_path))
-                });
-            ProcessorError::PublicationFailed { source: Box::new(source), preserved }
+                })
+                .map(Box::new);
+            let incomplete = Self::incomplete_artifact(&source);
+            ProcessorError::PublicationFailed { source: Box::new(source), preserved, incomplete }
         })
     }
 
@@ -2529,6 +2665,63 @@ impl Processor {
         };
         if linked != 0 {
             let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(ProcessorError::OutputCollision { path: final_sidecar.to_path_buf() });
+            }
+            if Self::link_refusal_allows_copy(&error) {
+                // The same filesystem refusal the media publication handles:
+                // a FUSE user share without hard-link support reports
+                // `EPERM`. The `O_EXCL` copy keeps the no-replace guarantee.
+                debug!(
+                    "Hard-link publication of sidecar {} refused ({error}); copying the reserved inode",
+                    final_sidecar.display()
+                );
+                return self.publish_sidecar_by_copy(
+                    final_sidecar,
+                    &dirfd,
+                    &final_name,
+                    staged_file,
+                    &root,
+                );
+            }
+            return Err(ProcessorError::OutputDirCreation(format!(
+                "Failed to publish sidecar {} without replacement: {error}",
+                final_sidecar.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Copy a staged sidecar's reserved inode into its final name with
+    /// `O_EXCL` when the filesystem refuses the no-replace hard link. A
+    /// pre-existing final entry is a collision, never a replacement, and a
+    /// short copy is diagnosed with the partial entry left in place.
+    #[cfg(unix)]
+    fn publish_sidecar_by_copy(
+        &self,
+        final_sidecar: &std::path::Path,
+        dirfd: &DirFd,
+        final_name: &std::ffi::CString,
+        staged_file: &std::fs::File,
+        root: &std::path::Path,
+    ) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let mut staged_meta = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(staged_file.as_raw_fd(), &mut staged_meta) } != 0 {
+            return Err(self.output_root_escape(final_sidecar));
+        }
+        let fd_final = unsafe {
+            libc::openat(
+                dirfd.0,
+                final_name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        if fd_final < 0 {
+            let error = std::io::Error::last_os_error();
             return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
                 ProcessorError::OutputCollision { path: final_sidecar.to_path_buf() }
             } else {
@@ -2538,7 +2731,47 @@ impl Processor {
                 ))
             });
         }
-        Ok(())
+        let mut final_file = unsafe { std::fs::File::from_raw_fd(fd_final) };
+        let mut source = staged_file;
+        let copied = (|| -> std::io::Result<u64> {
+            source.seek(SeekFrom::Start(0))?;
+            std::io::copy(&mut source, &mut final_file)
+        })();
+        match copied {
+            Ok(bytes) if bytes == staged_meta.st_size as u64 => Ok(()),
+            other => {
+                // The partial entry is ours (opened through the `O_EXCL` fd)
+                // unless another writer replaced the name before this
+                // diagnosis; fstat/fstatat only enrich the report, they never
+                // decide a deletion.
+                let mut created_meta = unsafe { std::mem::zeroed() };
+                let created_is_our_fd =
+                    unsafe { libc::fstat(final_file.as_raw_fd(), &mut created_meta) } == 0
+                        && created_meta.st_mode & libc::S_IFMT == libc::S_IFREG;
+                let still_ours = created_is_our_fd
+                    && published_file_identity_without_symlinks(final_sidecar, dirfd)
+                        == Some(Self::stat_identity(&created_meta));
+                let artifact = if still_ours {
+                    crate::job::Artifact::from_absolute_existing(root, final_sidecar)
+                } else {
+                    None
+                };
+                let _ = final_file; // dropped: closes fd_final
+                let diagnosis = if still_ours {
+                    "the partial output was left in place"
+                } else {
+                    "the final name no longer names this run's partial output; \
+                     the partial output was left in place"
+                };
+                Err(ProcessorError::IncompleteOutput {
+                    artifact: artifact.map(Box::new),
+                    message: format!(
+                        "Failed to publish sidecar {}: {other:?}; {diagnosis}",
+                        final_sidecar.display()
+                    ),
+                })
+            }
+        }
     }
 
     /// Non-unix twin of the pinned `linkat` publication: job execution is
@@ -2748,7 +2981,7 @@ impl Processor {
             libc::openat(
                 dirfd.0,
                 name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
                 0o666,
             )
         }
@@ -4024,6 +4257,22 @@ mod tests {
     #[cfg(unix)]
     fn pub_setup(temp: &TempDir) -> (Processor, PathBuf, PathBuf, PathBuf) {
         let input = create_test_m4b(&temp.path().join("Book"), 5);
+        pub_setup_for_input(temp, &input)
+    }
+
+    /// Publication fixtures that never run FFmpeg: these tests drive
+    /// publication directly, so the input only has to exist.
+    fn pub_setup_for_existing_input(temp: &TempDir) -> (Processor, PathBuf, PathBuf, PathBuf) {
+        let input = temp.path().join("Book/track.m4a");
+        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        std::fs::write(&input, b"source audio").unwrap();
+        pub_setup_for_input(temp, &input)
+    }
+
+    fn pub_setup_for_input(
+        temp: &TempDir,
+        input: &std::path::Path,
+    ) -> (Processor, PathBuf, PathBuf, PathBuf) {
         let output_root = temp.path().join("out");
         let job_path = temp.path().join("job.json");
         let job_json = format!(
@@ -4304,6 +4553,228 @@ mod tests {
         std::fs::write(&replacement, b"replacement audio").unwrap();
         std::fs::rename(replacement, &output).unwrap();
         assert!(!pin.matches_path(&output), "a replacement inode must not inherit the stamp");
+    }
+
+    /// Unraid user shares are a FUSE mount (`shfs`); a FUSE filesystem
+    /// without hard-link support answers the kernel's link request with
+    /// `ENOSYS`, which surfaces as `EPERM`. Publication must still place the
+    /// merged media, at the cost of copying the staged inode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publication_copies_when_filesystem_cannot_hard_link() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDir::new().unwrap();
+        let (processor, _root, output, staged) = pub_setup_for_existing_input(&temp);
+        std::fs::write(&staged, b"staged audio").unwrap();
+        let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
+
+        let publication =
+            crate::tagging::with_syscall_errno(libc::SYS_linkat as i32, libc::EPERM, || {
+                processor.publish_job_output(&output, &staged, staged_file, true)
+            })
+            .expect("a filesystem without hard-link support must still publish");
+
+        assert_eq!(std::fs::read(&output).unwrap(), b"staged audio");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"staged audio", "the stage is retained");
+        let output_meta = std::fs::metadata(&output).unwrap();
+        let staged_meta = std::fs::metadata(&staged).unwrap();
+        assert_ne!(
+            (output_meta.dev(), output_meta.ino()),
+            (staged_meta.dev(), staged_meta.ino()),
+            "the fallback copies the reserved inode instead of linking it"
+        );
+        let pin = PublishedAudioPin {
+            output_path: output.clone(),
+            relative_path: Some("A/Pub.m4b".to_owned()),
+            audio_action: crate::job::AudioAction::StreamCopy,
+            publication_root: publication.root,
+            root_dir: publication.root_dir.expect("stamp attribution root pin"),
+            parent_dir: publication.parent_dir.expect("stamp attribution parent pin"),
+            _file: publication.audio_file.expect("stamped publication retains its descriptor"),
+        };
+        assert!(pin.matches_path(&output), "the copied output names the retained descriptor");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_publication_still_refuses_an_existing_final_name() {
+        let temp = TempDir::new().unwrap();
+        let (processor, _root, output, staged) = pub_setup_for_existing_input(&temp);
+        std::fs::write(&staged, b"staged audio").unwrap();
+        std::fs::write(&output, b"foreign bytes").unwrap();
+        let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
+
+        let error =
+            crate::tagging::with_syscall_errno(libc::SYS_linkat as i32, libc::EPERM, || {
+                processor.publish_job_output(&output, &staged, staged_file, false)
+            })
+            .unwrap_err();
+
+        assert!(error.to_string().contains("refusing to overwrite"), "{error}");
+        assert_eq!(std::fs::read(&output).unwrap(), b"foreign bytes");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"staged audio");
+    }
+
+    /// A copy that fails after the final name was created leaves an
+    /// incomplete entry. It is reported separately from the published
+    /// artifacts, together with the retained (complete) stage.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_copy_reports_the_incomplete_final_entry() {
+        let temp = TempDir::new().unwrap();
+        let (processor, _root, output, staged) = pub_setup_for_existing_input(&temp);
+        std::fs::write(&staged, b"staged audio").unwrap();
+        let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
+
+        // The filesystem refuses the no-replace link, and the copy that
+        // replaces it runs out of space at its first write. Every kernel
+        // copy path is refused with a fallback errno, so the copy reaches
+        // the read/write fallback that fails.
+        let error = crate::tagging::with_syscall_errnos(
+            &[
+                (libc::SYS_linkat as i32, libc::EPERM),
+                (libc::SYS_copy_file_range as i32, libc::EXDEV),
+                (libc::SYS_sendfile as i32, libc::EXDEV),
+                (libc::SYS_write as i32, libc::ENOSPC),
+            ],
+            || processor.publish_job_output(&output, &staged, staged_file, false),
+        )
+        .unwrap_err();
+
+        let ProcessorError::PublicationFailed { preserved, incomplete, .. } = &error else {
+            panic!("unexpected error: {error}");
+        };
+        let preserved = preserved.as_ref().expect("the complete stage is reported");
+        assert!(
+            preserved.relative_path.starts_with("A/.m4b-merge-staging-"),
+            "{}",
+            preserved.relative_path
+        );
+        let incomplete = incomplete.as_ref().expect("the incomplete final entry is reported");
+        assert_eq!(incomplete.relative_path, "A/Pub.m4b");
+        assert!(incomplete.exists);
+        assert!(error.to_string().contains("the partial output was left in place"), "{error}");
+        assert_eq!(
+            std::fs::metadata(&output).unwrap().len(),
+            0,
+            "the partial entry is retained, never unlinked"
+        );
+        assert_eq!(std::fs::read(&staged).unwrap(), b"staged audio");
+    }
+
+    /// The sidecar failure wrapper reports the retained stage and the
+    /// incomplete final entry, and never claims an entry another writer
+    /// replaced. A replaced, symlinked, or empty stage is not recoverable.
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_failure_reports_stage_and_incomplete_entry() {
+        let temp = TempDir::new().unwrap();
+        let (processor, root, output, staged) = pub_setup_for_existing_input(&temp);
+        // Every path is rebuilt from the canonical spelling: a lexical root
+        // check must not fail on a host where the temp directory is reached
+        // through a symlink.
+        let root = std::fs::canonicalize(&root).unwrap();
+        let parent = std::fs::canonicalize(output.parent().unwrap()).unwrap();
+        let output = parent.join(output.file_name().unwrap());
+        let staged = parent.join(staged.file_name().unwrap());
+        let final_sidecar = output.with_extension("chapters.txt");
+        let staged_sidecar = staged.with_extension("chapters.txt");
+        let (mut staged_file, _identity) = processor.create_job_sidecar(&staged_sidecar).unwrap();
+        staged_file.write_all(b"our staged chapters").unwrap();
+        // The failed copy left its partial entry at the final name.
+        std::fs::write(&final_sidecar, b"partial").unwrap();
+        let partial = crate::job::Artifact::from_absolute_existing(&root, &final_sidecar)
+            .expect("the partial entry maps inside the root");
+
+        let error = Processor::sidecar_failure(
+            ProcessorError::IncompleteOutput {
+                artifact: Some(Box::new(partial)),
+                message: "copy failed".to_owned(),
+            },
+            Vec::new(),
+            &root,
+            &staged_sidecar,
+            &staged_file,
+        );
+        let ProcessorError::SidecarFailed { preserved, incomplete, artifacts, .. } = &error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(artifacts.is_empty());
+        let preserved = preserved.as_ref().expect("the staged sidecar is reported");
+        assert!(preserved.relative_path.starts_with("A/.m4b-merge-staging-"));
+        assert!(preserved.relative_path.ends_with(".chapters.txt"));
+        let incomplete = incomplete.as_ref().expect("the incomplete final sidecar is reported");
+        assert_eq!(incomplete.relative_path, "A/Pub.chapters.txt");
+        assert!(incomplete.exists);
+
+        // The wrapper trusts the failure site's validation: no incomplete
+        // entry means a foreign name was not claimed.
+        let error = Processor::sidecar_failure(
+            ProcessorError::IncompleteOutput { artifact: None, message: "copy failed".to_owned() },
+            Vec::new(),
+            &root,
+            &staged_sidecar,
+            &staged_file,
+        );
+        let ProcessorError::SidecarFailed { incomplete, .. } = &error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(incomplete.is_none(), "a foreign replacement is never claimed");
+
+        // A symlink installed at the staging name is not the reserved file.
+        std::fs::remove_file(&staged_sidecar).unwrap();
+        std::os::unix::fs::symlink(&final_sidecar, &staged_sidecar).unwrap();
+        let error = Processor::sidecar_failure(
+            ProcessorError::IncompleteOutput { artifact: None, message: "copy failed".to_owned() },
+            Vec::new(),
+            &root,
+            &staged_sidecar,
+            &staged_file,
+        );
+        let ProcessorError::SidecarFailed { preserved, .. } = &error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(preserved.is_none(), "a replaced stage is not recoverable");
+
+        // An empty staged sidecar contradicts the non-empty recovery
+        // contract, even though its pathname still names the reservation.
+        let empty_sidecar = staged.with_extension("empty.txt");
+        let (empty_file, _identity) = processor.create_job_sidecar(&empty_sidecar).unwrap();
+        let error = Processor::sidecar_failure(
+            ProcessorError::IncompleteOutput { artifact: None, message: "copy failed".to_owned() },
+            Vec::new(),
+            &root,
+            &empty_sidecar,
+            &empty_file,
+        );
+        let ProcessorError::SidecarFailed { preserved, .. } = &error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(preserved.is_none(), "an empty stage is not recoverable");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sidecar_publication_copies_when_filesystem_cannot_hard_link() {
+        let temp = TempDir::new().unwrap();
+        let (processor, _root, output, staged) = pub_setup_for_existing_input(&temp);
+        let final_sidecar = output.with_extension("chapters.txt");
+        let staged_sidecar = staged.with_extension("chapters.txt");
+        let (mut staged_file, _identity) = processor.create_job_sidecar(&staged_sidecar).unwrap();
+        staged_file.write_all(b"our staged chapters").unwrap();
+
+        crate::tagging::with_syscall_errno(libc::SYS_linkat as i32, libc::EPERM, || {
+            processor.publish_staged_sidecar(&final_sidecar, &staged_sidecar, &staged_file)
+        })
+        .unwrap();
+
+        assert_eq!(std::fs::read(&final_sidecar).unwrap(), b"our staged chapters");
+        assert_eq!(
+            std::fs::read(&staged_sidecar).unwrap(),
+            b"our staged chapters",
+            "the stage is retained"
+        );
     }
 
     #[cfg(unix)]
@@ -5158,6 +5629,7 @@ mod tests {
                     group: "A/Pub".to_owned(),
                     artifacts,
                     preserved_artifacts,
+                    incomplete_artifacts: Vec::new(),
                     input_files: Vec::new(),
                     files_moved: false,
                     outcome: crate::job::GroupOutcome::Failed,
@@ -5180,6 +5652,7 @@ mod tests {
                 group: "A/Pub".to_owned(),
                 artifacts: Vec::new(),
                 preserved_artifacts: Vec::new(),
+                incomplete_artifacts: Vec::new(),
                 input_files: Vec::new(),
                 files_moved: false,
                 outcome: crate::job::GroupOutcome::Failed,

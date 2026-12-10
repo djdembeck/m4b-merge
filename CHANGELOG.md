@@ -131,6 +131,18 @@ All notable changes to this project will be documented in this file. See [standa
   - Retry logic honors the `Retry-After` header on 429s
 
 ### Fixed
+- `--job` runs now publish output on filesystems that cannot create hard
+  links — for example an Unraid user share, where the FUSE `shfs` driver
+  answers the kernel's link request with `ENOSYS` and the kernel reports
+  `EPERM`. A refused no-replace link now falls back to creating the final
+  name with `O_EXCL` and copying the reserved staging inode into it, for
+  the media and for its sidecars. Publication stays no-clobber on both
+  paths: an existing final name is still a diagnosed collision. A copy that
+  fails after it created the final name reports that partial entry in the
+  machine result as `incomplete_artifacts` and retains the complete stage;
+  a failed sidecar now reports its retained stage too. Both entries are
+  validated against the descriptor this run holds, so a replaced entry,
+  symlink, or empty stage is not reported.
 - Local cover embedding from a `--job` cover `write` path now works on
   Linux kernels without `openat2` (pre-5.6, for example Synology DSM 7 on
   kernel 4.4): when the syscall is unavailable or a seccomp profile refuses
