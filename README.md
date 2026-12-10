@@ -389,8 +389,16 @@ The caller-facing guarantees:
   stage in `preserved_artifacts`.
 - **No suffixing, no rename**: a taken name is never silently suffixed,
   renamed, or overwritten, at any point.
+- **Hard links are optional**: the final name is claimed with a no-replace
+  hard link when the filesystem supports one, and otherwise the reserved
+  staging inode is copied into a name created with `O_EXCL`. Both are
+  no-clobber, so a filesystem without hard-link support (a FUSE user share
+  such as Unraid's `shfs`, FAT/exFAT, some network mounts) publishes
+  normally, at the cost of one extra copy of the media while the retained
+  stage exists.
 - **Staging entries are never deleted by the engine**: on success, each
-  staging entry remains as a hard link alongside the published output,
+  staging entry remains alongside the published output (the same inode
+  where the filesystem supports hard links),
   owned by the job's staging-tree cleanup, which the caller performs; on
   failure, the completed media stage is retained and reported in
   `preserved_artifacts`. Callers must clean their job-owned staging tree,

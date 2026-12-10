@@ -3116,7 +3116,7 @@ fn is_cross_device_error(err: &std::io::Error) -> bool {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) use tests::with_openat2_errno;
+pub(crate) use tests::{with_openat2_errno, with_syscall_errno};
 
 #[cfg(test)]
 mod tests {
@@ -5919,12 +5919,13 @@ mod tests {
         assert_eq!(tag.album(), Some("New Title"));
     }
 
-    /// Run `f` on a thread whose `openat2` syscall fails with `errno`, the
-    /// way a pre-5.6 kernel (`ENOSYS`) or a seccomp profile that refuses the
-    /// syscall (`EPERM`) behaves. The filter is thread-local and the thread
-    /// exits with the closure, so it cannot leak into other tests.
+    /// Run `f` on a thread where `syscall` fails with `errno`, the way a
+    /// kernel without the syscall (`ENOSYS`), a refusing seccomp profile
+    /// (`EPERM`), or a filesystem that lacks the operation (`EPERM` from a
+    /// FUSE driver, for example) behaves. The filter is thread-local and the
+    /// thread exits with the closure, so it cannot leak into other tests.
     #[cfg(target_os = "linux")]
-    pub(crate) fn with_openat2_errno<T, F>(errno: i32, f: F) -> T
+    pub(crate) fn with_syscall_errno<T, F>(syscall: i32, errno: i32, f: F) -> T
     where
         T: Send,
         F: FnOnce() -> T + Send,
@@ -5933,7 +5934,7 @@ mod tests {
             scope
                 .spawn(move || {
                     // BPF: load the syscall number; return `errno` when it is
-                    // `openat2`, allow everything else.
+                    // `syscall`, allow everything else.
                     const BPF_LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
                     const BPF_JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
                     const BPF_RET_K: u16 = 0x06; // BPF_RET | BPF_K
@@ -5942,12 +5943,7 @@ mod tests {
                     const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
                     let filter = [
                         libc::sock_filter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
-                        libc::sock_filter {
-                            code: BPF_JEQ_K,
-                            jt: 0,
-                            jf: 1,
-                            k: libc::SYS_openat2 as u32,
-                        },
+                        libc::sock_filter { code: BPF_JEQ_K, jt: 0, jf: 1, k: syscall as u32 },
                         libc::sock_filter {
                             code: BPF_RET_K,
                             jt: 0,
@@ -5979,6 +5975,17 @@ mod tests {
                 .join()
                 .unwrap()
         })
+    }
+
+    /// `with_syscall_errno` for `openat2`: a pre-5.6 kernel (`ENOSYS`) or a
+    /// seccomp profile that refuses the syscall (`EPERM`).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_openat2_errno<T, F>(errno: i32, f: F) -> T
+    where
+        T: Send,
+        F: FnOnce() -> T + Send,
+    {
+        with_syscall_errno(libc::SYS_openat2 as i32, errno, f)
     }
 
     /// `with_openat2_errno` for the pre-5.6 `ENOSYS` case.

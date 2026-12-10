@@ -2223,6 +2223,21 @@ impl Processor {
         (meta.st_dev as u64, meta.st_ino as u64)
     }
 
+    /// `true` when a failed no-replace link means the filesystem cannot
+    /// create a hard link at all, so the `O_EXCL` descriptor copy is the
+    /// equivalent publication. A FUSE filesystem without hard-link support
+    /// answers the kernel's link request with `ENOSYS`, which surfaces as
+    /// `EPERM`; FAT/exFAT, some SMB and NFS mounts, and a link-count limit
+    /// refuse the same way. Anything else — a swapped staging entry
+    /// (`ENOENT`) or a real permission problem — stays an error.
+    #[cfg(unix)]
+    fn link_refusal_allows_copy(error: &std::io::Error) -> bool {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::EPERM | libc::ENOSYS | libc::EOPNOTSUPP | libc::EXDEV | libc::EMLINK)
+        )
+    }
+
     /// Fresh per-attempt staging basename: pid, nanos, and a process-global
     /// counter. Retries and concurrent runs never reuse retained names.
     fn run_staging_base() -> String {
@@ -2311,12 +2326,56 @@ impl Processor {
                     && path_stat.st_mode & libc::S_IFMT == libc::S_IFREG
                     && path_stat.st_ino == fd_meta.st_ino
                     && path_stat.st_dev == fd_meta.st_dev;
-                let published_file;
-                if !path_is_reserved_inode {
-                    // The staging path no longer names our inode: create
-                    // the final name with O_EXCL and copy the reserved
-                    // inode's contents into it. Any pre-existing final
-                    // entry fails with a collision, never a replacement.
+                // No-replace link first: the final name is created by the
+                // link itself, naming the open inode through procfs. Not
+                // every filesystem can create hard links — a FUSE user
+                // share such as Unraid's `shfs` answers the kernel's link
+                // request with `ENOSYS`, which surfaces as `EPERM`, and
+                // FAT/exFAT and some network mounts refuse it too — so any
+                // refusal other than an existing final name falls through
+                // to the descriptor copy, which keeps the no-replace
+                // guarantee through `O_EXCL`.
+                let linked = path_is_reserved_inode
+                    && {
+                        let source = CString::new(format!("/proc/self/fd/{fd}"))
+                            .map_err(|_| self.output_root_escape(staged_path))?;
+                        let linked = unsafe {
+                            libc::linkat(
+                                libc::AT_FDCWD,
+                                source.as_ptr(),
+                                dirfd.0,
+                                final_name.as_ptr(),
+                                libc::AT_SYMLINK_FOLLOW,
+                            )
+                        };
+                        if linked != 0 {
+                            let error = std::io::Error::last_os_error();
+                            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                                return Err(ProcessorError::OutputCollision {
+                                    path: output_path.to_path_buf(),
+                                });
+                            }
+                            if !Self::link_refusal_allows_copy(&error) {
+                                return Err(ProcessorError::OutputDirCreation(format!(
+                                    "Failed to publish merged output {} without replacement: {error}",
+                                    output_path.display()
+                                )));
+                            }
+                            debug!(
+                                "Hard-link publication of {} refused ({error}); copying the reserved inode",
+                                output_path.display()
+                            );
+                        }
+                        linked == 0
+                    };
+                let published_file = if linked {
+                    if retain_audio_pin { staged_file.take() } else { None }
+                } else {
+                    // The staging path no longer names our inode, or the
+                    // filesystem cannot create the hard link: create the
+                    // final name with O_EXCL and copy the reserved inode's
+                    // contents into it. Any pre-existing final entry fails
+                    // with a collision, never a replacement.
                     use std::io::{Seek, SeekFrom};
                     use std::os::fd::FromRawFd;
                     let fd_final = unsafe {
@@ -2353,7 +2412,11 @@ impl Processor {
                     })();
                     match copied {
                         Ok(bytes) if bytes == fd_meta.st_size as u64 => {
-                            published_file = if retain_audio_pin { Some(final_file) } else { None };
+                            if retain_audio_pin {
+                                Some(final_file)
+                            } else {
+                                None
+                            }
                         }
                         other => {
                             // A failed copy retains the partial file: the
@@ -2397,33 +2460,7 @@ impl Processor {
                             )));
                         }
                     }
-                } else {
-                    // No-replace link: the final name is created by the
-                    // link itself, naming the open inode through procfs.
-                    let source = CString::new(format!("/proc/self/fd/{fd}"))
-                        .map_err(|_| self.output_root_escape(staged_path))?;
-                    let linked = unsafe {
-                        libc::linkat(
-                            libc::AT_FDCWD,
-                            source.as_ptr(),
-                            dirfd.0,
-                            final_name.as_ptr(),
-                            libc::AT_SYMLINK_FOLLOW,
-                        )
-                    };
-                    if linked != 0 {
-                        let error = std::io::Error::last_os_error();
-                        return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
-                            ProcessorError::OutputCollision { path: output_path.to_path_buf() }
-                        } else {
-                            ProcessorError::OutputDirCreation(format!(
-                                "Failed to publish merged output {} without replacement: {error}",
-                                output_path.display()
-                            ))
-                        });
-                    }
-                    published_file = if retain_audio_pin { staged_file.take() } else { None };
-                }
+                };
                 // Leave the stage for caller-owned staging-tree cleanup (B1):
                 // the engine never unlinks staging pathnames.
                 let parent_dir = root_dir.as_ref().map(|_| dirfd);
@@ -2529,6 +2566,61 @@ impl Processor {
         };
         if linked != 0 {
             let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(ProcessorError::OutputCollision { path: final_sidecar.to_path_buf() });
+            }
+            if Self::link_refusal_allows_copy(&error) {
+                // The same filesystem refusal the media publication handles:
+                // a FUSE user share without hard-link support reports
+                // `EPERM`. The `O_EXCL` copy keeps the no-replace guarantee.
+                debug!(
+                    "Hard-link publication of sidecar {} refused ({error}); copying the reserved inode",
+                    final_sidecar.display()
+                );
+                return self.publish_sidecar_by_copy(
+                    final_sidecar,
+                    &dirfd,
+                    &final_name,
+                    staged_file,
+                );
+            }
+            return Err(ProcessorError::OutputDirCreation(format!(
+                "Failed to publish sidecar {} without replacement: {error}",
+                final_sidecar.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Copy a staged sidecar's reserved inode into its final name with
+    /// `O_EXCL` when the filesystem refuses the no-replace hard link. A
+    /// pre-existing final entry is a collision, never a replacement, and a
+    /// short copy is diagnosed with the partial entry left in place.
+    #[cfg(unix)]
+    fn publish_sidecar_by_copy(
+        &self,
+        final_sidecar: &std::path::Path,
+        dirfd: &DirFd,
+        final_name: &std::ffi::CString,
+        staged_file: &std::fs::File,
+    ) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let mut staged_meta = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(staged_file.as_raw_fd(), &mut staged_meta) } != 0 {
+            return Err(self.output_root_escape(final_sidecar));
+        }
+        let fd_final = unsafe {
+            libc::openat(
+                dirfd.0,
+                final_name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        if fd_final < 0 {
+            let error = std::io::Error::last_os_error();
             return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
                 ProcessorError::OutputCollision { path: final_sidecar.to_path_buf() }
             } else {
@@ -2538,7 +2630,22 @@ impl Processor {
                 ))
             });
         }
-        Ok(())
+        let mut final_file = unsafe { std::fs::File::from_raw_fd(fd_final) };
+        let mut source = staged_file;
+        let copied = (|| -> std::io::Result<u64> {
+            source.seek(SeekFrom::Start(0))?;
+            std::io::copy(&mut source, &mut final_file)
+        })();
+        match copied {
+            Ok(bytes) if bytes == staged_meta.st_size as u64 => Ok(()),
+            other => {
+                let _ = final_file; // dropped: closes fd_final
+                Err(ProcessorError::OutputDirCreation(format!(
+                    "Failed to publish sidecar {}: {other:?}; the partial output was left in place",
+                    final_sidecar.display()
+                )))
+            }
+        }
     }
 
     /// Non-unix twin of the pinned `linkat` publication: job execution is
@@ -2748,7 +2855,7 @@ impl Processor {
             libc::openat(
                 dirfd.0,
                 name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
                 0o666,
             )
         }
@@ -4024,6 +4131,22 @@ mod tests {
     #[cfg(unix)]
     fn pub_setup(temp: &TempDir) -> (Processor, PathBuf, PathBuf, PathBuf) {
         let input = create_test_m4b(&temp.path().join("Book"), 5);
+        pub_setup_for_input(temp, &input)
+    }
+
+    /// Publication fixtures that never run FFmpeg: these tests drive
+    /// publication directly, so the input only has to exist.
+    fn pub_setup_for_existing_input(temp: &TempDir) -> (Processor, PathBuf, PathBuf, PathBuf) {
+        let input = temp.path().join("Book/track.m4a");
+        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        std::fs::write(&input, b"source audio").unwrap();
+        pub_setup_for_input(temp, &input)
+    }
+
+    fn pub_setup_for_input(
+        temp: &TempDir,
+        input: &std::path::Path,
+    ) -> (Processor, PathBuf, PathBuf, PathBuf) {
         let output_root = temp.path().join("out");
         let job_path = temp.path().join("job.json");
         let job_json = format!(
@@ -4304,6 +4427,90 @@ mod tests {
         std::fs::write(&replacement, b"replacement audio").unwrap();
         std::fs::rename(replacement, &output).unwrap();
         assert!(!pin.matches_path(&output), "a replacement inode must not inherit the stamp");
+    }
+
+    /// Unraid user shares are a FUSE mount (`shfs`); a FUSE filesystem
+    /// without hard-link support answers the kernel's link request with
+    /// `ENOSYS`, which surfaces as `EPERM`. Publication must still place the
+    /// merged media, at the cost of copying the staged inode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publication_copies_when_filesystem_cannot_hard_link() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDir::new().unwrap();
+        let (processor, _root, output, staged) = pub_setup_for_existing_input(&temp);
+        std::fs::write(&staged, b"staged audio").unwrap();
+        let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
+
+        let publication =
+            crate::tagging::with_syscall_errno(libc::SYS_linkat as i32, libc::EPERM, || {
+                processor.publish_job_output(&output, &staged, staged_file, true)
+            })
+            .expect("a filesystem without hard-link support must still publish");
+
+        assert_eq!(std::fs::read(&output).unwrap(), b"staged audio");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"staged audio", "the stage is retained");
+        let output_meta = std::fs::metadata(&output).unwrap();
+        let staged_meta = std::fs::metadata(&staged).unwrap();
+        assert_ne!(
+            (output_meta.dev(), output_meta.ino()),
+            (staged_meta.dev(), staged_meta.ino()),
+            "the fallback copies the reserved inode instead of linking it"
+        );
+        let pin = PublishedAudioPin {
+            output_path: output.clone(),
+            relative_path: Some("A/Pub.m4b".to_owned()),
+            audio_action: crate::job::AudioAction::StreamCopy,
+            publication_root: publication.root,
+            root_dir: publication.root_dir.expect("stamp attribution root pin"),
+            parent_dir: publication.parent_dir.expect("stamp attribution parent pin"),
+            _file: publication.audio_file.expect("stamped publication retains its descriptor"),
+        };
+        assert!(pin.matches_path(&output), "the copied output names the retained descriptor");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_publication_still_refuses_an_existing_final_name() {
+        let temp = TempDir::new().unwrap();
+        let (processor, _root, output, staged) = pub_setup_for_existing_input(&temp);
+        std::fs::write(&staged, b"staged audio").unwrap();
+        std::fs::write(&output, b"foreign bytes").unwrap();
+        let staged_file = std::fs::OpenOptions::new().read(true).write(true).open(&staged).unwrap();
+
+        let error =
+            crate::tagging::with_syscall_errno(libc::SYS_linkat as i32, libc::EPERM, || {
+                processor.publish_job_output(&output, &staged, staged_file, false)
+            })
+            .unwrap_err();
+
+        assert!(error.to_string().contains("refusing to overwrite"), "{error}");
+        assert_eq!(std::fs::read(&output).unwrap(), b"foreign bytes");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"staged audio");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sidecar_publication_copies_when_filesystem_cannot_hard_link() {
+        let temp = TempDir::new().unwrap();
+        let (processor, _root, output, staged) = pub_setup_for_existing_input(&temp);
+        let final_sidecar = output.with_extension("chapters.txt");
+        let staged_sidecar = staged.with_extension("chapters.txt");
+        let (mut staged_file, _identity) = processor.create_job_sidecar(&staged_sidecar).unwrap();
+        staged_file.write_all(b"our staged chapters").unwrap();
+
+        crate::tagging::with_syscall_errno(libc::SYS_linkat as i32, libc::EPERM, || {
+            processor.publish_staged_sidecar(&final_sidecar, &staged_sidecar, &staged_file)
+        })
+        .unwrap();
+
+        assert_eq!(std::fs::read(&final_sidecar).unwrap(), b"our staged chapters");
+        assert_eq!(
+            std::fs::read(&staged_sidecar).unwrap(),
+            b"our staged chapters",
+            "the stage is retained"
+        );
     }
 
     #[cfg(unix)]
