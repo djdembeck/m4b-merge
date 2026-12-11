@@ -736,18 +736,23 @@ impl Tagger {
             // series while a reader using the new atoms sees none. Drop the
             // marker-recorded generated entry, any recognized legacy `Series:`
             // segment, and the marker; unrelated grouping text and legacy
-            // narrator text are left untouched. Only rewrite the grouping atom
-            // when something was actually removed, and keep the original text
-            // of retained segments (trimming only classifies a legacy entry).
+            // narrator text are left untouched. The rebuild iterates the
+            // marker-stripped value, so the marker-owned entry is never
+            // reinserted, and keeps the original text of retained segments
+            // (trimming only classifies a legacy entry). The grouping atom is
+            // rewritten only when something was actually removed; the ownership
+            // marker is cleared independently, so a stale marker left by another
+            // tagger is always removed on a series-clearing retag.
             let grouping = tag.grouping().unwrap_or_default();
             let marker = Self::series_grouping_marker(tag);
             let without_marker = Self::grouping_without_marker_entry(grouping, marker.as_deref());
             let marker_removed = without_marker != grouping;
-            // Classify each original segment: a trimmed `Series:` prefix marks
-            // a legacy series entry to drop; everything else is kept verbatim.
+            // Classify each marker-stripped segment: a trimmed `Series:` prefix
+            // marks a legacy series entry to drop; everything else is kept
+            // verbatim.
             let mut kept: Vec<String> = Vec::new();
             let mut dropped_legacy = false;
-            for segment in grouping.split(" | ") {
+            for segment in without_marker.split(" | ") {
                 let trimmed = segment.trim();
                 if trimmed.starts_with("Series:") {
                     dropped_legacy = true;
@@ -761,6 +766,12 @@ impl Tagger {
                 } else {
                     tag.set_grouping(kept.join(" | "));
                 }
+            }
+            // Clear the ownership marker independently of the grouping rewrite:
+            // a series-clearing retag always removes it, even when the current
+            // grouping no longer matches the marker (another tagger may have
+            // replaced ©grp and left a stale marker behind).
+            if marker.is_some() {
                 Self::set_series_grouping_marker(tag, None);
             }
         }
@@ -4098,6 +4109,53 @@ mod tests {
             tag.grouping(),
             Some("  Reading List  "),
             "unrelated grouping text is preserved verbatim"
+        );
+    }
+
+    #[test]
+    fn test_apply_metadata_removes_marker_owned_grouping_entry_on_series_clear() {
+        // A full retag with no series or narrators removes the marker-owned
+        // generated grouping entry (which has no `Series:` prefix) while
+        // preserving unrelated grouping text verbatim.
+        let metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
+
+        let mut tag = mp4ameta::Tag::default();
+        tag.set_grouping("Reading List | Old Series #1");
+        Tagger::set_series_grouping_marker(&mut tag, Some("Old Series #1"));
+
+        Tagger::apply_metadata(&mut tag, &metadata);
+
+        assert_eq!(
+            tag.grouping(),
+            Some("Reading List"),
+            "the marker-owned entry is removed, unrelated text kept"
+        );
+        assert!(Tagger::series_grouping_marker(&tag).is_none(), "the ownership marker is cleared");
+    }
+
+    #[test]
+    fn test_apply_metadata_clears_stale_marker_when_grouping_replaced() {
+        // Another tagger may replace ©grp while leaving a stale ownership
+        // marker. A series-clearing retag clears the marker independently of
+        // the grouping rewrite, so a later series write does not delete the
+        // user's now-unmarked grouping text as engine-owned.
+        let metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
+
+        let mut tag = mp4ameta::Tag::default();
+        // ©grp no longer contains the marker value; the marker is stale.
+        tag.set_grouping("Reading List");
+        Tagger::set_series_grouping_marker(&mut tag, Some("Old Series #1"));
+
+        Tagger::apply_metadata(&mut tag, &metadata);
+
+        assert_eq!(
+            tag.grouping(),
+            Some("Reading List"),
+            "unrelated grouping text is preserved verbatim"
+        );
+        assert!(
+            Tagger::series_grouping_marker(&tag).is_none(),
+            "the stale ownership marker is cleared"
         );
     }
 
