@@ -330,6 +330,8 @@ struct ApiBookResponse {
     narrators: Vec<ApiPerson>,
     #[serde(default, rename = "seriesPrimary")]
     series_primary: Option<ApiSeries>,
+    #[serde(default, rename = "seriesSecondary")]
+    series_secondary: Option<ApiSeries>,
     #[serde(default)]
     summary: Option<String>,
     #[serde(default)]
@@ -338,6 +340,9 @@ struct ApiBookResponse {
     release_date: Option<String>,
     #[serde(default, rename = "publisherName")]
     publisher_name: Option<String>,
+    /// The book's language (the freeform `language` atom source).
+    #[serde(default)]
+    language: Option<String>,
     #[serde(default)]
     image: Option<String>,
 }
@@ -350,13 +355,23 @@ impl ApiBookResponse {
             .and_then(|date| date.split('-').next())
             .and_then(|year_str| year_str.parse().ok());
 
-        let series_name =
-            self.series_primary.as_ref().map(|s| s.name.clone()).filter(|name| !name.is_empty());
-        let series_position = self
-            .series_primary
-            .as_ref()
-            .and_then(|s| s.position.clone())
-            .filter(|position| !position.is_empty());
+        // The series list carries every series the response names, in
+        // response order: the primary first, then the secondary when present.
+        // A blank name is absent, matching the other supplied fields.
+        let mut series: Vec<crate::metadata::SeriesEntry> = Vec::new();
+        for api_series in [self.series_primary, self.series_secondary].into_iter().flatten() {
+            let name = api_series.name.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let position = api_series
+                .position
+                .as_deref()
+                .map(str::trim)
+                .filter(|position| !position.is_empty())
+                .map(str::to_string);
+            series.push(crate::metadata::SeriesEntry { name, position });
+        }
 
         // The response's own ASIN is the book's ASIN (trimmed; a blank value
         // is treated as absent). It is kept distinct from `metadata_id`,
@@ -373,8 +388,7 @@ impl ApiBookResponse {
             subtitle: self.subtitle,
             authors: self.authors.into_iter().map(|a| a.name).collect(),
             narrators: self.narrators.into_iter().map(|n| n.name).collect(),
-            series_name,
-            series_position,
+            series,
             description: self.summary.as_deref().map(strip_html).unwrap_or_default(),
             genres: self.genres.into_iter().map(|g| g.name).collect(),
             year,
@@ -384,6 +398,15 @@ impl ApiBookResponse {
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .map(str::to_string),
+            language: self
+                .language
+                .as_deref()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string),
+            // Decision 8 names only the AudiobookDB release ISBN for provider
+            // mode: audnexus carries no ISBN field to decode.
+            isbn: None,
             cover_url: self.image,
             chapters: Vec::new(),
         }
@@ -711,8 +734,13 @@ mod tests {
 
         let response: ApiBookResponse = serde_json::from_str(json).unwrap();
         let metadata = response.into_book_metadata();
-        assert_eq!(metadata.series_name.as_deref(), Some("Harry Potter"));
-        assert_eq!(metadata.series_position.as_deref(), Some("1"));
+        // The series list carries the primary first, then the secondary.
+        assert_eq!(metadata.series.len(), 2);
+        assert_eq!(metadata.series[0].name, "Harry Potter");
+        assert_eq!(metadata.series[0].position.as_deref(), Some("1"));
+        assert_eq!(metadata.series[1].name, "Wizarding World Collection");
+        assert_eq!(metadata.series[1].position.as_deref(), Some("1"));
+        assert_eq!(metadata.first_series().map(|s| s.name.as_str()), Some("Harry Potter"));
     }
 
     #[test]
@@ -725,8 +753,9 @@ mod tests {
 
         let response: ApiBookResponse = serde_json::from_str(json).unwrap();
         let metadata = response.into_book_metadata();
-        assert_eq!(metadata.series_name.as_deref(), Some("Solo"));
-        assert_eq!(metadata.series_position, None);
+        assert_eq!(metadata.series.len(), 1);
+        assert_eq!(metadata.series[0].name, "Solo");
+        assert_eq!(metadata.series[0].position, None);
     }
 
     #[test]
@@ -738,8 +767,34 @@ mod tests {
 
         let response: ApiBookResponse = serde_json::from_str(json).unwrap();
         let metadata = response.into_book_metadata();
-        assert_eq!(metadata.series_name, None);
-        assert_eq!(metadata.series_position, None);
+        assert!(metadata.series.is_empty());
+        assert!(metadata.first_series().is_none());
+    }
+
+    #[test]
+    fn test_audnexus_language_maps_to_metadata() {
+        // The response's language string maps into the metadata the freeform
+        // language atom carries; a missing or blank language is absent.
+        let json = r#"{
+            "asin": "B08XYZ1234",
+            "title": "T",
+            "language": "english"
+        }"#;
+
+        let response: ApiBookResponse = serde_json::from_str(json).unwrap();
+        let metadata = response.into_book_metadata();
+        assert_eq!(metadata.language.as_deref(), Some("english"));
+
+        // Blank language is absent, not written as an empty string.
+        let blank: ApiBookResponse =
+            serde_json::from_str(r#"{"asin": "B08XYZ1234", "title": "T", "language": "  "}"#)
+                .unwrap();
+        assert_eq!(blank.into_book_metadata().language, None);
+
+        // Absent language stays absent.
+        let absent: ApiBookResponse =
+            serde_json::from_str(r#"{"asin": "B08XYZ1234", "title": "T"}"#).unwrap();
+        assert_eq!(absent.into_book_metadata().language, None);
     }
 
     #[test]
@@ -785,8 +840,9 @@ mod tests {
         assert_eq!(metadata.narrators.len(), 2);
         assert_eq!(metadata.narrators[0], "Luke Treadaway");
         assert_eq!(metadata.narrators[1], "Krysten Ritter");
-        assert_eq!(metadata.series_name, Some("Black Book".to_string()));
-        assert_eq!(metadata.series_position, Some("2".to_string()));
+        assert_eq!(metadata.series.len(), 1);
+        assert_eq!(metadata.series[0].name, "Black Book");
+        assert_eq!(metadata.series[0].position.as_deref(), Some("2"));
         assert_eq!(metadata.year, Some(2020));
         assert!(metadata.chapters.is_empty(), "chapters come from the chapters endpoint");
     }
