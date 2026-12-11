@@ -345,16 +345,12 @@ fn token_value(kind: TokenKind, metadata: &BookMetadata) -> String {
             .filter(|s| !s.is_empty())
             .unwrap_or_default()
             .to_string(),
-        TokenKind::SeriesName => metadata
-            .series_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_default()
-            .to_string(),
+        TokenKind::SeriesName => {
+            metadata.first_series().map(|entry| entry.name.trim().to_string()).unwrap_or_default()
+        }
         TokenKind::SeriesPosition => metadata
-            .series_position
-            .as_deref()
+            .first_series()
+            .and_then(|entry| entry.position.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_default()
@@ -434,7 +430,7 @@ mod tests {
             .add_narrator("The Narrator")
             .add_genre("Mystery")
             .with_subtitle("A Subtitle")
-            .with_series("The Series", "1")
+            .with_series("The Series", Some("1".to_string()))
             .with_year(2021)
     }
 
@@ -531,8 +527,7 @@ mod tests {
         // A literal-only prefix in the token's own segment goes with it.
         let result = PathResolver::resolve("{author}/Disc {series_position}/{title}", &m).unwrap();
         assert_eq!(result, "The Author/The Book");
-        let mut positioned = m;
-        positioned.series_position = Some("2".to_string());
+        let positioned = m.with_series("The Series", Some("2".to_string()));
         let result =
             PathResolver::resolve("{author}/Disc {series_position}/{title}", &positioned).unwrap();
         assert_eq!(result, "The Author/Disc 2/The Book");
@@ -636,8 +631,7 @@ mod tests {
     fn missing_values_contribute_no_segments() {
         let mut m = meta();
         m.subtitle = None;
-        m.series_name = None;
-        m.series_position = None;
+        m.series.clear();
         m.year = None;
         m.genres.clear();
         m.book_id.clear();

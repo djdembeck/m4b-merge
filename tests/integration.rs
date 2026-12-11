@@ -165,7 +165,7 @@ fn test_machine_setup_failures_emit_parseable_json() {
     std::fs::write(
         &job_path,
         format!(
-            r#"{{ "schema_version": 1, "inputs": ["{dummy_str}"],
+            r#"{{ "schema_version": 2, "inputs": ["{dummy_str}"],
                   "input_supplied": {{ "title": "The Test Book" }},
                   "output_root": {:?} }}"#,
             temp_dir.path().join("output")
@@ -840,7 +840,7 @@ fn test_job_supplied_metadata_cli_end_to_end() {
     // would fail. The other fields default to `preserve`, a no-op here.
     let job_path = temp_dir.path().join("job.json");
     let job_json = format!(
-        r#"{{ "schema_version": 1,
+        r#"{{ "schema_version": 2,
              "inputs": [{:?}],
              "input_supplied": {{ "title": "The Test Book",
                                   "authors": ["Jane Author"] }},

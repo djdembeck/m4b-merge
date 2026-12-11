@@ -90,6 +90,8 @@ impl Capabilities {
                     "genres",
                     "year",
                     "publisher",
+                    "language",
+                    "isbn",
                 ],
             },
             cover_policies: CoverPolicies {
@@ -198,7 +200,7 @@ mod tests {
         let caps = Capabilities::build();
         let json = caps.to_json();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["schema_version"], 2);
         assert_eq!(parsed["resolver_version"], RESOLVER_VERSION);
         assert_eq!(parsed["processing_stamps"], serde_json::json!(["bragibooks_v1"]));
         assert_eq!(parsed["engine_stamp"], true);
@@ -236,13 +238,17 @@ mod tests {
             parsed["extra_atom_policies"]["variants"],
             serde_json::json!(["preserve", "clear"])
         );
-        // `publisher` is a scalar field the job vocabulary accepts.
-        assert!(
-            parsed["field_policies"]["scalar_fields"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f.as_str() == Some("publisher"))
-        );
+        // `publisher`, `language`, and `isbn` are scalar fields the job
+        // vocabulary accepts.
+        for field in ["publisher", "language", "isbn"] {
+            assert!(
+                parsed["field_policies"]["scalar_fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.as_str() == Some(field)),
+                "{field} must be advertised"
+            );
+        }
     }
 }

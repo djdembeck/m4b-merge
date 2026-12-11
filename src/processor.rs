@@ -3408,15 +3408,20 @@ impl Processor {
         }
 
         // Replace {series_name} or remove if none (trimmed)
-        if let Some(series) = &metadata.series_name {
-            result = result.replace("{series_name}", series.trim());
+        if let Some(entry) = metadata.first_series() {
+            result = result.replace("{series_name}", entry.name.trim());
         } else {
             result = result.replace("{series_name}", "");
         }
 
         // Replace {series_position} or remove if none (trimmed)
-        if let Some(pos) = &metadata.series_position {
-            result = result.replace("{series_position}", pos.trim());
+        if let Some(pos) = metadata
+            .first_series()
+            .and_then(|entry| entry.position.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            result = result.replace("{series_position}", pos);
         } else {
             result = result.replace("{series_position}", "");
         }
@@ -3537,7 +3542,7 @@ mod tests {
         let root = temp.path().join("out");
         let job_path = temp.path().join("job.json");
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}], "input_supplied": {{ "title": "Refused", "authors": ["A"] }}, "output_root": {:?} }}"#,
+            r#"{{ "schema_version": 2, "inputs": [{:?}], "input_supplied": {{ "title": "Refused", "authors": ["A"] }}, "output_root": {:?} }}"#,
             input, root
         );
         std::fs::write(&job_path, &job_json).unwrap();
@@ -3978,7 +3983,7 @@ mod tests {
 
         let job_path = temp_dir.path().join("job.json");
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}],
+            r#"{{ "schema_version": 2, "inputs": [{:?}],
                   "input_supplied": {{ "title": "T", "authors": ["A"] }},
                   "output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
             input_path.join("chapter1.mp3"),
@@ -4027,7 +4032,7 @@ mod tests {
         // All default policies (preserve), supplied base: no catalog, no
         // provider chapters, so the chapter list is generated per input track.
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}],
+            r#"{{ "schema_version": 2, "inputs": [{:?}],
                   "input_supplied": {{ "title": "The Book", "authors": ["The Author"] }},
                   "output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
             input, output_root
@@ -4064,7 +4069,7 @@ mod tests {
         let output_root = temp_dir.path().join("out");
         let job_path = temp_dir.path().join("job.json");
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}],"input_supplied": {{ "title": "Parity", "authors": ["PA"],"subtitle": "SS", "year": 2019 }},"output_root": {:?},"path_format": "{{author}}/{{title}} - {{subtitle}} ({{year}})" }}"#,
+            r#"{{ "schema_version": 2, "inputs": [{:?}],"input_supplied": {{ "title": "Parity", "authors": ["PA"],"subtitle": "SS", "year": 2019 }},"output_root": {:?},"path_format": "{{author}}/{{title}} - {{subtitle}} ({{year}})" }}"#,
             input, output_root
         );
         std::fs::write(&job_path, job_json).unwrap();
@@ -4101,7 +4106,7 @@ mod tests {
         let output_root = temp_dir.path().join("out");
         let job_path = temp_dir.path().join("job.json");
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}],"input_supplied": {{ "title": "Clash", "authors": ["A"] }},"output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
+            r#"{{ "schema_version": 2, "inputs": [{:?}],"input_supplied": {{ "title": "Clash", "authors": ["A"] }},"output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
             input, output_root
         );
         std::fs::write(&job_path, job_json).unwrap();
@@ -4161,7 +4166,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let job_path = temp_dir.path().join("job.json");
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}],"input_supplied": {{ "title": "Esc", "authors": ["A"] }},"output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
+            r#"{{ "schema_version": 2, "inputs": [{:?}],"input_supplied": {{ "title": "Esc", "authors": ["A"] }},"output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
             input, output_root
         );
         std::fs::write(&job_path, job_json).unwrap();
@@ -4222,7 +4227,7 @@ mod tests {
         let input = create_test_m4b(&temp_dir.path().join("Book"), 5);
         let job_path = temp_dir.path().join("job.json");
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}], "input_supplied": {{ "title": "X", "authors": ["A"] }}, "output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
+            r#"{{ "schema_version": 2, "inputs": [{:?}], "input_supplied": {{ "title": "X", "authors": ["A"] }}, "output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
             input, output_root
         );
         std::fs::write(&job_path, job_json).unwrap();
@@ -4276,7 +4281,7 @@ mod tests {
         let output_root = temp.path().join("out");
         let job_path = temp.path().join("job.json");
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}], "input_supplied": {{ "title": "Pub", "authors": ["A"] }}, "output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
+            r#"{{ "schema_version": 2, "inputs": [{:?}], "input_supplied": {{ "title": "Pub", "authors": ["A"] }}, "output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
             input, output_root
         );
         std::fs::write(&job_path, job_json).unwrap();
@@ -5367,7 +5372,7 @@ mod tests {
         fn job_processor(temp: &TempDir, root: &std::path::Path, input: &Path) -> Processor {
             let job_path = temp.path().join("job.json");
             let job_json = format!(
-                r#"{{ "schema_version": 1, "inputs": [{:?}], "input_supplied": {{ "title": "Shared", "authors": ["A"] }}, "output_root": {:?}, "path_format": "{{author}}/{{title}}", "chapters": {{ "write": null }} }}"#,
+                r#"{{ "schema_version": 2, "inputs": [{:?}], "input_supplied": {{ "title": "Shared", "authors": ["A"] }}, "output_root": {:?}, "path_format": "{{author}}/{{title}}", "chapters": {{ "write": null }} }}"#,
                 input, root
             );
             std::fs::write(&job_path, &job_json).unwrap();
@@ -5971,7 +5976,7 @@ mod tests {
         std::os::unix::fs::symlink(&original, &root).unwrap();
         let job_path = temp.path().join("job.json");
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}], "input_supplied": {{ "title": "Pub", "authors": ["A"] }}, "output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
+            r#"{{ "schema_version": 2, "inputs": [{:?}], "input_supplied": {{ "title": "Pub", "authors": ["A"] }}, "output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
             input, root
         );
         std::fs::write(&job_path, job_json).unwrap();
@@ -6007,7 +6012,7 @@ mod tests {
         let root = temp.path().join("out");
         let job_path = temp.path().join("job.json");
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}], "input_supplied": {{ "title": "Empty", "authors": ["A"] }}, "output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
+            r#"{{ "schema_version": 2, "inputs": [{:?}], "input_supplied": {{ "title": "Empty", "authors": ["A"] }}, "output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
             input, root
         );
         std::fs::write(&job_path, job_json).unwrap();
@@ -6049,7 +6054,7 @@ mod tests {
         let output_root = temp_dir.path().join("out");
         let job_path = temp_dir.path().join("job.json");
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}],"input_supplied": {{ "title": "T", "authors": ["A"] }},"output_root": {:?} }}"#,
+            r#"{{ "schema_version": 2, "inputs": [{:?}],"input_supplied": {{ "title": "T", "authors": ["A"] }},"output_root": {:?} }}"#,
             input, output_root
         );
         std::fs::write(&job_path, job_json).unwrap();
@@ -6090,7 +6095,7 @@ mod tests {
         let output_root = temp_dir.path().join("out");
         let job_path = temp_dir.path().join("job.json");
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}],"input_supplied": {{ "title": "Cov", "authors": ["A"] }},"cover": "preserve", "output_root": {:?} }}"#,
+            r#"{{ "schema_version": 2, "inputs": [{:?}],"input_supplied": {{ "title": "Cov", "authors": ["A"] }},"cover": "preserve", "output_root": {:?} }}"#,
             input, output_root
         );
         std::fs::write(&job_path, job_json).unwrap();
@@ -6129,7 +6134,7 @@ mod tests {
         let output_root = temp_dir.path().join("out");
         let job_path = temp_dir.path().join("job.json");
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}],
+            r#"{{ "schema_version": 2, "inputs": [{:?}],
                   "input_supplied": {{ "title": "Multi Track", "authors": ["A"] }},
                   "output_root": {:?}, "path_format": "{{author}}/{{title}}" }}"#,
             book_dir, output_root
@@ -6158,7 +6163,7 @@ mod tests {
         let cfg_completed = temp_dir.path().join("cfg-done");
         let job_path = temp_dir.path().join("job.json");
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}],
+            r#"{{ "schema_version": 2, "inputs": [{:?}],
                   "input_supplied": {{ "title": "Done Book", "authors": ["A"] }},
                   "output_root": {:?}, "path_format": "{{author}}/{{title}}",
                   "completed_directory": {:?} }}"#,
@@ -6348,7 +6353,7 @@ mod tests {
         // A non-`abc123def456` id resolves to the stub's single 0–10s chapter,
         // so the provider `total_duration()` is 10s, not the input's 30s.
         let job_json = format!(
-            r#"{{ "schema_version": 1, "inputs": [{:?}],
+            r#"{{ "schema_version": 2, "inputs": [{:?}],
                   "input_provider": {{"book_id": "jobprovider0001"}},
                   "output_root": {:?}, "path_format": "{{author}}/{{title}}",
                   "chapters": {{"write": {{"chapters": [
@@ -6530,7 +6535,7 @@ mod tests {
         std::fs::write(&sidecar, "stale\n").unwrap();
 
         let job: crate::job::Job = serde_json::from_str(&format!(
-            r#"{{ "schema_version": 1, "inputs": ["{}"],
+            r#"{{ "schema_version": 2, "inputs": ["{}"],
                     "input_supplied": {{"title": "P", "authors": ["A"]}},
                     "output_root": "{}", "path_format": "{{author}}/{{title}}",
                     "chapters": "preserve", "cover": "preserve" }}"#,
@@ -6581,7 +6586,7 @@ mod tests {
         std::fs::write(&foreign_sidecar, "foreign\n").unwrap();
 
         let job: crate::job::Job = serde_json::from_str(&format!(
-            r#"{{ "schema_version": 1, "inputs": ["{}"],
+            r#"{{ "schema_version": 2, "inputs": ["{}"],
                     "input_supplied": {{"title": "P", "authors": ["A"]}},
                     "output_root": "{}", "path_format": "{{author}}/{{title}}",
                     "chapters": "clear" }}"#,
@@ -6648,7 +6653,7 @@ mod tests {
             tag.write_to_path(&input).unwrap();
 
             let job: crate::job::Job = serde_json::from_str(&format!(
-                r#"{{ "schema_version": 1, "inputs": ["{input}"],
+                r#"{{ "schema_version": 2, "inputs": ["{input}"],
                         "input_supplied": {{"title": "{title}", "authors": ["A"]}},
                         "output_root": "{root}", "path_format": "{{author}}/{{title}}",
                         {field} }}"#,
@@ -6704,7 +6709,7 @@ mod tests {
         let f2 = create_test_m4b(&book_dir2, 5);
 
         let job: crate::job::Job = serde_json::from_str(&format!(
-            r#"{{ "schema_version": 1, "inputs": ["{a}", "{b}"],
+            r#"{{ "schema_version": 2, "inputs": ["{a}", "{b}"],
                     "input_supplied": {{"title": "P", "authors": ["A"]}},
                     "output_root": "{root}", "path_format": "{{author}}/{{title}}",
                     "cover": "preserve" }}"#,
@@ -6748,7 +6753,7 @@ mod tests {
         tag.write_to_path(&input).unwrap();
 
         let job: crate::job::Job = serde_json::from_str(&format!(
-            r#"{{ "schema_version": 1, "inputs": ["{input}"],
+            r#"{{ "schema_version": 2, "inputs": ["{input}"],
                     "input_supplied": {{"title": "P", "authors": ["A"]}},
                     "output_root": "{root}", "path_format": "{{author}}/{{title}}",
                     "cover": "preserve" }}"#,
@@ -6787,7 +6792,7 @@ mod tests {
             let input = create_test_m4b(&book_dir, 5);
 
             let job: crate::job::Job = serde_json::from_str(&format!(
-                r#"{{ "schema_version": 1, "inputs": ["{input}"],
+                r#"{{ "schema_version": 2, "inputs": ["{input}"],
                         "input_supplied": {{"title": "{title}", "authors": ["A"]}},
                         "output_root": "{root}", "path_format": "{{author}}/{{title}}",
                         {field} }}"#,
@@ -6832,7 +6837,7 @@ mod tests {
         tag.write_to_path(&input).unwrap();
 
         let job: crate::job::Job = serde_json::from_str(&format!(
-            r#"{{ "schema_version": 1, "inputs": ["{input}"],
+            r#"{{ "schema_version": 2, "inputs": ["{input}"],
                     "input_supplied": {{"title": "Explicit Book", "authors": ["A"]}},
                     "output_root": "{root}", "path_format": "{{author}}/{{title}}",
                     "chapters": {{ "write": {{ "chapters": [
@@ -6887,7 +6892,7 @@ mod tests {
         tag.write_to_path(&input).unwrap();
 
         let job: crate::job::Job = serde_json::from_str(&format!(
-            r#"{{ "schema_version": 1, "inputs": ["{input}"],
+            r#"{{ "schema_version": 2, "inputs": ["{input}"],
                     "input_supplied": {{"title": "Preserve Ch Book", "authors": ["A"]}},
                     "output_root": "{root}", "path_format": "{{author}}/{{title}}",
                     "chapters": "preserve", "cover": "preserve" }}"#,
@@ -6928,7 +6933,7 @@ mod tests {
         let f2 = create_test_m4b(&book_dir2, 5);
 
         let job: crate::job::Job = serde_json::from_str(&format!(
-            r#"{{ "schema_version": 1, "inputs": ["{a}", "{b}"],
+            r#"{{ "schema_version": 2, "inputs": ["{a}", "{b}"],
                     "input_supplied": {{"title": "P", "authors": ["A"]}},
                     "output_root": "{root}", "path_format": "{{author}}/{{title}}",
                     "chapters": "preserve" }}"#,
@@ -6970,7 +6975,7 @@ mod tests {
         let mp3 = create_test_audio_file(&temp_dir, "audio.mp3", b"not real audio");
 
         let job: crate::job::Job = serde_json::from_str(&format!(
-            r#"{{ "schema_version": 1, "inputs": ["{input}"],
+            r#"{{ "schema_version": 2, "inputs": ["{input}"],
                     "input_supplied": {{"title": "P", "authors": ["A"]}},
                     "output_root": "{root}", "path_format": "{{author}}/{{title}}",
                     "chapters": "preserve" }}"#,

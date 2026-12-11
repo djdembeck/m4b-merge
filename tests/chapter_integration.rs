@@ -1051,7 +1051,7 @@ fn test_written_metadata_uses_composer_for_narrators() {
         .add_author("Author One")
         .add_narrator("Narrator One")
         .add_narrator("Narrator Two")
-        .with_series("Series Name", "2");
+        .with_series("Series Name", Some("2".to_string()));
 
     let tagger = m4b_merge::tagging::Tagger::new();
     tagger.write_metadata(&m4b_path, &metadata).expect("write metadata");

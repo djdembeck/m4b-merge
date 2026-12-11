@@ -11,7 +11,7 @@ use m4b_merge::processor::ProcessingResult;
 #[test]
 fn released_v2_4_0_struct_literals_still_compile() {
     let _job = Job {
-        schema_version: 1,
+        schema_version: 2,
         inputs: vec![PathBuf::from("input.m4b")],
         input_provider: None,
         input_supplied: None,
@@ -30,6 +30,8 @@ fn released_v2_4_0_struct_literals_still_compile() {
         genres: FieldPolicy::default(),
         year: FieldPolicy::default(),
         publisher: FieldPolicy::default(),
+        language: FieldPolicy::default(),
+        isbn: FieldPolicy::default(),
         extra_atoms: m4b_merge::job::ExtraAtomsPolicy::default(),
         cover: CoverPolicy::default(),
         chapters: ChaptersPolicy::default(),
@@ -61,7 +63,7 @@ fn released_v2_4_0_struct_literals_still_compile() {
     };
 
     let capabilities = Capabilities {
-        schema_version: 1,
+        schema_version: 2,
         resolver_version: "3",
         default_path_format: "{author}/{title}",
         path_tokens: vec![TokenCapability {
