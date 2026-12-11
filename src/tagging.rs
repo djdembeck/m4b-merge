@@ -4779,6 +4779,66 @@ mod tests {
     }
 
     #[test]
+    fn policy_clear_removes_freeform_subtitle_atom() {
+        // The subtitle-only and clear paths remove the freeform `subtitle`
+        // atom. A file seeded with the new-format subtitle atom must not keep
+        // a stale atom after the title or subtitle is cleared: servers read
+        // the atom as the subtitle field, so a leftover atom would show the
+        // subtitle twice or retain a cleared subtitle.
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        {
+            // Seed the file in the new format: base title plus a freeform
+            // subtitle atom.
+            let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+            tag.set_title("Base Title");
+            tag.set_album("Base Title");
+            Tagger::write_freeform(&mut tag, Tagger::FREEFORM_SUBTITLE, Some("The Sequel"));
+            tag.write_to_path(&path).unwrap();
+        }
+        let tagger = Tagger::new();
+
+        // Clear the title: the subtitle-only state keeps the subtitle alone in
+        // `©nam` and must NOT keep a separate subtitle atom.
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Clear,
+            subtitle: crate::job::SubtitlePolicy::Preserve,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.title().unwrap(), "The Sequel");
+        assert!(tag.album().is_none());
+        assert!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).is_none(),
+            "subtitle-only state carries no separate subtitle atom"
+        );
+
+        // Clear the subtitle from a file that still carries the atom: the atom
+        // must be removed, not left stale.
+        let path2 = create_minimal_m4b(&temp_dir);
+        {
+            let mut tag = mp4ameta::Tag::read_from_path(&path2).unwrap();
+            tag.set_title("Base Title");
+            tag.set_album("Base Title");
+            Tagger::write_freeform(&mut tag, Tagger::FREEFORM_SUBTITLE, Some("The Sequel"));
+            tag.write_to_path(&path2).unwrap();
+        }
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Write,
+            subtitle: crate::job::SubtitlePolicy::Clear,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path2, &meta(), &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path2).unwrap();
+        assert_eq!(tag.title().unwrap(), "New Title");
+        assert!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).is_none(),
+            "cleared subtitle leaves no stale freeform atom"
+        );
+    }
+
+    #[test]
     fn policy_preserve_subtitle_on_equal_title_album_is_no_sub() {
         // A file whose `©nam` equals `©alb` is the established no-subtitle
         // representation (what `apply_metadata` writes and ffmpeg's concat

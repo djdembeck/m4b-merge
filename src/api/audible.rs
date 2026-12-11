@@ -772,6 +772,33 @@ mod tests {
     }
 
     #[test]
+    fn test_audnexus_language_maps_to_metadata() {
+        // The response's language string maps into the metadata the freeform
+        // language atom carries; a missing or blank language is absent.
+        let json = r#"{
+            "asin": "B08XYZ1234",
+            "title": "T",
+            "language": "english"
+        }"#;
+
+        let response: ApiBookResponse = serde_json::from_str(json).unwrap();
+        let metadata = response.into_book_metadata();
+        assert_eq!(metadata.language.as_deref(), Some("english"));
+
+        // Blank language is absent, not written as an empty string.
+        let blank: ApiBookResponse = serde_json::from_str(
+            r#"{"asin": "B08XYZ1234", "title": "T", "language": "  "}"#,
+        )
+        .unwrap();
+        assert_eq!(blank.into_book_metadata().language, None);
+
+        // Absent language stays absent.
+        let absent: ApiBookResponse =
+            serde_json::from_str(r#"{"asin": "B08XYZ1234", "title": "T"}"#).unwrap();
+        assert_eq!(absent.into_book_metadata().language, None);
+    }
+
+    #[test]
     fn test_api_response_multi_author_multi_narrator() {
         let json = r#"{
             "asin": "B08C6YJ1LS",
