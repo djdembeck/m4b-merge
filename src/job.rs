@@ -90,6 +90,14 @@ const MAX_CUSTOM_STAMP_NAMESPACE_OR_NAME_BYTES: usize = 128;
 const MAX_CUSTOM_STAMP_VALUE_BYTES: usize = 4096;
 pub(crate) const ENGINE_STAMP_PROCESSOR: &str = "m4b-merge";
 
+/// The engine's portable freeform atom names. ffprobe exports custom MOV
+/// metadata by freeform `name` rather than `(mean, name)`, so a custom stamp
+/// may not reuse one of these names under any namespace without shadowing the
+/// engine atom a reader sees. Kept in sync with the freeform names the tagger
+/// writes (see `Tagger::FREEFORM_*`).
+const RESERVED_FREEFORM_NAMES: &[&str] =
+    &["subtitle", "series", "series-part", "asin", "language", "isbn"];
+
 /// Additional stamp requests read from a machine job file.
 ///
 /// Load this value with [`Job::load_with_machine_stamp_options`] and pass it
@@ -285,7 +293,13 @@ pub struct WritePolicies {
     pub genres: FieldPolicy,
     pub year: FieldPolicy,
     pub publisher: FieldPolicy,
+    /// The language policy: controls the freeform `language` atom. `preserve`
+    /// (the default) leaves it untouched; `write` writes the effective
+    /// metadata language; `clear` removes it.
     pub language: FieldPolicy,
+    /// The ISBN policy: controls the freeform `isbn` atom. `preserve` (the
+    /// default) leaves it untouched; `write` writes the effective metadata
+    /// ISBN; `clear` removes it.
     pub isbn: FieldPolicy,
 }
 
@@ -674,8 +688,14 @@ pub struct Job {
     pub year: FieldPolicy,
     #[serde(default)]
     pub publisher: FieldPolicy,
+    /// The language write policy: controls the freeform `language` atom. The
+    /// default (`preserve`) leaves it untouched; `write` writes the effective
+    /// metadata language; `clear` removes it.
     #[serde(default)]
     pub language: FieldPolicy,
+    /// The ISBN write policy: controls the freeform `isbn` atom. The default
+    /// (`preserve`) leaves it untouched; `write` writes the effective metadata
+    /// ISBN; `clear` removes it.
     #[serde(default)]
     pub isbn: FieldPolicy,
     #[serde(default)]
@@ -745,14 +765,14 @@ impl Job {
         // so the tagger's pre-mutation check covers it.
         if self.series == FieldPolicy::Write {
             if let Some(supplied) = &self.input_supplied {
-                // A present, non-empty override list wins over the base; an
-                // empty list is treated as absent, matching the override
-                // layer's semantics.
-                let override_has_series = self
-                    .overrides
-                    .as_ref()
-                    .and_then(|o| o.series.as_ref())
-                    .is_some_and(|series| !series.is_empty());
+                // A present override list with at least one nonblank name
+                // wins over the base; an empty list, or one whose entries all
+                // carry a blank name, is treated as absent, matching the
+                // override layer's semantics.
+                let override_has_series =
+                    self.overrides.as_ref().and_then(|o| o.series.as_ref()).is_some_and(|series| {
+                        series.iter().any(|entry| !entry.name.trim().is_empty())
+                    });
                 let effective = if override_has_series {
                     self.overrides.as_ref().and_then(|o| o.series.as_ref())
                 } else {
@@ -804,6 +824,16 @@ impl Job {
     /// does not carry, a client that cannot be built — are diagnosed before any
     /// merge or source move.
     pub async fn resolve(&self, source: Option<&MetadataSource>) -> Result<EffectiveJob> {
+        // Enforce the accepted schema version at the public execution and
+        // preview boundary, not only on file loading: a library caller that
+        // deserializes a job of any schema must not process it under a
+        // different schema's semantics. `preview` routes through this method.
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(JobError::Invalid(format!(
+                "schema_version must be {SCHEMA_VERSION}, got {}",
+                self.schema_version
+            )));
+        }
         // Which base the override layer applies to: in provider mode the
         // catalog-resolved book id is authoritative and `overrides.book_id`
         // is ignored; only a supplied base accepts the caller's book id.
@@ -1149,6 +1179,18 @@ fn validate_custom_stamps(stamps: &[CustomStamp]) -> Result<()> {
         if stamp.name.trim().is_empty() || stamp.name.chars().any(char::is_control) {
             return Err(JobError::Invalid(format!(
                 "custom_stamps[{index}].name must be nonblank and contain no control characters"
+            )));
+        }
+        // ffprobe exports custom MOV metadata by freeform `name`, not by
+        // `(mean, name)`, so a custom stamp whose name collides with one of
+        // the engine's portable freeform atoms can shadow that atom in the
+        // metadata a reader sees (or make a cleared field reappear) even
+        // under a different namespace. Reserve the portable names regardless
+        // of namespace, matching the readers case-insensitively.
+        if RESERVED_FREEFORM_NAMES.iter().any(|reserved| stamp.name.eq_ignore_ascii_case(reserved))
+        {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].name is reserved for an engine metadata atom"
             )));
         }
         if stamp.value.len() > MAX_CUSTOM_STAMP_VALUE_BYTES {
@@ -1617,7 +1659,11 @@ fn apply_overrides(meta: &mut BookMetadata, overrides: Option<&OverrideFields>, 
         }
     }
     if let Some(series) = &overrides.series {
-        if !series.is_empty() {
+        // A blank name is absent, so an override whose entries all carry a
+        // blank name is not a usable series override and must not erase a
+        // valid supplied or provider series. Only a list with at least one
+        // nonblank name replaces the base, preserving list order.
+        if series.iter().any(|entry| !entry.name.trim().is_empty()) {
             meta.series = series
                 .iter()
                 .map(|entry| crate::metadata::SeriesEntry {
@@ -1659,6 +1705,41 @@ fn apply_overrides(meta: &mut BookMetadata, overrides: Option<&OverrideFields>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_api_job_schema_2_literal_compiles() {
+        // The schema-2 `Job` shape, including the `language` and `isbn` policy
+        // fields the schema-2 cutover added. The released-compatibility fixture
+        // no longer carries a `Job` literal (its shape changed), so this is the
+        // current-API coverage for the new public shape.
+        let _job = Job {
+            schema_version: SCHEMA_VERSION,
+            inputs: vec![std::path::PathBuf::from("input.m4b")],
+            input_provider: None,
+            input_supplied: None,
+            overrides: None,
+            output_root: std::path::PathBuf::from("output"),
+            path_format: String::new(),
+            completed_directory: None,
+            processing_stamp: None,
+            source: None,
+            title: TitlePolicy::default(),
+            subtitle: SubtitlePolicy::default(),
+            authors: FieldPolicy::default(),
+            narrators: FieldPolicy::default(),
+            series: FieldPolicy::default(),
+            description: FieldPolicy::default(),
+            genres: FieldPolicy::default(),
+            year: FieldPolicy::default(),
+            publisher: FieldPolicy::default(),
+            language: FieldPolicy::default(),
+            isbn: FieldPolicy::default(),
+            extra_atoms: ExtraAtomsPolicy::default(),
+            cover: CoverPolicy::default(),
+            chapters: ChaptersPolicy::default(),
+        };
+        assert_eq!(_job.schema_version, 2);
+    }
 
     #[test]
     fn processing_stamp_null_loads_like_omitted() {

@@ -728,6 +728,22 @@ impl Tagger {
                 tag.set_grouping(segments.join(" | "));
             }
             Self::set_series_grouping_marker(tag, series_info.as_deref());
+        } else if let Some(marker) = Self::series_grouping_marker(tag) {
+            // A full retag whose metadata carries neither narrators nor a
+            // series still removes the canonical freeform series atoms below,
+            // so the old generated `©grp` entry and its marker must be cleared
+            // too: otherwise a reader using grouping keeps seeing the prior
+            // book's series while a reader using the new atoms sees none. Drop
+            // only the marker-recorded generated entry and the marker; unrelated
+            // grouping text and legacy narrator text are left untouched.
+            let grouping = tag.grouping().unwrap_or_default();
+            let kept = Self::grouping_without_marker_entry(grouping, Some(marker.as_str()));
+            if kept.trim().is_empty() {
+                tag.remove_groupings();
+            } else {
+                tag.set_grouping(kept);
+            }
+            Self::set_series_grouping_marker(tag, None);
         }
         Self::write_canonical_series(tag, metadata);
 
@@ -1050,6 +1066,26 @@ impl Tagger {
         );
         if both_preserve {
             debug!("Title and subtitle preserved; leaving ©nam/©alb untouched");
+        } else if matches!(policies.title, crate::job::TitlePolicy::Preserve)
+            && Self::read_freeform(&tag, Self::FREEFORM_SUBTITLE).is_some()
+        {
+            // The input already carries the subtitle in its own freeform
+            // atom, so the title component lives independently in `©nam`/
+            // `©alb` and is not derived from the subtitle. A subtitle-only
+            // write or clear replaces just that atom; the preserved title
+            // atoms are left byte-for-byte untouched. The legacy combined
+            // `©nam = title - subtitle` form (no separate atom) still takes
+            // the resolve path below, which is the only representation that
+            // embeds the subtitle in the title.
+            let subtitle = match policies.subtitle {
+                crate::job::SubtitlePolicy::Write => policies.effective_subtitle(metadata),
+                crate::job::SubtitlePolicy::Clear => None,
+                crate::job::SubtitlePolicy::Preserve => {
+                    Self::read_freeform(&tag, Self::FREEFORM_SUBTITLE)
+                }
+            };
+            let subtitle = subtitle.filter(|s| !s.trim().is_empty());
+            Self::write_freeform(&mut tag, Self::FREEFORM_SUBTITLE, subtitle.as_deref());
         } else {
             // Resolve the title/subtitle components independently from the
             // existing atoms, then write `©nam`/`©alb` once. A written

@@ -494,8 +494,10 @@ marker. Legacy files written with the `Series:` prefix are still recognised
 without it.
 
 `©day` keeps the release year. No separate full-date atom is written: ffprobe
-maps `©day` to a `date` key, and a freeform `date` atom would overwrite it, so
-the full release date stays in the job/snapshot for display only.
+maps `©day` to a `date` key, and a freeform `date` atom would overwrite it. The
+engine retains only the year; the job model and `BookMetadata` carry no full
+release date, so a caller that needs the full date must keep it outside the
+engine.
 
 When a job file drives processing, only the fields whose policy is `write` or
 `clear` are touched; `preserve` fields keep the file's existing values even

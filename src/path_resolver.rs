@@ -26,7 +26,7 @@ use crate::metadata::BookMetadata;
 /// implements. Bump when a token is added, removed, renamed, or a
 /// substitution rule changes; the value appears in the `--capabilities`
 /// output and is meant to be compared by callers across runs.
-pub const RESOLVER_VERSION: &str = "3";
+pub const RESOLVER_VERSION: &str = "4";
 
 /// Default template when a job omits `path_format`.
 pub const DEFAULT_TEMPLATE: &str = "{author}/{title}";

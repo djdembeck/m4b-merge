@@ -613,7 +613,7 @@ fn processing_stamp_job_contract() {
     let capabilities: serde_json::Value =
         serde_json::from_slice(&capabilities.stdout).expect("capabilities JSON");
     assert_eq!(capabilities["schema_version"], 2);
-    assert_eq!(capabilities["resolver_version"], "3");
+    assert_eq!(capabilities["resolver_version"], "4");
     assert_eq!(capabilities["processing_stamps"], serde_json::json!(["bragibooks_v1"]));
     assert_eq!(capabilities["engine_stamp"], true);
     assert_eq!(capabilities["custom_stamps"], true);
