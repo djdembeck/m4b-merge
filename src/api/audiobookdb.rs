@@ -1010,10 +1010,8 @@ mod tests {
         // The selected release's ISBN and language name map into the metadata
         // the freeform isbn/language atoms carry in provider mode. A serde-name
         // or shape regression would silently leave them empty.
-        let book: AudiobookdbBook = serde_json::from_value(json(
-            r#"{"id": "abc123def456", "title": "T"}"#,
-        ))
-        .unwrap();
+        let book: AudiobookdbBook =
+            serde_json::from_value(json(r#"{"id": "abc123def456", "title": "T"}"#)).unwrap();
         let release: AudiobookdbRelease = serde_json::from_value(json(
             r#"{"title": "R", "isbn": "9781234567890", "language": {"name": "English"}}"#,
         ))
@@ -1032,8 +1030,7 @@ mod tests {
         assert_eq!(meta.language, None);
 
         // Absent ISBN and language stay absent.
-        let absent: AudiobookdbRelease =
-            serde_json::from_value(json(r#"{"title": "R"}"#)).unwrap();
+        let absent: AudiobookdbRelease = serde_json::from_value(json(r#"{"title": "R"}"#)).unwrap();
         let meta = AudiobookdbClient::map_book("abc123def456", &book, Some(&absent), false, None);
         assert_eq!(meta.isbn, None);
         assert_eq!(meta.language, None);

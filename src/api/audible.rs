@@ -786,10 +786,9 @@ mod tests {
         assert_eq!(metadata.language.as_deref(), Some("english"));
 
         // Blank language is absent, not written as an empty string.
-        let blank: ApiBookResponse = serde_json::from_str(
-            r#"{"asin": "B08XYZ1234", "title": "T", "language": "  "}"#,
-        )
-        .unwrap();
+        let blank: ApiBookResponse =
+            serde_json::from_str(r#"{"asin": "B08XYZ1234", "title": "T", "language": "  "}"#)
+                .unwrap();
         assert_eq!(blank.into_book_metadata().language, None);
 
         // Absent language stays absent.
