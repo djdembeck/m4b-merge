@@ -3916,6 +3916,74 @@ mod tests {
     }
 
     #[test]
+    fn test_portable_freeform_atom_names_are_stable() {
+        // Assert the engine's portable freeform atom names and namespace by
+        // their literal `(mean, name)` pairs, independent of the tagger's own
+        // `FREEFORM_*` constants. The other tests read atoms back through
+        // `Tagger::read_freeform`, which uses the same constants as the writer,
+        // so a rename of a name (or writing the atoms somewhere the servers do
+        // not read) would keep the suite green while breaking the stated
+        // contract with Audiobookshelf (`tryGrabTags`) and BookOrbit
+        // (`tagValue`). This test pins the exact names and the engine mean.
+        let mut metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc")
+            .with_subtitle("The Sequel")
+            .with_series("Dune", Some("1".to_string()))
+            .add_genre("Fiction")
+            .add_genre("Science Fiction");
+        metadata.asin = Some("B08XYZ1234".to_string());
+        metadata.language = Some("English".to_string());
+        metadata.isbn = Some("9781234567890".to_string());
+
+        let mut tag = mp4ameta::Tag::default();
+        Tagger::apply_metadata(&mut tag, &metadata);
+
+        // Read each portable atom by its literal (mean, name), not through the
+        // tagger's constants, so a rename cannot hide behind a shared constant.
+        // `DataIdent::freeform` requires `&'static str`, so each name is a
+        // compile-time literal rather than a borrowed closure argument.
+        let engine_subtitle = mp4ameta::DataIdent::freeform("org.m4b-merge", "subtitle");
+        let engine_series = mp4ameta::DataIdent::freeform("org.m4b-merge", "series");
+        let engine_series_part = mp4ameta::DataIdent::freeform("org.m4b-merge", "series-part");
+        let engine_asin = mp4ameta::DataIdent::freeform("org.m4b-merge", "asin");
+        let engine_language = mp4ameta::DataIdent::freeform("org.m4b-merge", "language");
+        let engine_isbn = mp4ameta::DataIdent::freeform("org.m4b-merge", "isbn");
+
+        assert_eq!(
+            tag.strings_of(&engine_subtitle).next().map(str::to_string).as_deref(),
+            Some("The Sequel")
+        );
+        assert_eq!(
+            tag.strings_of(&engine_series).next().map(str::to_string).as_deref(),
+            Some("Dune")
+        );
+        assert_eq!(
+            tag.strings_of(&engine_series_part).next().map(str::to_string).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            tag.strings_of(&engine_asin).next().map(str::to_string).as_deref(),
+            Some("B08XYZ1234")
+        );
+        assert_eq!(
+            tag.strings_of(&engine_language).next().map(str::to_string).as_deref(),
+            Some("English")
+        );
+        assert_eq!(
+            tag.strings_of(&engine_isbn).next().map(str::to_string).as_deref(),
+            Some("9781234567890")
+        );
+
+        // The genre separator is `;`, joined into `©gen`.
+        assert_eq!(tag.genre(), Some("Fiction;Science Fiction"));
+
+        // The atoms live under the engine namespace, not a caller namespace.
+        let caller_subtitle = mp4ameta::DataIdent::freeform("example.com", "subtitle");
+        let caller_series = mp4ameta::DataIdent::freeform("example.com", "series");
+        assert!(tag.strings_of(&caller_subtitle).next().is_none());
+        assert!(tag.strings_of(&caller_series).next().is_none());
+    }
+
+    #[test]
     fn test_apply_metadata_single_genre_unchanged() {
         let metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc").add_genre("Fiction");
 

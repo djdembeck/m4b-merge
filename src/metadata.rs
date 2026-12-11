@@ -36,8 +36,9 @@ impl Chapter {
 /// One series a book belongs to.
 ///
 /// A book can belong to several series; the list order is the catalog order
-/// and the first entry is the canonical one written to the `series`/
-/// `series-part` atoms and the `©grp` entry.
+/// and the first non-blank entry is the canonical one written to the `series`/
+/// `series-part` atoms and the `©grp` entry (a blank name is absent, so it is
+/// never canonical).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SeriesEntry {
     /// The series name, as the catalog carries it.

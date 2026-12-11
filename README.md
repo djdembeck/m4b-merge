@@ -465,12 +465,12 @@ m4b-merge --check-ffmpeg
 | `©wrt`  | All narrators, joined by `, `                                 |
 | `©grp`  | `<name>`, with ` #<position>` appended when a position exists; multiple kept segments joined with ` \| ` |
 | `©pub`  | Publisher (removed when no publisher is known) |
-| `subtitle` (freeform) | The subtitle when one exists and the subtitle policy allows; removed when the policy clears it or no subtitle exists. Not written in the subtitle-only state, where the subtitle lives alone in `©nam` |
-| `series` (freeform) | The first series entry's name (the canonical series); removed when the book carries no series |
-| `series-part` (freeform) | The first series entry's position, when one exists; removed otherwise |
-| `asin` (freeform) | The book's Audible ASIN, written on any metadata write when one exists and removed when it does not. Engine-owned: immune to `extra_atoms: clear` |
-| `language` (freeform) | The book's language (removed when none is known) |
-| `isbn` (freeform) | The book's ISBN (removed when none is known) |
+| `subtitle` (freeform, mean `org.m4b-merge`) | The subtitle when one exists and the subtitle policy allows; removed when the policy clears it or no subtitle exists. Not written in the subtitle-only state, where the subtitle lives alone in `©nam` |
+| `series` (freeform, mean `org.m4b-merge`) | The first non-blank series entry's name (the canonical series); removed when the book carries no series |
+| `series-part` (freeform, mean `org.m4b-merge`) | The first non-blank series entry's position, when one exists; removed otherwise |
+| `asin` (freeform, mean `org.m4b-merge`) | The book's Audible ASIN, written on any metadata write when one exists and removed when it does not. Engine-owned: immune to `extra_atoms: clear` |
+| `language` (freeform, mean `org.m4b-merge`) | The book's language (removed when none is known) |
+| `isbn` (freeform, mean `org.m4b-merge`) | The book's ISBN (removed when none is known) |
 
 A tag with no corresponding metadata is removed, so retagging from a different
 source cannot leave stale values behind. The one exception is `©grp`: the group
