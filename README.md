@@ -137,6 +137,12 @@ The job selects its metadata base exactly one of two ways:
   `{asin}`, `{release_id}`, and `{metadata_id}` tokens. They are naming data
   only — used as-is, never looked up, with no authentication — and a blank
   value is treated as absent (the token contributes no path segment).
+  Optional `language` and `isbn` carry the book's language and ISBN for the
+  freeform `language`/`isbn` atoms; a blank value is treated as absent, so a
+  `write` policy for either is a diagnosed failure. Optional `series` is a
+  list of `{ "name", "position" }` entries: the first non-blank entry is the
+  canonical series written to the `series`/`series-part` atoms and the `©grp`
+  entry, and the full list stays on the wire and in the resolved metadata.
 
 On top of the base, an optional `overrides` object replaces individual
 fields; present non-blank values win over the base. `overrides.book_id`
@@ -145,7 +151,7 @@ book id is authoritative and a conflicting override is ignored.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "inputs": ["/data/book/track1.m4a"],
   "input_supplied": {
     "title": "The Great Gatsby",
@@ -191,36 +197,46 @@ Field semantics:
   writes the effective metadata's value (the title, and the subtitle when one
   is present) — the same strings that name the output path, so the tag cannot
   diverge from the file name — and fails the job if that value is blank.
-  Title and subtitle share the `©nam`/`©alb` atom pair: a write of one
-  component preserves the other, and `clear` of one removes only that
-  component. Clearing the title while the subtitle survives is the
-  subtitle-only state: the subtitle is written alone to `©nam` and `©alb` is
-  removed (a base title no longer exists). A re-run that preserves both
-  components leaves the subtitle-only file unchanged, and a job that
+  The title owns `©nam`/`©alb` (base title only); the subtitle owns its own
+  freeform `subtitle` atom, written when the subtitle policy allows and a
+  non-blank subtitle exists. A write of one component preserves the other,
+  and `clear` of one removes only that component. Clearing the title while
+  the subtitle survives is the subtitle-only state: the subtitle is written
+  alone to `©nam` and `©alb` is removed (a base title no longer exists), and
+  no separate subtitle atom is written in this state. A re-run that preserves
+  both components leaves the subtitle-only file unchanged, and a job that
   preserves the title while writing or clearing the subtitle is refused with
   a diagnosed error before mutation, because the state has no base title to
-  preserve. `preserve` recovers the component from the existing tags; a file
-  whose tags cannot establish it fails before mutation rather than erasing
-  data. A decorated album is still understood when the title is written: a
-  recognized leading series bracket (`"[Series 02] - Title"`) or trailing
-  parenthetical qualifier (`"Title (Unabridged)"`) is stripped, and the base
-  must then equal `©nam` (no subtitle) or extend it by `" - "` (the
-  subtitle). Parens inside the title do not block the qualifier strip: a
-  stray `)` such as the one in `"Smile :-) Today (Unabridged)"` is title
-  text, not a group. A terminal qualifier that is itself unbalanced, or a
-  title portion that opens a `(` it never closes, is not a recognized
-  decoration and still refuses. A preserved subtitle
-  paired with a written title is absent when the existing atoms carry none
-  (the decorated base equals `©nam`, or the album has no `©nam`); the written
-  title becomes both `©nam` and `©alb`. A pair that stays ambiguous with a
-  written title degrades: the unrecoverable subtitle is dropped, the group
-  reports the degradation as a warning, and the run succeeds; the pair still
-  refuses when the title is also preserved and no base can be established.
+  preserve. `preserve` recovers the component from the existing tags: a
+  preserved subtitle reads the new freeform `subtitle` atom first, then the
+  legacy `©nam`/`©alb` `"title - subtitle"` form, so a retag of either format
+  keeps the subtitle; a file whose tags cannot establish it fails before
+  mutation rather than erasing data. A decorated album is still understood
+  when the title is written: a recognized leading series bracket
+  (`"[Series 02] - Title"`) or trailing parenthetical qualifier
+  (`"Title (Unabridged)"`) is stripped, and the base must then equal `©nam`
+  (no subtitle) or extend it by `" - "` (the subtitle). Parens inside the
+  title do not block the qualifier strip: a stray `)` such as the one in
+  `"Smile :-) Today (Unabridged)"` is title text, not a group. A terminal
+  qualifier that is itself unbalanced, or a title portion that opens a `(` it
+  never closes, is not a recognized decoration and still refuses. A preserved
+  subtitle paired with a written title is absent when the existing atoms
+  carry none (the decorated base equals `©nam`, or the album has no `©nam`);
+  the written title becomes both `©nam` and `©alb`. A pair that stays
+  ambiguous with a written title degrades: the unrecoverable subtitle is
+  dropped, the group reports the degradation as a warning, and the run
+  succeeds; the pair still refuses when the title is also preserved and no
+  base can be established.
 - `authors`, `narrators`, `series`, `description`, `genres`, `year`,
-  `publisher` — `preserve` (default), `write`, or `clear`. A `write` requires
-  the effective value to be non-blank, and fails the job if it is not.
-  `preserve` fields keep the file's existing values even when the effective
-  metadata lacks them. `publisher` owns `©pub`.
+  `publisher`, `language`, `isbn` — `preserve` (default), `write`, or
+  `clear`. A `write` requires the effective value to be non-blank, and fails
+  the job if it is not. `preserve` fields keep the file's existing values
+  even when the effective metadata lacks them. `publisher` owns `©pub`;
+  `language` owns the freeform `language` atom; `isbn` owns the freeform
+  `isbn` atom; `series` owns the `©grp` entry plus the freeform `series` and
+  `series-part` atoms (the canonical first entry). The freeform `asin` atom
+  is engine-owned: it is written on any metadata write when the metadata
+  carries an ASIN and removed when it does not, and no job policy selects it.
 - `extra_atoms` (optional) — `preserve` (default) or `clear`. `preserve`
   leaves every atom the engine does not own untouched; `clear` removes them
   all (encoder, lyrics, label, copyright, and the rest) from the staged file
@@ -327,7 +343,7 @@ every setup and run-level failure of a machine-accepted invocation
 (`--machine --job` without `--dry-run`) emits a `failed` document:
 
 ```json
-{ "schema_version": 1, "resolver_version": "3",
+{ "schema_version": 2, "resolver_version": "3",
   "status": "succeeded | partial_failure | failed",
   "groups": [{ "group": "job", "outcome": "succeeded", "input_files": ["track1.m4b"],
     "artifacts": [ { "relative_path": "Author/Title.m4b", "kind": "audio", "exists": true },
@@ -439,25 +455,36 @@ m4b-merge --check-ffmpeg
 
 | Atom    | Source                                                        |
 |---------|---------------------------------------------------------------|
-| `©nam`  | Title; subtitle appended as `title - subtitle` when present; the subtitle alone when no base title exists |
+| `©nam`  | Base title only; the subtitle alone when no base title exists (the subtitle-only state) |
 | `©ART`  | All authors, joined by `, `                                   |
 | `©aART` | Same as `©ART` (album artist)                                 |
 | `©alb`  | Base title only (never the subtitle); removed when a base title does not exist (the subtitle-only state) |
-| `©gen`  | All genres, joined by `/` (single `©gen` value)                |
-| `©day`  | Release year                                                  |
+| `©gen`  | All genres, joined by `;` (single `©gen` value)                |
+| `©day`  | Release year (no full release date is written; see below)     |
 | `©cmt`  | Description                                                   |
 | `©wrt`  | All narrators, joined by `, `                                 |
 | `©grp`  | `<name>`, with ` #<position>` appended when a position exists; multiple kept segments joined with ` \| ` |
 | `©pub`  | Publisher (removed when no publisher is known) |
+| `subtitle` (freeform, mean `org.m4b-merge`) | The subtitle when one exists and the subtitle policy allows; removed when the policy clears it or no subtitle exists. Not written in the subtitle-only state, where the subtitle lives alone in `©nam` |
+| `series` (freeform, mean `org.m4b-merge`) | The first non-blank series entry's name (the canonical series); removed when the book carries no series |
+| `series-part` (freeform, mean `org.m4b-merge`) | The first non-blank series entry's position, when one exists; removed otherwise |
+| `asin` (freeform, mean `org.m4b-merge`) | The book's Audible ASIN, written on any metadata write when one exists and removed when it does not. Engine-owned: immune to `extra_atoms: clear` |
+| `language` (freeform, mean `org.m4b-merge`) | The book's language (removed when none is known) |
+| `isbn` (freeform, mean `org.m4b-merge`) | The book's ISBN (removed when none is known) |
 
 A tag with no corresponding metadata is removed, so retagging from a different
 source cannot leave stale values behind. The one exception is `©grp`: the group
-is rebuilt only when the metadata carries a narrator or a series name; when it
+is rebuilt only when the metadata carries a narrator or a series; when it
 carries neither, the existing group is left as is (on a rebuild, legacy
 `Narrator:` and `Series:` segments are dropped, the series entry this engine
 wrote last is replaced, a new series entry is added when series metadata is
 present, and unrelated segments are kept, so a group holding only legacy
 content is cleared entirely).
+
+A book can belong to several series. The full list lives on the job wire and
+in the resolved metadata; the canonical `series`/`series-part` atoms and the
+`©grp` entry carry only the first entry. The grouping atom never encodes the
+whole list.
 
 The bare series entry cannot be told apart from unrelated grouping text by its
 shape. The engine therefore records the exact entry it wrote in a freeform
@@ -465,6 +492,12 @@ shape. The engine therefore records the exact entry it wrote in a freeform
 the entry on a retag instead of appending a second one. Readers ignore the
 marker. Legacy files written with the `Series:` prefix are still recognised
 without it.
+
+`©day` keeps the release year. No separate full-date atom is written: ffprobe
+maps `©day` to a `date` key, and a freeform `date` atom would overwrite it. The
+engine retains only the year; the job model and `BookMetadata` carry no full
+release date, so a caller that needs the full date must keep it outside the
+engine.
 
 When a job file drives processing, only the fields whose policy is `write` or
 `clear` are touched; `preserve` fields keep the file's existing values even

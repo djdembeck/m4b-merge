@@ -33,6 +33,20 @@ impl Chapter {
     }
 }
 
+/// One series a book belongs to.
+///
+/// A book can belong to several series; the list order is the catalog order
+/// and the first non-blank entry is the canonical one written to the `series`/
+/// `series-part` atoms and the `©grp` entry (a blank name is absent, so it is
+/// never canonical).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SeriesEntry {
+    /// The series name, as the catalog carries it.
+    pub name: String,
+    /// The book's position in the series, when the source carries one.
+    pub position: Option<String>,
+}
+
 /// Complete metadata for an audiobook
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct BookMetadata {
@@ -63,8 +77,11 @@ pub struct BookMetadata {
     pub subtitle: Option<String>,
     pub authors: Vec<String>,
     pub narrators: Vec<String>,
-    pub series_name: Option<String>,
-    pub series_position: Option<String>,
+    /// Every series the book belongs to, in catalog order. The first entry is
+    /// the canonical one: it feeds the `series`/`series-part` atoms and the
+    /// `©grp` entry. The full list lives here and on the job wire; the
+    /// grouping atom never carries more than the first entry.
+    pub series: Vec<SeriesEntry>,
     pub description: String,
     pub genres: Vec<String>,
     pub year: Option<u32>,
@@ -73,6 +90,14 @@ pub struct BookMetadata {
     /// source carries no publisher, so a `write` policy is a diagnosed
     /// failure and `clear` removes the atom.
     pub publisher: Option<String>,
+    /// The book's language (the freeform `language` atom). Supplied mode
+    /// carries the caller's captured value; provider mode the catalog-resolved
+    /// language. `None` means the source carries no language.
+    pub language: Option<String>,
+    /// The book's ISBN (the freeform `isbn` atom). Supplied mode carries the
+    /// caller's captured value; provider mode the AudiobookDB release ISBN
+    /// when the catalog carries one. `None` means no ISBN exists.
+    pub isbn: Option<String>,
     pub cover_url: Option<String>,
     pub chapters: Vec<Chapter>,
 }
@@ -93,12 +118,13 @@ impl BookMetadata {
             subtitle: None,
             authors: Vec::new(),
             narrators: Vec::new(),
-            series_name: None,
-            series_position: None,
+            series: Vec::new(),
             description: description.into(),
             genres: Vec::new(),
             year: None,
             publisher: None,
+            language: None,
+            isbn: None,
             cover_url: None,
             chapters: Vec::new(),
         }
@@ -134,10 +160,9 @@ impl BookMetadata {
         self
     }
 
-    /// Set the series information
-    pub fn with_series(mut self, name: impl Into<String>, position: impl Into<String>) -> Self {
-        self.series_name = Some(name.into());
-        self.series_position = Some(position.into());
+    /// Add a series entry, preserving the order it is added in.
+    pub fn with_series(mut self, name: impl Into<String>, position: Option<String>) -> Self {
+        self.series.push(SeriesEntry { name: name.into(), position });
         self
     }
 
@@ -159,17 +184,12 @@ impl BookMetadata {
         self
     }
 
-    /// Get the full display title (`title - subtitle` when a non-blank
-    /// subtitle is available).
-    ///
-    /// The `" - "` separator is the documented title separator: it matches what
-    /// the pre-Rust pipeline wrote to `©nam`, so libraries that group books by
-    /// title keep working across the rewrite.
-    pub fn full_title(&self) -> String {
-        match self.subtitle.as_deref().map(str::trim) {
-            Some(subtitle) if !subtitle.is_empty() => format!("{} - {}", self.title, subtitle),
-            _ => self.title.clone(),
-        }
+    /// The canonical (first) series entry, when the book carries one with a
+    /// non-blank name. This is the entry the `series`/`series-part` atoms and
+    /// the `©grp` entry are written from; the full list lives on the model
+    /// and the job wire, not in the grouping atom.
+    pub fn first_series(&self) -> Option<&SeriesEntry> {
+        self.series.iter().find(|entry| !entry.name.trim().is_empty())
     }
 
     /// Get a comma-separated string of authors
@@ -230,7 +250,7 @@ mod tests {
             .add_narrator("Jane Smith")
             .add_genre("Fiction")
             .with_subtitle("The Sequel")
-            .with_series("My Series", "1")
+            .with_series("My Series", Some("1".to_string()))
             .with_year(2023)
             .with_cover_url("https://example.com/cover.jpg")
             .add_chapter(Chapter::new("Intro", Duration::from_secs(0), Duration::from_secs(300)));
@@ -239,8 +259,9 @@ mod tests {
         assert_eq!(metadata.narrators, vec!["Jane Smith"]);
         assert_eq!(metadata.genres, vec!["Fiction"]);
         assert_eq!(metadata.subtitle, Some("The Sequel".to_string()));
-        assert_eq!(metadata.series_name, Some("My Series".to_string()));
-        assert_eq!(metadata.series_position, Some("1".to_string()));
+        assert_eq!(metadata.series.len(), 1);
+        assert_eq!(metadata.series[0].name, "My Series");
+        assert_eq!(metadata.series[0].position.as_deref(), Some("1"));
         assert_eq!(metadata.year, Some(2023));
         assert_eq!(metadata.cover_url, Some("https://example.com/cover.jpg".to_string()));
         assert_eq!(metadata.chapters.len(), 1);
@@ -258,16 +279,31 @@ mod tests {
     }
 
     #[test]
-    fn test_full_title() {
-        let metadata_with_subtitle =
-            BookMetadata::new("A1", "Title", "Desc").with_subtitle("The Sequel");
-        assert_eq!(metadata_with_subtitle.full_title(), "Title - The Sequel");
+    fn test_first_series_picks_the_first_non_blank_entry() {
+        // No series at all: no canonical entry.
+        let none = BookMetadata::new("A1", "Title", "Desc");
+        assert!(none.first_series().is_none());
 
-        let metadata_no_subtitle = BookMetadata::new("A1", "Title", "Desc");
-        assert_eq!(metadata_no_subtitle.full_title(), "Title");
+        // A blank-name entry is skipped; the first non-blank entry wins even
+        // when it is not the first pushed.
+        let multi = BookMetadata::new("A1", "Title", "Desc")
+            .with_series("  ", Some("3".to_string()))
+            .with_series("Second Series", None)
+            .with_series("First Series", Some("1".to_string()));
+        let first = multi.first_series().expect("first non-blank entry");
+        assert_eq!(first.name, "Second Series");
+        assert_eq!(first.position, None);
 
-        let metadata_blank_subtitle = BookMetadata::new("A1", "Title", "Desc").with_subtitle("   ");
-        assert_eq!(metadata_blank_subtitle.full_title(), "Title");
+        // A list whose every name is blank has no canonical entry.
+        let all_blank = BookMetadata::new("A1", "Title", "Desc").with_series("   ", None);
+        assert!(all_blank.first_series().is_none());
+    }
+
+    #[test]
+    fn test_language_and_isbn_default_absent() {
+        let metadata = BookMetadata::new("A1", "Title", "Desc");
+        assert_eq!(metadata.language, None);
+        assert_eq!(metadata.isbn, None);
     }
 
     #[test]

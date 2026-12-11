@@ -418,12 +418,20 @@ impl AudiobookdbClient {
             }
         }
 
-        let first_series = book.series.first();
-        let series_name = first_series.map(|s| s.series.title.clone());
-        let series_position = first_series.and_then(|s| {
-            let pos = s.position.value.clone().unwrap_or(s.position.label.clone());
-            (!pos.is_empty()).then_some(pos)
-        });
+        // Every series the book belongs to, in catalog order: the first
+        // entry is the canonical one the `series`/`series-part` atoms and the
+        // `©grp` entry are written from; the full list lives on the model.
+        let series: Vec<crate::metadata::SeriesEntry> = book
+            .series
+            .iter()
+            .map(|s| {
+                let position = s.position.value.clone().unwrap_or(s.position.label.clone());
+                crate::metadata::SeriesEntry {
+                    name: s.series.title.clone(),
+                    position: (!position.is_empty()).then_some(position),
+                }
+            })
+            .collect();
 
         // Release-first precedence: the selected release is the edition the
         // caller pinned, so its title/subtitle/date win when present; the
@@ -519,8 +527,7 @@ impl AudiobookdbClient {
             subtitle,
             authors,
             narrators,
-            series_name,
-            series_position,
+            series,
             description: book.description.clone().unwrap_or_default(),
             genres,
             year,
@@ -536,6 +543,20 @@ impl AudiobookdbClient {
                         .filter(|p| !p.is_empty())
                         .map(str::to_string)
                 }),
+            // The release's ISBN (decision 8: the AudiobookDB release ISBN is
+            // the provider-mode ISBN source); blank is absent.
+            isbn: release_data
+                .and_then(|r| r.isbn.as_deref())
+                .map(str::trim)
+                .filter(|i| !i.is_empty())
+                .map(str::to_string),
+            // The release's language reference name; blank is absent.
+            language: release_data
+                .and_then(|r| r.language.as_ref())
+                .and_then(|l| l.name.as_deref())
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string),
             cover_url,
             chapters,
         }
@@ -614,6 +635,14 @@ struct AudiobookdbRelease {
     /// The supported calendar date of this recording (ISO 8601 date).
     #[serde(rename = "releaseDate", default)]
     release_date: Option<String>,
+    /// The release's ISBN (present on some records only); the ISBN the
+    /// freeform `isbn` atom carries in provider mode.
+    #[serde(default)]
+    isbn: Option<String>,
+    /// The release's language reference (present on some records only); the
+    /// language the freeform `language` atom carries in provider mode.
+    #[serde(default)]
+    language: Option<AudiobookdbLanguage>,
     #[serde(rename = "chapterDetail", default)]
     chapter_detail: Option<AudiobookdbChapterDetail>,
     #[serde(default)]
@@ -627,6 +656,13 @@ struct AudiobookdbRelease {
     /// book's publisher is the fallback.
     #[serde(default)]
     publisher: Option<String>,
+}
+
+/// A name-only language reference (the release's `language` field).
+#[derive(Debug, Deserialize, Clone)]
+struct AudiobookdbLanguage {
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -970,6 +1006,37 @@ mod tests {
     }
 
     #[test]
+    fn test_release_isbn_and_language_mapped() {
+        // The selected release's ISBN and language name map into the metadata
+        // the freeform isbn/language atoms carry in provider mode. A serde-name
+        // or shape regression would silently leave them empty.
+        let book: AudiobookdbBook =
+            serde_json::from_value(json(r#"{"id": "abc123def456", "title": "T"}"#)).unwrap();
+        let release: AudiobookdbRelease = serde_json::from_value(json(
+            r#"{"title": "R", "isbn": "9781234567890", "language": {"name": "English"}}"#,
+        ))
+        .unwrap();
+        let meta = AudiobookdbClient::map_book("abc123def456", &book, Some(&release), false, None);
+        assert_eq!(meta.isbn.as_deref(), Some("9781234567890"));
+        assert_eq!(meta.language.as_deref(), Some("English"));
+
+        // Blank ISBN and language are absent, not written as empty strings.
+        let blank: AudiobookdbRelease = serde_json::from_value(json(
+            r#"{"title": "R", "isbn": "  ", "language": {"name": ""}}"#,
+        ))
+        .unwrap();
+        let meta = AudiobookdbClient::map_book("abc123def456", &book, Some(&blank), false, None);
+        assert_eq!(meta.isbn, None);
+        assert_eq!(meta.language, None);
+
+        // Absent ISBN and language stay absent.
+        let absent: AudiobookdbRelease = serde_json::from_value(json(r#"{"title": "R"}"#)).unwrap();
+        let meta = AudiobookdbClient::map_book("abc123def456", &book, Some(&absent), false, None);
+        assert_eq!(meta.isbn, None);
+        assert_eq!(meta.language, None);
+    }
+
+    #[test]
     fn test_book_null_subtitle_copyright_year() {
         let book: AudiobookdbBook = serde_json::from_value(json(
             r#"{
@@ -1004,8 +1071,9 @@ mod tests {
         assert_eq!(meta.year, Some(2015));
         assert_eq!(meta.authors, vec!["Patrick Rothfuss".to_string()]);
         assert_eq!(meta.narrators, vec!["Scott Brick".to_string()]);
-        assert_eq!(meta.series_name.as_deref(), Some("The Kingdoms"));
-        assert_eq!(meta.series_position.as_deref(), Some("1"));
+        assert_eq!(meta.series.len(), 1);
+        assert_eq!(meta.series[0].name, "The Kingdoms");
+        assert_eq!(meta.series[0].position.as_deref(), Some("1"));
         assert_eq!(meta.genres, vec!["Fantasy".to_string()]);
         assert_eq!(meta.description, "A story.");
         // sourceUrl wins for the cover
@@ -1043,8 +1111,8 @@ mod tests {
             }"#,
         )).unwrap();
         assert_eq!(
-            AudiobookdbClient::map_book("abc123def456", &with_value, None, false, None)
-                .series_position
+            AudiobookdbClient::map_book("abc123def456", &with_value, None, false, None).series[0]
+                .position
                 .as_deref(),
             Some("1.5")
         );
@@ -1064,8 +1132,8 @@ mod tests {
             }"#,
         )).unwrap();
         assert_eq!(
-            AudiobookdbClient::map_book("abc123def456", &null_value, None, false, None)
-                .series_position
+            AudiobookdbClient::map_book("abc123def456", &null_value, None, false, None).series[0]
+                .position
                 .as_deref(),
             Some("Collection")
         );
@@ -1085,7 +1153,8 @@ mod tests {
             }"#,
         )).unwrap();
         assert_eq!(
-            AudiobookdbClient::map_book("abc123def456", &absent, None, false, None).series_position,
+            AudiobookdbClient::map_book("abc123def456", &absent, None, false, None).series[0]
+                .position,
             None
         );
     }

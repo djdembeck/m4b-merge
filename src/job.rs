@@ -22,7 +22,7 @@ use crate::api::MetadataSource;
 use crate::metadata::BookMetadata;
 
 /// Schema version accepted by this build.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// A processing stamp preset accepted by a job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +89,34 @@ const MAX_CUSTOM_STAMPS: usize = 64;
 const MAX_CUSTOM_STAMP_NAMESPACE_OR_NAME_BYTES: usize = 128;
 const MAX_CUSTOM_STAMP_VALUE_BYTES: usize = 4096;
 pub(crate) const ENGINE_STAMP_PROCESSOR: &str = "m4b-merge";
+
+/// The reader-visible metadata keys a custom stamp may not reuse under any
+/// namespace. ffprobe exports custom MOV metadata by freeform `name` rather
+/// than `(mean, name)`, so a stamp whose name collides with one of these can
+/// shadow the engine metadata a reader sees, or make a cleared field
+/// reappear. The list covers:
+/// - the engine's portable freeform atom names (see `Tagger::FREEFORM_*`);
+/// - the `date` key ffprobe derives from the `©day` release-year atom, so a
+///   `date` stamp cannot shadow the year a reader reads;
+/// - the engine and BragiBooks processing-provenance names, so a stamp cannot
+///   impersonate engine-emitted processor, version, or audio-action provenance
+///   in the flattened view.
+///
+/// Matching is case-insensitive, as the readers are.
+const RESERVED_FREEFORM_NAMES: &[&str] = &[
+    "subtitle",
+    "series",
+    "series-part",
+    "asin",
+    "language",
+    "isbn",
+    "date",
+    "BRAGIBOOKS_PROCESSOR",
+    "BRAGIBOOKS_AUDIO_ACTION",
+    "M4B_MERGE_PROCESSOR",
+    "M4B_MERGE_VERSION",
+    "M4B_MERGE_AUDIO_ACTION",
+];
 
 /// Additional stamp requests read from a machine job file.
 ///
@@ -285,6 +313,14 @@ pub struct WritePolicies {
     pub genres: FieldPolicy,
     pub year: FieldPolicy,
     pub publisher: FieldPolicy,
+    /// The language policy: controls the freeform `language` atom. `preserve`
+    /// (the default) leaves it untouched; `write` writes the effective
+    /// metadata language; `clear` removes it.
+    pub language: FieldPolicy,
+    /// The ISBN policy: controls the freeform `isbn` atom. `preserve` (the
+    /// default) leaves it untouched; `write` writes the effective metadata
+    /// ISBN; `clear` removes it.
+    pub isbn: FieldPolicy,
 }
 
 /// Extra-atom policy: what the engine does with every mp4ameta-named atom it
@@ -501,6 +537,18 @@ impl WritePolicies {
     pub fn effective_publisher(&self, metadata: &crate::metadata::BookMetadata) -> Option<String> {
         metadata.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
     }
+
+    /// The value a language `write` writes: the effective metadata language,
+    /// trimmed. Blank or absent is a diagnosed failure, not a silent preserve.
+    pub fn effective_language(&self, metadata: &crate::metadata::BookMetadata) -> Option<String> {
+        metadata.language.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    }
+
+    /// The value an ISBN `write` writes: the effective metadata ISBN, trimmed.
+    /// Blank or absent is a diagnosed failure, not a silent preserve.
+    pub fn effective_isbn(&self, metadata: &crate::metadata::BookMetadata) -> Option<String> {
+        metadata.isbn.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    }
 }
 
 /// Provider base: an explicit book id with an optional exact release id.
@@ -511,6 +559,19 @@ pub struct ProviderInput {
     /// Exact release id (AudiobookDB); it must not silently fall back to the
     /// book's first release.
     pub release_id: Option<String>,
+}
+
+/// One series entry on the job wire: the series name and its optional
+/// position. The list order is the order the entries were supplied in.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuppliedSeriesEntry {
+    /// The series name. Blank is treated as absent, matching the other
+    /// supplied fields.
+    pub name: String,
+    /// The book's position in the series, when known. Blank is absent.
+    #[serde(default)]
+    pub position: Option<String>,
 }
 
 /// Supplied base: complete or partial supported metadata values.
@@ -526,10 +587,12 @@ pub struct SuppliedInput {
     pub authors: Vec<String>,
     #[serde(default)]
     pub narrators: Vec<String>,
+    /// Every series the book belongs to, in the order supplied. The first
+    /// non-blank entry is the canonical one written to the `series`/
+    /// `series-part` atoms and the `©grp` entry; the full list stays on the
+    /// wire and in the model, never in the grouping atom.
     #[serde(default)]
-    pub series_name: Option<String>,
-    #[serde(default)]
-    pub series_position: Option<String>,
+    pub series: Vec<SuppliedSeriesEntry>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -541,6 +604,14 @@ pub struct SuppliedInput {
     /// for it is a diagnosed failure.
     #[serde(default)]
     pub publisher: Option<String>,
+    /// The language the caller captured. Blank or absent means nothing
+    /// supplied, so a `write` policy for it is a diagnosed failure.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// The ISBN the caller captured. Blank or absent means nothing supplied,
+    /// so a `write` policy for it is a diagnosed failure.
+    #[serde(default)]
+    pub isbn: Option<String>,
     /// The id the caller uses to name the book, when it has one. Naming data
     /// for the `{metadata_id}` token only: used as-is, never looked up or
     /// catalog-authenticated. Blank is treated as absent.
@@ -571,13 +642,20 @@ pub struct OverrideFields {
     pub subtitle: Option<String>,
     pub authors: Option<Vec<String>>,
     pub narrators: Option<Vec<String>>,
-    pub series_name: Option<String>,
-    pub series_position: Option<String>,
+    /// Overrides the base's series list: a present, non-empty list replaces
+    /// the base's entries entirely. An empty list is treated as absent,
+    /// matching the other override layers (present non-blank values win;
+    /// absent means keep the base).
+    pub series: Option<Vec<SuppliedSeriesEntry>>,
     pub description: Option<String>,
     pub genres: Option<Vec<String>>,
     pub year: Option<u32>,
     /// Overrides the supplied base's publisher; blank is absent.
     pub publisher: Option<String>,
+    /// Overrides the supplied base's language; blank is absent.
+    pub language: Option<String>,
+    /// Overrides the supplied base's ISBN; blank is absent.
+    pub isbn: Option<String>,
     /// Overrides the supplied base's canonical book id; blank is absent.
     /// Ignored in provider mode, where the catalog-resolved id wins.
     pub book_id: Option<String>,
@@ -630,6 +708,16 @@ pub struct Job {
     pub year: FieldPolicy,
     #[serde(default)]
     pub publisher: FieldPolicy,
+    /// The language write policy: controls the freeform `language` atom. The
+    /// default (`preserve`) leaves it untouched; `write` writes the effective
+    /// metadata language; `clear` removes it.
+    #[serde(default)]
+    pub language: FieldPolicy,
+    /// The ISBN write policy: controls the freeform `isbn` atom. The default
+    /// (`preserve`) leaves it untouched; `write` writes the effective metadata
+    /// ISBN; `clear` removes it.
+    #[serde(default)]
+    pub isbn: FieldPolicy,
     #[serde(default)]
     pub extra_atoms: ExtraAtomsPolicy,
     #[serde(default)]
@@ -697,15 +785,22 @@ impl Job {
         // so the tagger's pre-mutation check covers it.
         if self.series == FieldPolicy::Write {
             if let Some(supplied) = &self.input_supplied {
-                // A non-blank override wins over the base; a blank override is
-                // treated as absent, matching the override layer's semantics.
-                let effective = self
-                    .overrides
-                    .as_ref()
-                    .and_then(|o| o.series_name.as_deref())
-                    .filter(|s| !s.trim().is_empty())
-                    .or(supplied.series_name.as_deref());
-                if effective.map(str::trim).unwrap_or_default().is_empty() {
+                // A present override list with at least one nonblank name
+                // wins over the base; an empty list, or one whose entries all
+                // carry a blank name, is treated as absent, matching the
+                // override layer's semantics.
+                let override_has_series =
+                    self.overrides.as_ref().and_then(|o| o.series.as_ref()).is_some_and(|series| {
+                        series.iter().any(|entry| !entry.name.trim().is_empty())
+                    });
+                let effective = if override_has_series {
+                    self.overrides.as_ref().and_then(|o| o.series.as_ref())
+                } else {
+                    Some(&supplied.series)
+                };
+                let has_name = effective
+                    .is_some_and(|series| series.iter().any(|entry| !entry.name.trim().is_empty()));
+                if !has_name {
                     return Err(JobError::Invalid(
                         "series policy 'write' requires a series name".into(),
                     ));
@@ -749,6 +844,16 @@ impl Job {
     /// does not carry, a client that cannot be built — are diagnosed before any
     /// merge or source move.
     pub async fn resolve(&self, source: Option<&MetadataSource>) -> Result<EffectiveJob> {
+        // Enforce the accepted schema version at the public execution and
+        // preview boundary, not only on file loading: a library caller that
+        // deserializes a job of any schema must not process it under a
+        // different schema's semantics. `preview` routes through this method.
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(JobError::Invalid(format!(
+                "schema_version must be {SCHEMA_VERSION}, got {}",
+                self.schema_version
+            )));
+        }
         // Which base the override layer applies to: in provider mode the
         // catalog-resolved book id is authoritative and `overrides.book_id`
         // is ignored; only a supplied base accepts the caller's book id.
@@ -826,6 +931,8 @@ impl Job {
             genres: self.genres,
             year: self.year,
             publisher: self.publisher,
+            language: self.language,
+            isbn: self.isbn,
         }
     }
 
@@ -925,12 +1032,20 @@ impl Job {
             subtitle: supplied.subtitle.clone(),
             authors: supplied.authors.clone(),
             narrators: supplied.narrators.clone(),
-            series_name: supplied.series_name.clone(),
-            series_position: supplied.series_position.clone(),
+            series: supplied
+                .series
+                .iter()
+                .map(|entry| crate::metadata::SeriesEntry {
+                    name: entry.name.clone(),
+                    position: entry.position.clone(),
+                })
+                .collect(),
             description: supplied.description.clone().unwrap_or_default(),
             genres: supplied.genres.clone(),
             year: supplied.year,
             publisher: supplied.publisher.clone(),
+            language: supplied.language.clone(),
+            isbn: supplied.isbn.clone(),
             cover_url: None,
             chapters: Vec::new(),
         })
@@ -976,6 +1091,10 @@ struct MachineJobWire {
     #[serde(default)]
     publisher: FieldPolicy,
     #[serde(default)]
+    language: FieldPolicy,
+    #[serde(default)]
+    isbn: FieldPolicy,
+    #[serde(default)]
     extra_atoms: ExtraAtomsPolicy,
     #[serde(default)]
     cover: CoverPolicy,
@@ -1009,6 +1128,8 @@ impl MachineJobWire {
             genres,
             year,
             publisher,
+            language,
+            isbn,
             extra_atoms,
             cover,
             chapters,
@@ -1036,6 +1157,8 @@ impl MachineJobWire {
                 genres,
                 year,
                 publisher,
+                language,
+                isbn,
                 extra_atoms,
                 cover,
                 chapters,
@@ -1076,6 +1199,19 @@ fn validate_custom_stamps(stamps: &[CustomStamp]) -> Result<()> {
         if stamp.name.trim().is_empty() || stamp.name.chars().any(char::is_control) {
             return Err(JobError::Invalid(format!(
                 "custom_stamps[{index}].name must be nonblank and contain no control characters"
+            )));
+        }
+        // ffprobe exports custom MOV metadata by freeform `name`, not by
+        // `(mean, name)`, so a custom stamp whose name collides with one of
+        // the reader-visible keys can shadow that metadata in the view a
+        // reader sees (or make a cleared field reappear, or impersonate
+        // engine provenance) even under a different namespace. Reserve those
+        // names regardless of namespace, matching the readers case-
+        // insensitively.
+        if RESERVED_FREEFORM_NAMES.iter().any(|reserved| stamp.name.eq_ignore_ascii_case(reserved))
+        {
+            return Err(JobError::Invalid(format!(
+                "custom_stamps[{index}].name is reserved for reader-visible engine metadata"
             )));
         }
         if stamp.value.len() > MAX_CUSTOM_STAMP_VALUE_BYTES {
@@ -1543,12 +1679,20 @@ fn apply_overrides(meta: &mut BookMetadata, overrides: Option<&OverrideFields>, 
             meta.narrators = kept;
         }
     }
-    if let Some(name) = overrides.series_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        meta.series_name = Some(name.to_string());
-    }
-    if let Some(pos) = overrides.series_position.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    {
-        meta.series_position = Some(pos.to_string());
+    if let Some(series) = &overrides.series {
+        // A blank name is absent, so an override whose entries all carry a
+        // blank name is not a usable series override and must not erase a
+        // valid supplied or provider series. Only a list with at least one
+        // nonblank name replaces the base, preserving list order.
+        if series.iter().any(|entry| !entry.name.trim().is_empty()) {
+            meta.series = series
+                .iter()
+                .map(|entry| crate::metadata::SeriesEntry {
+                    name: entry.name.clone(),
+                    position: entry.position.clone(),
+                })
+                .collect();
+        }
     }
     if let Some(desc) = overrides.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         meta.description = desc.to_string();
@@ -1566,6 +1710,12 @@ fn apply_overrides(meta: &mut BookMetadata, overrides: Option<&OverrideFields>, 
     {
         meta.publisher = Some(publisher.to_string());
     }
+    if let Some(language) = overrides.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        meta.language = Some(language.to_string());
+    }
+    if let Some(isbn) = overrides.isbn.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        meta.isbn = Some(isbn.to_string());
+    }
     if supplied {
         if let Some(id) = overrides.book_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             meta.book_id = id.to_string();
@@ -1578,11 +1728,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn current_api_job_schema_2_literal_compiles() {
+        // The schema-2 `Job` shape, including the `language` and `isbn` policy
+        // fields the schema-2 cutover added. The released-compatibility fixture
+        // no longer carries a `Job` literal (its shape changed), so this is the
+        // current-API coverage for the new public shape.
+        let _job = Job {
+            schema_version: SCHEMA_VERSION,
+            inputs: vec![std::path::PathBuf::from("input.m4b")],
+            input_provider: None,
+            input_supplied: None,
+            overrides: None,
+            output_root: std::path::PathBuf::from("output"),
+            path_format: String::new(),
+            completed_directory: None,
+            processing_stamp: None,
+            source: None,
+            title: TitlePolicy::default(),
+            subtitle: SubtitlePolicy::default(),
+            authors: FieldPolicy::default(),
+            narrators: FieldPolicy::default(),
+            series: FieldPolicy::default(),
+            description: FieldPolicy::default(),
+            genres: FieldPolicy::default(),
+            year: FieldPolicy::default(),
+            publisher: FieldPolicy::default(),
+            language: FieldPolicy::default(),
+            isbn: FieldPolicy::default(),
+            extra_atoms: ExtraAtomsPolicy::default(),
+            cover: CoverPolicy::default(),
+            chapters: ChaptersPolicy::default(),
+        };
+        assert_eq!(_job.schema_version, 2);
+    }
+
+    #[test]
     fn processing_stamp_null_loads_like_omitted() {
         let temp = tempfile::tempdir().expect("create job fixture directory");
         let output_root = temp.path().join("output").to_string_lossy().into_owned();
         let omitted_job = serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "inputs": ["synthetic.m4b"],
             "input_supplied": { "title": "Fixture Book" },
             "output_root": output_root
@@ -1607,15 +1792,15 @@ mod tests {
     #[test]
     fn processing_stamp_rejects_invalid_and_repeated_fields() {
         let invalid_values = [
-            r#"{"schema_version":1,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":"future_preset"}"#,
-            r#"{"schema_version":1,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":7}"#,
+            r#"{"schema_version":2,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":"future_preset"}"#,
+            r#"{"schema_version":2,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":7}"#,
         ];
         for raw in invalid_values {
             assert!(serde_json::from_str::<Job>(raw).is_err());
             assert!(serde_json::from_str::<MachineJobWire>(raw).is_err());
         }
 
-        let duplicate = r#"{"schema_version":1,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":null,"processing_stamp":"bragibooks_v1"}"#;
+        let duplicate = r#"{"schema_version":2,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":null,"processing_stamp":"bragibooks_v1"}"#;
         assert!(serde_json::from_str::<Job>(duplicate).is_err());
         assert!(serde_json::from_str::<MachineJobWire>(duplicate).is_err());
     }
@@ -1732,7 +1917,7 @@ mod tests {
     #[test]
     fn parses_valid_supplied_job() {
         let raw = r#"{
-            "schema_version": 1,
+            "schema_version": 2,
             "inputs": ["in.m4b"],
             "input_supplied": { "title": "The Test" },
             "output_root": "/tmp/out",
@@ -1740,7 +1925,7 @@ mod tests {
             "title": "write"
         }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
-        assert_eq!(job.schema_version, 1);
+        assert_eq!(job.schema_version, 2);
         assert!(job.input_supplied.is_some());
         assert_eq!(job.title, TitlePolicy::Write);
         assert!(matches!(job.authors, FieldPolicy::Preserve));
@@ -1754,7 +1939,7 @@ mod tests {
         // Title and subtitle `write` are unit variants: the bare word selects
         // the operation; the value comes from the effective metadata, so the
         // policy carries no string and cannot diverge from the output path.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o", "title": "write", "subtitle": "write" }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         assert_eq!(job.title, TitlePolicy::Write);
@@ -1768,7 +1953,7 @@ mod tests {
 
     #[test]
     fn rejects_relative_cover_path() {
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o", "cover": { "write": "cover.jpg" } }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         let err = job.validate().unwrap_err().to_string();
@@ -1777,7 +1962,7 @@ mod tests {
 
     #[test]
     fn rejects_misspelled_chapter_policy_field() {
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o", "chapters": { "writ": null } }"#;
         let err: serde_json::Error = serde_json::from_str::<Job>(raw).unwrap_err();
         assert!(err.to_string().contains("writ"), "{}", err.to_string());
@@ -1786,21 +1971,21 @@ mod tests {
     #[test]
     fn parses_chapter_write_forms() {
         // The bare word selects the resolved chapters.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o", "chapters": "write" }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         assert!(matches!(job.chapters, ChaptersPolicy::Write { explicit: None }));
 
         // The default (no `chapters` key) is the resolved write, so a
         // multi-input job is not rejected by default.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o" }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         assert!(matches!(job.chapters, ChaptersPolicy::Write { explicit: None }));
         assert!(matches!(job.cover, CoverPolicy::WriteUrl(_)));
 
         // An object carries an explicit list.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o",
             "chapters": { "write": { "chapters": [ { "title": "C", "start_millis": 0, "duration_millis": 100 } ] } } }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
@@ -1813,7 +1998,7 @@ mod tests {
         // provider cover (no explicit URL), and it must parse — a derived
         // newtype form would require `{"write_url": null}` and silently break
         // the documented example.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o", "cover": "write_url" }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         assert_eq!(job.cover, CoverPolicy::WriteUrl(None));
@@ -1822,7 +2007,7 @@ mod tests {
         for (word, expected) in [("preserve", CoverPolicy::Preserve), ("clear", CoverPolicy::Clear)]
         {
             let raw = format!(
-                r#"{{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {{"title": "T"}},
+                r#"{{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {{"title": "T"}},
                     "output_root": "/o", "cover": "{word}" }}"#
             );
             let job: Job = serde_json::from_str(&raw).unwrap();
@@ -1830,17 +2015,17 @@ mod tests {
         }
 
         // A local-file write carries its path.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o", "cover": { "write": "/data/book/cover.png" } }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         assert_eq!(job.cover, CoverPolicy::Write(PathBuf::from("/data/book/cover.png")));
 
         // A URL override carries its value; a bare `write_url` (null) does not.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o", "cover": { "write_url": "https://cdn.example/c.jpg" } }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         assert_eq!(job.cover, CoverPolicy::WriteUrl(Some("https://cdn.example/c.jpg".into())));
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o", "cover": { "write_url": null } }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         assert_eq!(job.cover, CoverPolicy::WriteUrl(None));
@@ -1849,13 +2034,13 @@ mod tests {
     #[test]
     fn rejects_invalid_cover_policy_forms() {
         // A bare `write` has no path: it is rejected, not defaulted.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o", "cover": "write" }"#;
         let err: serde_json::Error = serde_json::from_str::<Job>(raw).unwrap_err();
         assert!(err.to_string().contains("path"), "{}", err.to_string());
 
         // A misspelled object field is rejected, never silently dropped.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o", "cover": { "writ": "/data/cover.png" } }"#;
         let err: serde_json::Error = serde_json::from_str::<Job>(raw).unwrap_err();
         assert!(err.to_string().contains("writ"), "{}", err.to_string());
@@ -1865,24 +2050,30 @@ mod tests {
     fn rejects_write_without_value() {
         // A series write with no (or blank) supplied series name is rejected
         // at job validation, not after the merge.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T", "series_name": "  "},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T", "series": [{"name": "  "}]},
             "output_root": "/o", "series": "write" }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         let err = job.validate().unwrap_err().to_string();
         assert!(err.contains("series"), "{err}");
 
-        // A blank base series is valid when a non-blank override supplies the
-        // effective value: the override wins, so validation must accept it.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T", "series_name": "  "},
+        // A blank base series is valid when a non-blank override list supplies
+        // the effective value: the override wins, so validation must accept it.
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T", "series": [{"name": "  "}]},
             "output_root": "/o", "series": "write",
-            "overrides": { "series_name": "Dune" } }"#;
+            "overrides": { "series": [{"name": "Dune", "position": "1"}] } }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         assert!(job.validate().is_ok());
+
+        // A series list whose every name is blank is still a missing value.
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T", "series": [{"name": "  "}, {"name": "   "}]},
+            "output_root": "/o", "series": "write" }"#;
+        let job: Job = serde_json::from_str(raw).unwrap();
+        assert!(job.validate().is_err());
     }
 
     #[test]
     fn rejects_unknown_fields() {
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o", "bogus": 1 }"#;
         let err: serde_json::Error = serde_json::from_str::<Job>(raw).unwrap_err();
         assert!(err.to_string().contains("bogus"));
@@ -1890,7 +2081,9 @@ mod tests {
 
     #[test]
     fn rejects_wrong_version() {
-        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
+        // Schema 2 is the only accepted version (decision 9: atomic cutover,
+        // no v1 jobs). A schema-1 job is rejected by the version gate.
+        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "input_supplied": {"title": "T"},
             "output_root": "/o" }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         assert!(job.validate().is_err());
@@ -1898,7 +2091,7 @@ mod tests {
 
     #[test]
     fn rejects_mutually_exclusive_bases() {
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_provider": { "book_id": "B012345678" },
             "input_supplied": { "title": "T" },
             "output_root": "/o" }"#;
@@ -1912,7 +2105,7 @@ mod tests {
         // `resolve` runs without `validate()` (the preview/machine paths), so
         // a deserialized job with an invalid base selection must fail with a
         // diagnosed error, never a panic: both bases set, and neither set.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_provider": { "book_id": "B012345678" },
             "input_supplied": { "title": "T" },
             "output_root": "/o" }"#;
@@ -1920,7 +2113,7 @@ mod tests {
         let err = job.resolve(None).await.unwrap_err().to_string();
         assert!(err.contains("mutually exclusive"), "{err}");
 
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"], "output_root": "/o" }"#;
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"], "output_root": "/o" }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         let err = job.resolve(None).await.unwrap_err().to_string();
         assert!(err.contains("exactly one"), "{err}");
@@ -1928,7 +2121,7 @@ mod tests {
 
     #[test]
     fn rejects_missing_base() {
-        let raw = r#"{ "schema_version": 1, "inputs": [], "output_root": "/o" }"#;
+        let raw = r#"{ "schema_version": 2, "inputs": [], "output_root": "/o" }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         assert!(job.validate().is_err());
     }
@@ -1936,7 +2129,7 @@ mod tests {
     #[test]
     fn explicit_id_kept_distinct() {
         // ASIN / canonical book id / selected release id stay separate fields.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_provider": { "book_id": "B012345678", "release_id": "rel12345678" },
             "source": { "source": "audiobookdb" },
             "output_root": "/o" }"#;
@@ -1952,7 +2145,7 @@ mod tests {
         // A blank explicit release pin is an invalid selection, not an absent
         // one: it must fail before any catalog fetch, not fall back to the
         // matched or first release.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_provider": { "book_id": "abc123def456", "release_id": "  " },
             "output_root": "/o" }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
@@ -1966,7 +2159,7 @@ mod tests {
 
     #[tokio::test]
     async fn supplied_resolve_applies_overrides() {
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_supplied": { "title": "Base", "subtitle": "Sub", "authors": ["A"] },
             "overrides": { "title": "Override", "authors": ["B", "C"] },
             "output_root": "/o" }"#;
@@ -1975,6 +2168,89 @@ mod tests {
         assert_eq!(effective.metadata.title, "Override");
         assert_eq!(effective.metadata.subtitle.as_deref(), Some("Sub"));
         assert_eq!(effective.metadata.authors, vec!["B", "C"]);
+    }
+
+    #[tokio::test]
+    async fn supplied_series_list_populates_metadata() {
+        // The schema-2 wire carries a series list: every entry lands on the
+        // model in order, and the canonical (first) entry is the one the
+        // canonical atoms are written from.
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
+            "input_supplied": { "title": "T",
+              "series": [
+                { "name": "First Series", "position": "1" },
+                { "name": "Second Series" },
+                { "name": "  ", "position": "9" }
+              ] },
+            "output_root": "/o" }"#;
+        let job: Job = serde_json::from_str(raw).unwrap();
+        let effective = job.resolve(None).await.unwrap();
+        assert_eq!(effective.metadata.series.len(), 3);
+        assert_eq!(effective.metadata.series[0].name, "First Series");
+        assert_eq!(effective.metadata.series[0].position.as_deref(), Some("1"));
+        assert_eq!(effective.metadata.series[1].name, "Second Series");
+        assert_eq!(effective.metadata.series[1].position, None);
+        assert_eq!(
+            effective.metadata.first_series().map(|s| s.name.as_str()),
+            Some("First Series")
+        );
+    }
+
+    #[tokio::test]
+    async fn supplied_series_override_replaces_the_base_list() {
+        // A present, non-empty override list replaces the base's entries
+        // entirely; an empty list is treated as absent, keeping the base.
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
+            "input_supplied": { "title": "T", "series": [{ "name": "Base Series" }] },
+            "overrides": { "series": [{ "name": "Override Series", "position": "3" }] },
+            "output_root": "/o" }"#;
+        let job: Job = serde_json::from_str(raw).unwrap();
+        let effective = job.resolve(None).await.unwrap();
+        assert_eq!(effective.metadata.series.len(), 1);
+        assert_eq!(effective.metadata.series[0].name, "Override Series");
+        assert_eq!(effective.metadata.series[0].position.as_deref(), Some("3"));
+
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
+            "input_supplied": { "title": "T", "series": [{ "name": "Base Series" }] },
+            "overrides": { "series": [] },
+            "output_root": "/o" }"#;
+        let job: Job = serde_json::from_str(raw).unwrap();
+        let effective = job.resolve(None).await.unwrap();
+        assert_eq!(effective.metadata.series.len(), 1);
+        assert_eq!(effective.metadata.series[0].name, "Base Series");
+    }
+
+    #[tokio::test]
+    async fn supplied_language_and_isbn_populate_metadata() {
+        // Language and ISBN are first-class supplied fields with their own
+        // write policies; the values land on the model as captured.
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
+            "input_supplied": { "title": "T", "language": "english", "isbn": " 9781603935470 " },
+            "language": "write", "isbn": "write",
+            "output_root": "/o" }"#;
+        let job: Job = serde_json::from_str(raw).unwrap();
+        job.validate().unwrap();
+        let effective = job.resolve(None).await.unwrap();
+        assert_eq!(effective.metadata.language.as_deref(), Some("english"));
+        assert_eq!(effective.metadata.isbn.as_deref(), Some(" 9781603935470 "));
+        assert_eq!(effective.policies.language, FieldPolicy::Write);
+        assert_eq!(effective.policies.isbn, FieldPolicy::Write);
+        assert_eq!(
+            effective.policies.effective_isbn(&effective.metadata).as_deref(),
+            Some("9781603935470")
+        );
+    }
+
+    #[tokio::test]
+    async fn language_and_isbn_overrides_win_over_base() {
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
+            "input_supplied": { "title": "T", "language": "english", "isbn": "111" },
+            "overrides": { "language": "german", "isbn": "222" },
+            "output_root": "/o" }"#;
+        let job: Job = serde_json::from_str(raw).unwrap();
+        let effective = job.resolve(None).await.unwrap();
+        assert_eq!(effective.metadata.language.as_deref(), Some("german"));
+        assert_eq!(effective.metadata.isbn.as_deref(), Some("222"));
     }
 
     #[tokio::test]
@@ -2019,7 +2295,7 @@ mod tests {
         // The request id (1234) differs from the catalog's returned id
         // (575), so a passing assertion proves the id came from the
         // catalog, not an echo of the request.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_provider": { "book_id": "1234" },
             "source": { "source": "audiobookdb", "api_url": "http://127.0.0.1:PORT" },
             "overrides": { "book_id": "999", "title": "Override Title" },
@@ -2039,7 +2315,7 @@ mod tests {
         // A supplied book_id is the caller's canonical id: it populates
         // `BookMetadata.book_id` (so `{book_id}` resolves it) and does not
         // populate `metadata_id` — the two ids remain distinct.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_supplied": { "title": "T", "authors": ["A"], "book_id": " 575 " },
             "path_format": "{book_id}/{title}",
             "output_root": "/o" }"#;
@@ -2060,7 +2336,7 @@ mod tests {
     async fn supplied_metadata_id_populates_token() {
         // Supplied mode has no catalog lookup, so the caller's naming id is
         // used as-is: `{metadata_id}` resolves it in the output path.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_supplied": { "title": "T", "authors": ["A"], "metadata_id": " B08XYZ1234 " },
             "path_format": "{author}/({metadata_id})/{title}",
             "output_root": "/o" }"#;
@@ -2083,7 +2359,7 @@ mod tests {
     async fn blank_supplied_metadata_id_is_absent() {
         // Blank is absent, matching the other supplied ids: the token's
         // segment is dropped instead of becoming `()`.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_supplied": { "title": "T", "authors": ["A"], "metadata_id": "   " },
             "path_format": "{author}/({metadata_id})/{title}",
             "output_root": "/o" }"#;
@@ -2106,7 +2382,7 @@ mod tests {
         // The supplied id is used as-is and the resolver sanitizes it as
         // component data. Separators sanitize to nothing, so the decorated
         // segment disappears instead of becoming `()`.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_supplied": { "title": "T", "authors": ["A"], "metadata_id": "///" },
             "path_format": "{author}/({metadata_id})/{title}",
             "output_root": "/o" }"#;
@@ -2129,7 +2405,7 @@ mod tests {
         // Supplied identifiers are naming data: they populate `BookMetadata`
         // (so `{asin}` and `{release_id}` resolve them) and do not populate
         // `metadata_id` — the ids remain distinct, and no catalog lookup runs.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_supplied": { "title": "T", "authors": ["A"], "asin": " B08XYZ1234 ", "release_id": "rel123abc456" },
             "path_format": "{author}/{asin}/{release_id}/{title}",
             "output_root": "/o" }"#;
@@ -2156,7 +2432,7 @@ mod tests {
         for asin in [Some(r#""asin": "   ", "#), None] {
             let asin = asin.unwrap_or("");
             let raw = format!(
-                r#"{{ "schema_version": 1, "inputs": ["in.m4b"],
+                r#"{{ "schema_version": 2, "inputs": ["in.m4b"],
                     "input_supplied": {{ "title": "T", "authors": ["A"], {asin}"release_id": "  " }},
                     "path_format": "{{author}}/{{asin}}/{{title}} ({{release_id}})",
                     "output_root": "/o" }}"#
@@ -2180,7 +2456,7 @@ mod tests {
     fn unknown_supplied_field_is_rejected() {
         // `deny_unknown_fields` is unchanged: a misspelled identifier field
         // is rejected, never silently dropped.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_supplied": { "title": "T", "asim": "B08XYZ1234" },
             "output_root": "/o" }"#;
         let err: serde_json::Error = serde_json::from_str::<Job>(raw).unwrap_err();
@@ -2189,7 +2465,7 @@ mod tests {
 
     #[tokio::test]
     async fn supplied_book_id_override_wins_over_base() {
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_supplied": { "title": "T", "book_id": "111" },
             "overrides": { "book_id": "222" },
             "output_root": "/o" }"#;
@@ -2203,7 +2479,7 @@ mod tests {
         // Blank is absent, matching the override layer's convention: the
         // `{book_id}` token contributes no segment, and a blank override
         // does not erase a non-blank base id.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_supplied": { "title": "T", "authors": ["A"], "book_id": "   " },
             "path_format": "{author}/{book_id}/{title}",
             "output_root": "/o" }"#;
@@ -2219,7 +2495,7 @@ mod tests {
             "A/T.m4b"
         );
 
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_supplied": { "title": "T", "book_id": "111" },
             "overrides": { "book_id": "  " },
             "output_root": "/o" }"#;
@@ -2231,7 +2507,7 @@ mod tests {
     #[tokio::test]
     async fn supplied_job_without_book_id_still_resolves() {
         // Existing jobs that omit the optional field deserialize unchanged.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_supplied": { "title": "T", "authors": ["A"] },
             "path_format": "{book_id}/{title}",
             "output_root": "/o" }"#;
@@ -2251,7 +2527,7 @@ mod tests {
 
     #[tokio::test]
     async fn supplied_resolve_rejects_blank_title() {
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_supplied": { "title": "   " },
             "output_root": "/o" }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
@@ -2264,7 +2540,7 @@ mod tests {
         // A provider job with no usable metadata source fails resolution with
         // a diagnosed error — before any directory, merge, or source move —
         // rather than proceeding with placeholder metadata.
-        let raw = r#"{ "schema_version": 1, "inputs": ["in.m4b"],
+        let raw = r#"{ "schema_version": 2, "inputs": ["in.m4b"],
             "input_provider": { "book_id": "B012345678" }, "output_root": "/o" }"#;
         let job: Job = serde_json::from_str(raw).unwrap();
         job.validate().unwrap();
@@ -2275,8 +2551,8 @@ mod tests {
     #[test]
     fn custom_stamp_deserialization_is_strict_and_redacted() {
         let invalid = [
-            r#"{"schema_version":1,"inputs":["in.m4b"],"output_root":"/out","custom_stamps":[{"namespace":"example.com","name":"ID","name":"DUPLICATE_SECRET","value":"VALUE_SECRET"}]}"#,
-            r#"{"schema_version":1,"inputs":["in.m4b"],"output_root":"/out","custom_stamps":[{"namespace":"example.com","name":"ID","value":"VALUE_SECRET","unexpected":"UNKNOWN_SECRET"}]}"#,
+            r#"{"schema_version":2,"inputs":["in.m4b"],"output_root":"/out","custom_stamps":[{"namespace":"example.com","name":"ID","name":"DUPLICATE_SECRET","value":"VALUE_SECRET"}]}"#,
+            r#"{"schema_version":2,"inputs":["in.m4b"],"output_root":"/out","custom_stamps":[{"namespace":"example.com","name":"ID","value":"VALUE_SECRET","unexpected":"UNKNOWN_SECRET"}]}"#,
         ];
         for raw in invalid {
             let error = match serde_json::from_str::<MachineJobWire>(raw) {
@@ -2348,6 +2624,35 @@ mod tests {
     }
 
     #[test]
+    fn custom_stamp_rejects_reserved_reader_visible_names() {
+        let make_stamp = |namespace: &str, name: &str| CustomStamp {
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+            value: "value".to_owned(),
+        };
+
+        // Every reader-visible key is rejected under any namespace, including
+        // a caller-owned one, because ffprobe flattens the namespace away.
+        for reserved in RESERVED_FREEFORM_NAMES {
+            for namespace in ["example.com", "org.caller", "com.apple.iTunes"] {
+                let error = validate_custom_stamps(&[make_stamp(namespace, reserved)]).unwrap_err();
+                assert!(
+                    error.to_string().contains("reserved"),
+                    "{reserved} under {namespace} must be reserved"
+                );
+            }
+            // Case-insensitive, as the readers are.
+            assert!(
+                validate_custom_stamps(&[make_stamp("example.com", &reserved.to_uppercase())])
+                    .is_err()
+            );
+        }
+
+        // A non-reserved name is still accepted.
+        assert!(validate_custom_stamps(&[make_stamp("example.com", "my-atom")]).is_ok());
+    }
+
+    #[test]
     fn machine_result_lists_incomplete_entries_separately() {
         use crate::processor::{GroupOutcomes, RunOutcome};
         let artifact = |relative: &str, kind: &'static str| Artifact {
@@ -2374,7 +2679,7 @@ mod tests {
         };
 
         let res = JobResult::from_run(
-            1,
+            2,
             &run(vec![artifact("A/Pub.m4b", "audio")]),
             std::path::Path::new("/out"),
         );
@@ -2387,7 +2692,7 @@ mod tests {
         );
 
         let json = serde_json::to_value(JobResult::from_run(
-            1,
+            2,
             &run(Vec::new()),
             std::path::Path::new("/out"),
         ))
@@ -2453,7 +2758,7 @@ mod tests {
         };
 
         let res = JobResult::from_run(
-            1,
+            2,
             &run(true, 2, vec![outcome("g1", true, ""), outcome("g2", true, "")]),
             std::path::Path::new("/out"),
         );
@@ -2475,7 +2780,7 @@ mod tests {
             warnings,
         };
         let res = JobResult::from_run(
-            1,
+            2,
             &run(
                 true,
                 1,
@@ -2492,7 +2797,7 @@ mod tests {
         assert!(json.contains("\"warnings\""), "{json}");
         // A clean group omits the field entirely (skip_serializing_if).
         let clean = JobResult::from_run(
-            1,
+            2,
             &run(true, 1, vec![degraded("g1", Vec::new())]),
             std::path::Path::new("/out"),
         );
@@ -2500,7 +2805,7 @@ mod tests {
         assert!(!json.contains("\"warnings\""), "{json}");
 
         let res = JobResult::from_run(
-            1,
+            2,
             &run(false, 1, vec![outcome("g1", true, ""), outcome("g2", false, "boom")]),
             std::path::Path::new("/out"),
         );
@@ -2510,7 +2815,7 @@ mod tests {
         assert_eq!(res.groups[1].error.as_deref(), Some("boom"));
 
         let res = JobResult::from_run(
-            1,
+            2,
             &run(false, 0, vec![outcome("g1", false, "nope")]),
             std::path::Path::new("/out"),
         );

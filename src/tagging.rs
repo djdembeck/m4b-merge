@@ -66,7 +66,7 @@ pub enum TaggingError {
     WriteWithoutValue { field: &'static str },
 
     #[error(
-        "cannot preserve '{field}' for {path}: the preserved component cannot be established from the existing ©nam/©alb atoms; refusing to mutate. Use an explicit write with the known value."
+        "cannot preserve '{field}' for {path}: the preserved component cannot be established from the existing atoms; refusing to mutate. Use an explicit write with the known value."
     )]
     PreserveUnresolvable { field: &'static str, path: PathBuf },
 }
@@ -598,32 +598,53 @@ impl Tagger {
 
     /// Separator between genres in `©gen`.
     ///
-    /// `©gen` is a single string; the pre-Rust pipeline joined every genre
-    /// with `/` and player/library conventions (and Audiobookshelf's parser)
-    /// recognize that form, so it is kept for compatibility.
-    const GENRE_SEPARATOR: &'static str = "/";
+    /// `©gen` is a single string. Both servers split it on `;` (Audiobookshelf
+    /// also on `/` and `//`), so the engine joins every genre with `;`: the
+    /// portable form both readers parse without guessing.
+    const GENRE_SEPARATOR: &'static str = ";";
+
+    /// The freeform mean the engine's server-readable atoms live under.
+    const FREEFORM_MEAN: &'static str = "org.m4b-merge";
+
+    /// The freeform `subtitle` atom name.
+    const FREEFORM_SUBTITLE: &'static str = "subtitle";
+    /// The freeform `series` atom name (the canonical first entry's name).
+    const FREEFORM_SERIES: &'static str = "series";
+    /// The freeform `series-part` atom name (the canonical entry's position).
+    const FREEFORM_SERIES_PART: &'static str = "series-part";
+    /// The freeform `asin` atom name. Engine-owned: written on any metadata
+    /// write when the metadata carries an ASIN, removed when it does not;
+    /// immune to `extra_atoms: clear`.
+    const FREEFORM_ASIN: &'static str = "asin";
+    /// The freeform `language` atom name.
+    const FREEFORM_LANGUAGE: &'static str = "language";
+    /// The freeform `isbn` atom name.
+    const FREEFORM_ISBN: &'static str = "isbn";
 
     /// Map `BookMetadata` onto an MP4 tag.
     ///
     /// Atoms:
-    /// - title, plus subtitle when present -> ©nam (`"title - subtitle"`)
+    /// - title (base title only) -> ©nam
     /// - artist (authors), joined with ", " -> ©ART
     /// - album (base title only) -> ©alb
     /// - album artist (authors), joined with ", " -> ©aART
-    /// - genre (all genres), joined with "/" -> ©gen
+    /// - genre (all genres), joined with ";" -> ©gen
     /// - year -> ©day
     /// - comment (description) -> ©cmt
     /// - narrator -> ©wrt (composer), multiple narrators joined with ", "
-    /// - series -> ©grp (grouping)
+    /// - series -> ©grp (grouping), plus the freeform `series`/`series-part`
+    ///   atoms carrying the canonical first entry
+    /// - subtitle -> the freeform `subtitle` atom
+    /// - ASIN -> the freeform `asin` atom (engine-owned)
+    /// - language -> the freeform `language` atom
+    /// - ISBN -> the freeform `isbn` atom
     ///
     /// Tags with no corresponding metadata are removed rather than left
     /// untouched, so retagging a file from a different source cannot leave
     /// stale values behind.
     fn apply_metadata(tag: &mut mp4ameta::Tag, metadata: &BookMetadata) {
-        // Title (base title plus subtitle, when the subtitle is non-blank).
-        // `BookMetadata::full_title` owns the documented `"title - subtitle"`
-        // form so every consumer of the title agrees on the separator.
-        tag.set_title(metadata.full_title());
+        // Title (base title only; the subtitle is a separate freeform atom).
+        tag.set_title(&metadata.title);
 
         // Artist and album artist (authors)
         let authors = Self::join_values(&metadata.authors, ", ");
@@ -638,6 +659,13 @@ impl Tagger {
         // Album (base title only, so album grouping stays stable across
         // editions and unchanged by the subtitle)
         tag.set_album(&metadata.title);
+
+        // Subtitle (freeform atom, written when a non-blank subtitle exists).
+        Self::write_freeform(
+            tag,
+            Self::FREEFORM_SUBTITLE,
+            metadata.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        );
 
         // Genre (all genres in a single `©gen` value)
         match Self::join_values(&metadata.genres, Self::GENRE_SEPARATOR) {
@@ -674,16 +702,19 @@ impl Tagger {
             None => tag.remove_publisher(),
         }
 
-        // Series information. Grouping also carries any unrelated user content,
-        // so rebuild the generated entry instead of appending: legacy
-        // `Narrator: ...` segments are dropped and the entry this tool wrote
-        // last is replaced. The entry is the bare `Name #<position>`; because
-        // that shape is indistinguishable from unrelated grouping text, the
-        // exact value is recorded in a marker atom (and the legacy `Series: `
-        // prefix stays recognised). This keeps repeated writes and retags of
-        // files produced by older versions from duplicating or retaining
-        // stale data.
-        if !metadata.narrators.is_empty() || metadata.series_name.is_some() {
+        // Series information. The canonical atoms are the freeform
+        // `series`/`series-part` pair carrying the first entry's name and
+        // position; the full list lives on the model and the job wire, never
+        // in a grouping atom. Grouping also carries any unrelated user
+        // content, so rebuild the generated entry instead of appending:
+        // legacy `Narrator: ...` segments are dropped and the entry this tool
+        // wrote last is replaced. The entry is the bare `Name #<position>`;
+        // because that shape is indistinguishable from unrelated grouping
+        // text, the exact value is recorded in a marker atom (and the legacy
+        // `Series: ` prefix stays recognised). This keeps repeated writes and
+        // retags of files produced by older versions from duplicating or
+        // retaining stale data.
+        if !metadata.narrators.is_empty() || !metadata.series.is_empty() {
             let series_info = Self::series_info(metadata);
             let mut segments = Self::preserved_grouping_segments(tag, true);
 
@@ -697,6 +728,153 @@ impl Tagger {
                 tag.set_grouping(segments.join(" | "));
             }
             Self::set_series_grouping_marker(tag, series_info.as_deref());
+        } else {
+            // A full retag whose metadata carries neither narrators nor a
+            // series still removes the canonical freeform series atoms below,
+            // so the old generated `©grp` series entry must be cleared too:
+            // otherwise a reader using grouping keeps seeing the prior book's
+            // series while a reader using the new atoms sees none. Drop the
+            // marker-recorded generated entry, any recognized legacy `Series:`
+            // segment, and the marker; unrelated grouping text and legacy
+            // narrator text are left untouched. The rebuild iterates the
+            // marker-stripped value, so the marker-owned entry is never
+            // reinserted, and keeps the original text of retained segments
+            // (trimming only classifies a legacy entry). The grouping atom is
+            // rewritten only when something was actually removed; the ownership
+            // marker is cleared independently, so a stale marker left by another
+            // tagger is always removed on a series-clearing retag.
+            let grouping = tag.grouping().unwrap_or_default();
+            let marker = Self::series_grouping_marker(tag);
+            let without_marker = Self::grouping_without_marker_entry(grouping, marker.as_deref());
+            let marker_removed = without_marker != grouping;
+            // Classify each marker-stripped segment: a trimmed `Series:` prefix
+            // marks a legacy series entry to drop; everything else is kept
+            // verbatim.
+            let mut kept: Vec<String> = Vec::new();
+            let mut dropped_legacy = false;
+            for segment in without_marker.split(" | ") {
+                let trimmed = segment.trim();
+                if trimmed.starts_with("Series:") {
+                    dropped_legacy = true;
+                } else if !trimmed.is_empty() {
+                    kept.push(segment.to_string());
+                }
+            }
+            if marker_removed || dropped_legacy {
+                if kept.is_empty() {
+                    tag.remove_groupings();
+                } else {
+                    tag.set_grouping(kept.join(" | "));
+                }
+            }
+            // Clear the ownership marker independently of the grouping rewrite:
+            // a series-clearing retag always removes it, even when the current
+            // grouping no longer matches the marker (another tagger may have
+            // replaced ©grp and left a stale marker behind).
+            if marker.is_some() {
+                Self::set_series_grouping_marker(tag, None);
+            }
+        }
+        Self::write_canonical_series(tag, metadata);
+
+        // ASIN (freeform atom, engine-owned): written on any metadata write
+        // when present, removed when absent. No `audible_asin` duplicate.
+        Self::write_freeform(
+            tag,
+            Self::FREEFORM_ASIN,
+            metadata.asin.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        );
+
+        // Language and ISBN (freeform atoms), same removed-when-absent rule.
+        Self::write_freeform(
+            tag,
+            Self::FREEFORM_LANGUAGE,
+            metadata.language.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        );
+        Self::write_freeform(
+            tag,
+            Self::FREEFORM_ISBN,
+            metadata.isbn.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        );
+    }
+
+    /// Write or remove one engine freeform atom under the engine mean.
+    ///
+    /// `value` is the trimmed value to write; `None` removes the atom so
+    /// retagging cannot leave a stale value behind. The atom name is the
+    /// freeform `name` (both servers match keys case-insensitively and
+    /// preserve the name verbatim).
+    fn write_freeform(tag: &mut mp4ameta::Tag, name: &'static str, value: Option<&str>) {
+        let ident = mp4ameta::DataIdent::freeform(Self::FREEFORM_MEAN, name);
+        match value {
+            Some(value) => {
+                tag.remove_data_of(&ident);
+                tag.set_data(ident, mp4ameta::Data::Utf8(value.to_owned()));
+            }
+            None => {
+                tag.remove_data_of(&ident);
+            }
+        }
+    }
+
+    /// Read one engine freeform atom's value, when present and non-blank.
+    fn read_freeform(tag: &mp4ameta::Tag, name: &'static str) -> Option<String> {
+        let ident = mp4ameta::DataIdent::freeform(Self::FREEFORM_MEAN, name);
+        tag.strings_of(&ident).next().map(str::to_string).filter(|value| !value.trim().is_empty())
+    }
+
+    /// Whether the resolve path could recover a non-blank subtitle from
+    /// `©nam`/`©alb` for this tag.
+    ///
+    /// A mixed-format tag can carry both the freeform `subtitle` atom and the
+    /// legacy combined title. Clearing only the atom would leave the recoverable
+    /// suffix in `©nam`, so such a tag must take the resolve-and-rewrite path
+    /// rather than the subtitle-only fast path. This guard must agree with the
+    /// resolver's subtitle recovery: it compares the raw (untrimmed) `©nam` and
+    /// `©alb`, short-circuits exact equality and the direct `album - subtitle`
+    /// prefix in the resolver's order, then checks the decorated-album
+    /// candidates. When this returns true, the clear path removes exactly the
+    /// suffix the recovery path would otherwise restore.
+    fn title_carries_legacy_subtitle_suffix(tag: &mp4ameta::Tag) -> bool {
+        let Some(album) = tag.album().filter(|a| !a.is_empty()) else {
+            return false;
+        };
+        let Some(title) = tag.title().filter(|t| !t.is_empty()) else {
+            return false;
+        };
+        // The established "no subtitle" representation: `©nam` equals `©alb`.
+        if title == album {
+            return false;
+        }
+        // Direct combined form: `©nam` starts with `©alb` plus the separator.
+        let sep = format!("{album} - ");
+        if let Some(stripped) = title.strip_prefix(&sep) {
+            return !stripped.trim().is_empty();
+        }
+        // Decorated album: the resolver recovers the subtitle from a stripped
+        // base candidate. Share that matcher so the guard removes exactly the
+        // suffixes the recovery path can restore.
+        matches!(match_decorated_album_candidates(album, title), Some(Some(_)))
+    }
+
+    /// Write the canonical `series`/`series-part` freeform atoms from the
+    /// first series entry. The `series` atom carries the entry's name; the
+    /// `series-part` atom carries its position when one exists. Both are
+    /// removed when the book carries no canonical entry.
+    fn write_canonical_series(tag: &mut mp4ameta::Tag, metadata: &BookMetadata) {
+        match metadata.first_series() {
+            Some(entry) => {
+                Self::write_freeform(tag, Self::FREEFORM_SERIES, Some(entry.name.trim()));
+                Self::write_freeform(
+                    tag,
+                    Self::FREEFORM_SERIES_PART,
+                    entry.position.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                );
+            }
+            None => {
+                Self::write_freeform(tag, Self::FREEFORM_SERIES, None);
+                Self::write_freeform(tag, Self::FREEFORM_SERIES_PART, None);
+            }
         }
     }
 
@@ -822,13 +1000,14 @@ impl Tagger {
     /// - `Clear` removes the atom;
     /// - `Preserve` leaves the file's existing value untouched.
     ///
-    /// Title and subtitle are independent logical components of the shared
-    /// `©nam`/`©alb` representation: each is resolved on its own, and the
-    /// unselected component of a preserved pair is read back from the file's
-    /// existing atoms. A preserved component that cannot be established from
-    /// the defined representation (`©alb` for the title, the `©nam`/`©alb`
-    /// `"title - subtitle"` form for the subtitle) fails with
-    /// [`TaggingError::PreserveUnresolvable`] before any atom is mutated,
+    /// Title and subtitle are independent logical components: the title owns
+    /// `©nam`/`©alb` (base title only) and the subtitle owns its own freeform
+    /// `subtitle` atom. Each is resolved on its own, and the unselected
+    /// component of a preserved pair is read back from the file's existing
+    /// atoms. A preserved component that cannot be established from the
+    /// defined representation (the freeform `subtitle` atom first, then the
+    /// legacy `©nam`/`©alb` `"title - subtitle"` form for the subtitle) fails
+    /// with [`TaggingError::PreserveUnresolvable`] before any atom is mutated,
     /// except a preserved subtitle paired with a `write` title: the subtitle
     /// is recovered through a decorated album's undecorated base, and an
     /// album with no `©nam` establishes an absent subtitle, so both atoms are
@@ -838,10 +1017,16 @@ impl Tagger {
     /// still refuses when the title is also preserved and no base can be
     /// established.
     ///
-    /// Atom ownership: title/subtitle own `©nam` and `©alb`; authors own
-    /// `©ART`/`©aART`; narrators own `©wrt`; series owns its entry in `©grp`;
+    /// Atom ownership: title owns `©nam` and `©alb`; subtitle owns the
+    /// freeform `subtitle` atom (and, in the subtitle-only state, `©nam`);
+    /// authors own `©ART`/`©aART`; narrators own `©wrt`; series owns its
+    /// entry in `©grp` plus the freeform `series`/`series-part` atoms;
     /// description owns `©cmt`; genres own `©gen`; year owns `©day`;
-    /// publisher owns `©pub`. Unrelated `©grp` segments and every atom not
+    /// publisher owns `©pub`; language owns the freeform `language` atom;
+    /// ISBN owns the freeform `isbn` atom. The freeform `asin` atom is
+    /// engine-owned: written on any metadata write when the metadata carries
+    /// an ASIN and removed when it does not, immune to `extra_atoms: clear`.
+    /// Unrelated `©grp` segments and every atom not
     /// named here are never touched (unless the job's `extra_atoms` policy is
     /// `clear`, which removes every unowned mp4ameta-named atom), so
     /// preserving one field cannot erase another.
@@ -945,6 +1130,29 @@ impl Tagger {
         );
         if both_preserve {
             debug!("Title and subtitle preserved; leaving ©nam/©alb untouched");
+        } else if matches!(policies.title, crate::job::TitlePolicy::Preserve)
+            && Self::read_freeform(&tag, Self::FREEFORM_SUBTITLE).is_some()
+            && !Self::title_carries_legacy_subtitle_suffix(&tag)
+        {
+            // The input already carries the subtitle in its own freeform
+            // atom and the title is a standalone base title, so the title
+            // component lives independently in `©nam`/`©alb` and is not
+            // derived from the subtitle. A subtitle-only write or clear
+            // replaces just that atom; the preserved title atoms are left
+            // byte-for-byte untouched. A mixed-format tag whose `©nam` still
+            // carries the legacy `album - subtitle` suffix (alongside the
+            // freeform atom) does NOT take this path: clearing the atom alone
+            // would leave the recoverable suffix in `©nam`, so it routes
+            // through the resolve-and-rewrite path below instead.
+            let subtitle = match policies.subtitle {
+                crate::job::SubtitlePolicy::Write => policies.effective_subtitle(metadata),
+                crate::job::SubtitlePolicy::Clear => None,
+                crate::job::SubtitlePolicy::Preserve => {
+                    Self::read_freeform(&tag, Self::FREEFORM_SUBTITLE)
+                }
+            };
+            let subtitle = subtitle.filter(|s| !s.trim().is_empty());
+            Self::write_freeform(&mut tag, Self::FREEFORM_SUBTITLE, subtitle.as_deref());
         } else {
             // Resolve the title/subtitle components independently from the
             // existing atoms, then write `©nam`/`©alb` once. A written
@@ -968,24 +1176,31 @@ impl Tagger {
             // `©alb` — it is documented as base-title-only). The unselected
             // component is never erased by the other's clear. The value is
             // used verbatim (no trim) so a preserved subtitle round-trips
-            // exactly.
+            // exactly. In this state the subtitle lives alone in `©nam` and
+            // no separate subtitle atom is written: both servers take the
+            // title from `©alb`/`©nam`, and the subtitle atom is not a title
+            // fallback.
             let subtitle = subtitle.as_deref().filter(|s| !s.trim().is_empty());
             match (title.as_deref(), subtitle) {
                 (Some(title), Some(subtitle)) => {
-                    tag.set_title(format!("{title} - {subtitle}"));
+                    tag.set_title(title);
                     tag.set_album(title);
+                    Self::write_freeform(&mut tag, Self::FREEFORM_SUBTITLE, Some(subtitle));
                 }
                 (Some(title), None) => {
                     tag.set_title(title);
                     tag.set_album(title);
+                    Self::write_freeform(&mut tag, Self::FREEFORM_SUBTITLE, None);
                 }
                 (None, Some(subtitle)) => {
                     tag.set_title(subtitle);
                     tag.remove_album();
+                    Self::write_freeform(&mut tag, Self::FREEFORM_SUBTITLE, None);
                 }
                 (None, None) => {
                     tag.remove_title();
                     tag.remove_album();
+                    Self::write_freeform(&mut tag, Self::FREEFORM_SUBTITLE, None);
                 }
             }
         }
@@ -1062,6 +1277,40 @@ impl Tagger {
             crate::job::FieldPolicy::Preserve => {}
         }
 
+        match policies.language {
+            crate::job::FieldPolicy::Write => match policies.effective_language(metadata) {
+                Some(language) => {
+                    Self::write_freeform(&mut tag, Self::FREEFORM_LANGUAGE, Some(&language))
+                }
+                None => unreachable!("validated: language write requires a value"),
+            },
+            crate::job::FieldPolicy::Clear => {
+                Self::write_freeform(&mut tag, Self::FREEFORM_LANGUAGE, None);
+            }
+            crate::job::FieldPolicy::Preserve => {}
+        }
+
+        match policies.isbn {
+            crate::job::FieldPolicy::Write => match policies.effective_isbn(metadata) {
+                Some(isbn) => Self::write_freeform(&mut tag, Self::FREEFORM_ISBN, Some(&isbn)),
+                None => unreachable!("validated: isbn write requires a value"),
+            },
+            crate::job::FieldPolicy::Clear => {
+                Self::write_freeform(&mut tag, Self::FREEFORM_ISBN, None);
+            }
+            crate::job::FieldPolicy::Preserve => {}
+        }
+
+        // ASIN is engine-owned: written on any metadata write when the
+        // metadata carries one, removed when it does not, and immune to the
+        // extra-atom clear below (like the processing stamps). No job policy
+        // selects it; the metadata decides.
+        Self::write_freeform(
+            &mut tag,
+            Self::FREEFORM_ASIN,
+            metadata.asin.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        );
+
         if extra_atoms == crate::job::ExtraAtomsPolicy::Clear {
             Self::clear_extra_atoms(&mut tag);
         }
@@ -1074,8 +1323,8 @@ impl Tagger {
 
         if subtitle_degraded {
             let warning = "Preserved subtitle could not be established from the existing \
-                           `©nam`/`©alb` atoms; it was dropped and both atoms now carry the \
-                           written title."
+                           atoms; it was dropped and `©nam`/`©alb` now carry the written \
+                           title."
                 .to_string();
             warn!("{warning}");
             self.record_degradation(warning);
@@ -1243,6 +1492,8 @@ impl Tagger {
             && policies.genres == crate::job::FieldPolicy::Preserve
             && policies.year == crate::job::FieldPolicy::Preserve
             && policies.publisher == crate::job::FieldPolicy::Preserve
+            && policies.language == crate::job::FieldPolicy::Preserve
+            && policies.isbn == crate::job::FieldPolicy::Preserve
             && extra_atoms == crate::job::ExtraAtomsPolicy::Preserve
     }
 
@@ -1274,9 +1525,7 @@ impl Tagger {
         if policies.narrators == crate::job::FieldPolicy::Write {
             multi("narrators", &metadata.narrators)?;
         }
-        if policies.series == crate::job::FieldPolicy::Write
-            && metadata.series_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
-        {
+        if policies.series == crate::job::FieldPolicy::Write && metadata.first_series().is_none() {
             return Err(TaggingError::WriteWithoutValue { field: "series" });
         }
         if policies.description == crate::job::FieldPolicy::Write
@@ -1295,6 +1544,16 @@ impl Tagger {
         {
             return Err(TaggingError::WriteWithoutValue { field: "publisher" });
         }
+        if policies.language == crate::job::FieldPolicy::Write
+            && policies.effective_language(metadata).is_none()
+        {
+            return Err(TaggingError::WriteWithoutValue { field: "language" });
+        }
+        if policies.isbn == crate::job::FieldPolicy::Write
+            && policies.effective_isbn(metadata).is_none()
+        {
+            return Err(TaggingError::WriteWithoutValue { field: "isbn" });
+        }
         Ok(())
     }
 
@@ -1309,10 +1568,11 @@ impl Tagger {
     /// cleared while the subtitle survives: there the title is known to be
     /// absent and the subtitle is `©nam` verbatim.
     ///
-    /// A preserved subtitle is recoverable from the documented
-    /// `©nam = ©alb - subtitle` form, or from a `©alb` decorated with a
-    /// recognized leading series bracket (`"[Series 02] - "`) or trailing
-    /// parenthetical qualifier (`" (Unabridged)"`). The undecorated base must
+    /// A preserved subtitle is recoverable from the new freeform `subtitle`
+    /// atom first, then from the legacy `©nam = ©alb - subtitle` form, or
+    /// from a `©alb` decorated with a recognized leading series bracket
+    /// (`"[Series 02] - "`) or trailing parenthetical qualifier
+    /// (`" (Unabridged)"`). The undecorated base must
     /// then match `©nam` exactly (no subtitle) or extend it by the documented
     /// `" - "` separator (the subtitle). When the title is written, an album
     /// with no `©nam` (nothing to lose) or a decorated album whose base matches
@@ -1372,11 +1632,17 @@ impl Tagger {
             crate::job::SubtitlePolicy::Write => subtitle_value,
             crate::job::SubtitlePolicy::Clear => None,
             crate::job::SubtitlePolicy::Preserve => {
-                // The documented `©nam` form is `title - subtitle`: recover
-                // the subtitle only when the existing title starts with the
-                // album plus the documented separator. Never split on
-                // arbitrary punctuation. A `©nam` with no `©alb` is the
-                // subtitle-only state, so `©nam` is the subtitle verbatim.
+                // The new format carries the subtitle in its own freeform
+                // atom: read that first, so a `title: write, subtitle:
+                // preserve` retag of a new-format file does not drop the
+                // subtitle. The legacy `©nam = ©alb - subtitle` form is the
+                // fallback: recover the subtitle only when the existing title
+                // starts with the album plus the documented separator. Never
+                // split on arbitrary punctuation. A `©nam` with no `©alb` is
+                // the subtitle-only state, so `©nam` is the subtitle verbatim.
+                if let Some(subtitle) = Self::read_freeform(tag, Self::FREEFORM_SUBTITLE) {
+                    return Ok((title, Some(subtitle), false));
+                }
                 match (&existing_album, &existing_title) {
                     (Some(album), Some(t)) => {
                         // A title equal to the album is the established
@@ -1451,13 +1717,14 @@ impl Tagger {
         Ok((title, subtitle, false))
     }
 
-    /// Write the series entry of `©grp` per policy, keeping unrelated
-    /// segments. `Preserve` never touches `©grp`; `Write` replaces the entry
-    /// this tool wrote last (validated to have a series name); `Clear` removes
-    /// only that entry. The tool-generated `Narrator:` legacy segment is
-    /// filtered out on a write, matching [`Tagger::apply_metadata`]. A clear
-    /// keeps any `Narrator:` and unrelated segments — it must not erase
-    /// content that this field does not own.
+    /// Write the series atoms per policy: the canonical `series`/`series-part`
+    /// freeform pair and the `©grp` entry. `Preserve` never touches any of
+    /// them; `Write` replaces the entry this tool wrote last (validated to
+    /// have a series name) and the canonical atoms from the first entry;
+    /// `Clear` removes only what this field owns. The tool-generated
+    /// `Narrator:` legacy segment is filtered out on a write, matching
+    /// [`Tagger::apply_metadata`]. A clear keeps any `Narrator:` and unrelated
+    /// segments — it must not erase content that this field does not own.
     fn write_series_policy(
         &self,
         tag: &mut mp4ameta::Tag,
@@ -1475,6 +1742,8 @@ impl Tagger {
                 tag.set_grouping(kept.join(" | "));
             }
             Self::set_series_grouping_marker(tag, None);
+            Self::write_freeform(tag, Self::FREEFORM_SERIES, None);
+            Self::write_freeform(tag, Self::FREEFORM_SERIES_PART, None);
             return;
         }
         let series_info = Self::series_info(metadata).expect("validated: series write");
@@ -1482,12 +1751,15 @@ impl Tagger {
         segments.push(series_info.clone());
         tag.set_grouping(segments.join(" | "));
         Self::set_series_grouping_marker(tag, Some(&series_info));
+        Self::write_canonical_series(tag, metadata);
     }
 
-    /// The bare `Name #<position>` series entry written to `©grp`.
+    /// The bare `Name #<position>` series entry written to `©grp`, built from
+    /// the canonical (first non-blank) series entry.
     fn series_info(metadata: &BookMetadata) -> Option<String> {
-        let name = metadata.series_name.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
-        let position = metadata.series_position.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let entry = metadata.first_series()?;
+        let name = entry.name.trim();
+        let position = entry.position.as_deref().map(str::trim).filter(|s| !s.is_empty());
         Some(match position {
             Some(pos) => format!("{name} #{pos}"),
             None => name.to_string(),
@@ -3591,15 +3863,21 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_metadata_includes_subtitle_in_title() {
+    fn test_apply_metadata_writes_subtitle_to_freeform_atom() {
         let metadata =
             BookMetadata::new("B08XYZ1234", "Test Book", "Desc").with_subtitle("The Sequel");
 
         let mut tag = mp4ameta::Tag::default();
         Tagger::apply_metadata(&mut tag, &metadata);
 
-        assert_eq!(tag.title(), Some("Test Book - The Sequel"));
+        // The new atom form: `©nam` is the base title only, and the subtitle
+        // lives in its own freeform atom.
+        assert_eq!(tag.title(), Some("Test Book"));
         assert_eq!(tag.album(), Some("Test Book"), "album keeps the base title only");
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("The Sequel")
+        );
     }
 
     #[test]
@@ -3610,6 +3888,7 @@ mod tests {
         Tagger::apply_metadata(&mut tag, &metadata);
 
         assert_eq!(tag.title(), Some("Test Book"));
+        assert!(Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).is_none());
     }
 
     #[test]
@@ -3620,6 +3899,7 @@ mod tests {
         Tagger::apply_metadata(&mut tag, &metadata);
 
         assert_eq!(tag.title(), Some("Test Book"));
+        assert!(Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).is_none());
     }
 
     #[test]
@@ -3632,7 +3912,75 @@ mod tests {
         let mut tag = mp4ameta::Tag::default();
         Tagger::apply_metadata(&mut tag, &metadata);
 
-        assert_eq!(tag.genre(), Some("Fiction/Science Fiction/Adventure"));
+        assert_eq!(tag.genre(), Some("Fiction;Science Fiction;Adventure"));
+    }
+
+    #[test]
+    fn test_portable_freeform_atom_names_are_stable() {
+        // Assert the engine's portable freeform atom names and namespace by
+        // their literal `(mean, name)` pairs, independent of the tagger's own
+        // `FREEFORM_*` constants. The other tests read atoms back through
+        // `Tagger::read_freeform`, which uses the same constants as the writer,
+        // so a rename of a name (or writing the atoms somewhere the servers do
+        // not read) would keep the suite green while breaking the stated
+        // contract with Audiobookshelf (`tryGrabTags`) and BookOrbit
+        // (`tagValue`). This test pins the exact names and the engine mean.
+        let mut metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc")
+            .with_subtitle("The Sequel")
+            .with_series("Dune", Some("1".to_string()))
+            .add_genre("Fiction")
+            .add_genre("Science Fiction");
+        metadata.asin = Some("B08XYZ1234".to_string());
+        metadata.language = Some("English".to_string());
+        metadata.isbn = Some("9781234567890".to_string());
+
+        let mut tag = mp4ameta::Tag::default();
+        Tagger::apply_metadata(&mut tag, &metadata);
+
+        // Read each portable atom by its literal (mean, name), not through the
+        // tagger's constants, so a rename cannot hide behind a shared constant.
+        // `DataIdent::freeform` requires `&'static str`, so each name is a
+        // compile-time literal rather than a borrowed closure argument.
+        let engine_subtitle = mp4ameta::DataIdent::freeform("org.m4b-merge", "subtitle");
+        let engine_series = mp4ameta::DataIdent::freeform("org.m4b-merge", "series");
+        let engine_series_part = mp4ameta::DataIdent::freeform("org.m4b-merge", "series-part");
+        let engine_asin = mp4ameta::DataIdent::freeform("org.m4b-merge", "asin");
+        let engine_language = mp4ameta::DataIdent::freeform("org.m4b-merge", "language");
+        let engine_isbn = mp4ameta::DataIdent::freeform("org.m4b-merge", "isbn");
+
+        assert_eq!(
+            tag.strings_of(&engine_subtitle).next().map(str::to_string).as_deref(),
+            Some("The Sequel")
+        );
+        assert_eq!(
+            tag.strings_of(&engine_series).next().map(str::to_string).as_deref(),
+            Some("Dune")
+        );
+        assert_eq!(
+            tag.strings_of(&engine_series_part).next().map(str::to_string).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            tag.strings_of(&engine_asin).next().map(str::to_string).as_deref(),
+            Some("B08XYZ1234")
+        );
+        assert_eq!(
+            tag.strings_of(&engine_language).next().map(str::to_string).as_deref(),
+            Some("English")
+        );
+        assert_eq!(
+            tag.strings_of(&engine_isbn).next().map(str::to_string).as_deref(),
+            Some("9781234567890")
+        );
+
+        // The genre separator is `;`, joined into `©gen`.
+        assert_eq!(tag.genre(), Some("Fiction;Science Fiction"));
+
+        // The atoms live under the engine namespace, not a caller namespace.
+        let caller_subtitle = mp4ameta::DataIdent::freeform("example.com", "subtitle");
+        let caller_series = mp4ameta::DataIdent::freeform("example.com", "series");
+        assert!(tag.strings_of(&caller_subtitle).next().is_none());
+        assert!(tag.strings_of(&caller_series).next().is_none());
     }
 
     #[test]
@@ -3686,7 +4034,7 @@ mod tests {
     fn test_apply_metadata_keeps_series_in_grouping() {
         let metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc")
             .add_narrator("Narrator One")
-            .with_series("My Series", "2");
+            .with_series("My Series", Some("2".to_string()));
 
         let mut tag = mp4ameta::Tag::default();
         Tagger::apply_metadata(&mut tag, &metadata);
@@ -3744,7 +4092,7 @@ mod tests {
     fn test_apply_metadata_series_grouping_is_idempotent() {
         let metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc")
             .add_narrator("Narrator One")
-            .with_series("My Series", "2");
+            .with_series("My Series", Some("2".to_string()));
 
         let mut tag = mp4ameta::Tag::default();
         Tagger::apply_metadata(&mut tag, &metadata);
@@ -3755,10 +4103,10 @@ mod tests {
 
     #[test]
     fn test_apply_metadata_replaces_a_bare_series_entry_on_retag() {
-        let first =
-            BookMetadata::new("B08XYZ1234", "Test Book", "Desc").with_series("Old Series", "1");
-        let second =
-            BookMetadata::new("B08XYZ1234", "Test Book", "Desc").with_series("New Series", "3");
+        let first = BookMetadata::new("B08XYZ1234", "Test Book", "Desc")
+            .with_series("Old Series", Some("1".to_string()));
+        let second = BookMetadata::new("B08XYZ1234", "Test Book", "Desc")
+            .with_series("New Series", Some("3".to_string()));
 
         let mut tag = mp4ameta::Tag::default();
         Tagger::apply_metadata(&mut tag, &first);
@@ -3772,10 +4120,10 @@ mod tests {
     fn test_apply_metadata_replaces_an_unpositioned_bare_series_entry_on_retag() {
         // The bare entry has no ` #<position>` marker, so only the recorded
         // marker can identify it as this tool's series entry.
-        let mut first = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
-        first.series_name = Some("Old Series".to_string());
-        let mut second = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
-        second.series_name = Some("New Series".to_string());
+        let first =
+            BookMetadata::new("B08XYZ1234", "Test Book", "Desc").with_series("Old Series", None);
+        let second =
+            BookMetadata::new("B08XYZ1234", "Test Book", "Desc").with_series("New Series", None);
 
         let mut tag = mp4ameta::Tag::default();
         Tagger::apply_metadata(&mut tag, &first);
@@ -3789,7 +4137,7 @@ mod tests {
     fn test_apply_metadata_drops_legacy_grouping_entries() {
         let metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc")
             .add_narrator("New Narrator")
-            .with_series("New Series", "2");
+            .with_series("New Series", Some("2".to_string()));
 
         let mut tag = mp4ameta::Tag::default();
         tag.set_grouping("Narrator: Old Narrator | Series: Old Series #1");
@@ -3811,6 +4159,72 @@ mod tests {
         Tagger::apply_metadata(&mut tag, &metadata);
 
         assert_eq!(tag.grouping(), Some("User Grouping"));
+    }
+
+    #[test]
+    fn test_apply_metadata_preserves_grouping_text_when_no_series_to_clear() {
+        // A full retag whose metadata carries neither narrators nor a series
+        // must not rewrite unrelated grouping text when there is no marker and
+        // no legacy series entry to remove. The grouping atom is left verbatim.
+        let metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
+
+        let mut tag = mp4ameta::Tag::default();
+        tag.set_grouping("  Reading List  ");
+
+        Tagger::apply_metadata(&mut tag, &metadata);
+
+        assert_eq!(
+            tag.grouping(),
+            Some("  Reading List  "),
+            "unrelated grouping text is preserved verbatim"
+        );
+    }
+
+    #[test]
+    fn test_apply_metadata_removes_marker_owned_grouping_entry_on_series_clear() {
+        // A full retag with no series or narrators removes the marker-owned
+        // generated grouping entry (which has no `Series:` prefix) while
+        // preserving unrelated grouping text verbatim.
+        let metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
+
+        let mut tag = mp4ameta::Tag::default();
+        tag.set_grouping("Reading List | Old Series #1");
+        Tagger::set_series_grouping_marker(&mut tag, Some("Old Series #1"));
+
+        Tagger::apply_metadata(&mut tag, &metadata);
+
+        assert_eq!(
+            tag.grouping(),
+            Some("Reading List"),
+            "the marker-owned entry is removed, unrelated text kept"
+        );
+        assert!(Tagger::series_grouping_marker(&tag).is_none(), "the ownership marker is cleared");
+    }
+
+    #[test]
+    fn test_apply_metadata_clears_stale_marker_when_grouping_replaced() {
+        // Another tagger may replace ©grp while leaving a stale ownership
+        // marker. A series-clearing retag clears the marker independently of
+        // the grouping rewrite, so a later series write does not delete the
+        // user's now-unmarked grouping text as engine-owned.
+        let metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
+
+        let mut tag = mp4ameta::Tag::default();
+        // ©grp no longer contains the marker value; the marker is stale.
+        tag.set_grouping("Reading List");
+        Tagger::set_series_grouping_marker(&mut tag, Some("Old Series #1"));
+
+        Tagger::apply_metadata(&mut tag, &metadata);
+
+        assert_eq!(
+            tag.grouping(),
+            Some("Reading List"),
+            "unrelated grouping text is preserved verbatim"
+        );
+        assert!(
+            Tagger::series_grouping_marker(&tag).is_none(),
+            "the stale ownership marker is cleared"
+        );
     }
 
     #[test]
@@ -4217,7 +4631,7 @@ mod tests {
             .add_narrator("New Narrator")
             .add_genre("New Genre")
             .with_subtitle("New Sub")
-            .with_series("New Series", "2")
+            .with_series("New Series", Some("2".to_string()))
             .with_year(2024)
     }
 
@@ -4235,6 +4649,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Write,
             year: crate::job::FieldPolicy::Write,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         }
     }
 
@@ -4246,8 +4662,14 @@ mod tests {
         tagger.write_metadata_with_policies(&path, &meta(), &all_write_policies()).unwrap();
 
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
-        assert_eq!(tag.title().unwrap(), "New Title - New Sub");
+        // The new atom form: `©nam` carries the base title only, and the
+        // subtitle lives in its own freeform atom.
+        assert_eq!(tag.title().unwrap(), "New Title");
         assert_eq!(tag.album().unwrap(), "New Title");
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("New Sub")
+        );
         assert_eq!(tag.artist().unwrap(), "New Author");
         assert_eq!(tag.album_artist().unwrap(), "New Author");
         assert_eq!(tag.composer().unwrap(), "New Narrator");
@@ -4255,6 +4677,12 @@ mod tests {
         assert_eq!(tag.year().unwrap(), "2024");
         // The unrelated grouping segment must survive a full write.
         assert_eq!(tag.grouping().unwrap(), "My Custom Segment | New Series #2");
+        // The canonical series atoms carry the first entry.
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SERIES).as_deref(),
+            Some("New Series")
+        );
+        assert_eq!(Tagger::read_freeform(&tag, Tagger::FREEFORM_SERIES_PART).as_deref(), Some("2"));
     }
 
     #[test]
@@ -4266,9 +4694,11 @@ mod tests {
         let tagger = Tagger::new();
         tagger.write_metadata_with_policies(&path, &meta(), &all_write_policies()).unwrap();
 
+        // The second job's series list replaces the first's: `with_series`
+        // pushes, so the base entry must be cleared first.
         let mut later = meta();
-        later.series_name = Some("Later Series".to_string());
-        later.series_position = Some("7".to_string());
+        later.series.clear();
+        later = later.with_series("Later Series", Some("7".to_string()));
         tagger.write_metadata_with_policies(&path, &later, &all_write_policies()).unwrap();
 
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
@@ -4291,6 +4721,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -4331,6 +4763,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Write,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -4357,17 +4791,57 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
         // The title is written from the effective metadata (the same string
         // that names the output), and the unselected subtitle component must
-        // survive a title-only write.
-        assert_eq!(tag.title().unwrap(), "New Title - Old Sub");
+        // survive a title-only write: it is recovered from the legacy
+        // `©nam`/`©alb` form and carried in the freeform `subtitle` atom.
+        assert_eq!(tag.title().unwrap(), "New Title");
         assert_eq!(tag.album().unwrap(), "New Title");
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("Old Sub")
+        );
         // Unselected atoms stay.
         assert_eq!(tag.artist().unwrap(), "Original Artist");
+    }
+
+    #[test]
+    fn policy_title_write_preserves_subtitle_from_new_format_atom() {
+        // A `title: write, subtitle: preserve` retag of a new-format file
+        // (base title in `©nam`/`©alb`, subtitle in the freeform atom) must
+        // not drop the subtitle: the preserve reads the freeform atom first.
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        tag.set_title("Old Title");
+        tag.set_album("Old Title");
+        tag.set_data(
+            mp4ameta::DataIdent::freeform(Tagger::FREEFORM_MEAN, Tagger::FREEFORM_SUBTITLE),
+            mp4ameta::Data::Utf8("Old Sub".to_string()),
+        );
+        tag.write_to_path(&path).unwrap();
+
+        let tagger = Tagger::new();
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Write,
+            subtitle: crate::job::SubtitlePolicy::Preserve,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.title().unwrap(), "New Title");
+        assert_eq!(tag.album().unwrap(), "New Title");
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("Old Sub")
+        );
     }
 
     #[test]
@@ -4385,14 +4859,22 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
-        // The subtitle is written from the effective metadata; the unselected
-        // title component must survive a subtitle-only write.
-        assert_eq!(tag.title().unwrap(), "Old Title - New Sub");
+        // The subtitle is written from the effective metadata into its own
+        // freeform atom; the unselected title component survives a
+        // subtitle-only write: `©nam` is the preserved base title and
+        // `©alb` the preserved album. The legacy joined form is not rewritten.
+        assert_eq!(tag.title().unwrap(), "Old Title");
         assert_eq!(tag.album().unwrap(), "Old Title");
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("New Sub")
+        );
     }
 
     #[test]
@@ -4414,6 +4896,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -4439,6 +4923,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -4470,6 +4956,8 @@ mod tests {
                 genres: crate::job::FieldPolicy::Preserve,
                 year: crate::job::FieldPolicy::Preserve,
                 publisher: crate::job::FieldPolicy::Preserve,
+                language: crate::job::FieldPolicy::Preserve,
+                isbn: crate::job::FieldPolicy::Preserve,
             }
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
@@ -4484,6 +4972,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         // A later all-preserve job: the file must not be rewritten...
         let before = std::fs::read(&path).unwrap();
@@ -4508,7 +4998,8 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
         // A later title-write + subtitle-preserve run recovers the subtitle
-        // verbatim and restores the album atom.
+        // verbatim and restores the album atom; the subtitle moves from the
+        // titleless `©nam` into the freeform `subtitle` atom.
         let policies = crate::job::WritePolicies {
             title: crate::job::TitlePolicy::Write,
             subtitle: crate::job::SubtitlePolicy::Preserve,
@@ -4516,8 +5007,175 @@ mod tests {
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
-        assert_eq!(tag.title().unwrap(), "New Title - Old Sub");
+        assert_eq!(tag.title().unwrap(), "New Title");
         assert_eq!(tag.album().unwrap(), "New Title");
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("Old Sub")
+        );
+    }
+
+    #[test]
+    fn policy_clear_removes_freeform_subtitle_atom() {
+        // The subtitle-only and clear paths remove the freeform `subtitle`
+        // atom. A file seeded with the new-format subtitle atom must not keep
+        // a stale atom after the title or subtitle is cleared: servers read
+        // the atom as the subtitle field, so a leftover atom would show the
+        // subtitle twice or retain a cleared subtitle.
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        {
+            // Seed the file in the new format: base title plus a freeform
+            // subtitle atom.
+            let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+            tag.set_title("Base Title");
+            tag.set_album("Base Title");
+            Tagger::write_freeform(&mut tag, Tagger::FREEFORM_SUBTITLE, Some("The Sequel"));
+            tag.write_to_path(&path).unwrap();
+        }
+        let tagger = Tagger::new();
+
+        // Clear the title: the subtitle-only state keeps the subtitle alone in
+        // `©nam` and must NOT keep a separate subtitle atom.
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Clear,
+            subtitle: crate::job::SubtitlePolicy::Preserve,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.title().unwrap(), "The Sequel");
+        assert!(tag.album().is_none());
+        assert!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).is_none(),
+            "subtitle-only state carries no separate subtitle atom"
+        );
+
+        // Clear the subtitle from a file that still carries the atom: the atom
+        // must be removed, not left stale.
+        let path2 = create_minimal_m4b(&temp_dir);
+        {
+            let mut tag = mp4ameta::Tag::read_from_path(&path2).unwrap();
+            tag.set_title("Base Title");
+            tag.set_album("Base Title");
+            Tagger::write_freeform(&mut tag, Tagger::FREEFORM_SUBTITLE, Some("The Sequel"));
+            tag.write_to_path(&path2).unwrap();
+        }
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Write,
+            subtitle: crate::job::SubtitlePolicy::Clear,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path2, &meta(), &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path2).unwrap();
+        assert_eq!(tag.title().unwrap(), "New Title");
+        assert!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).is_none(),
+            "cleared subtitle leaves no stale freeform atom"
+        );
+    }
+
+    #[test]
+    fn policy_clear_subtitle_on_mixed_format_removes_legacy_suffix() {
+        // A mixed-format tag carries BOTH the freeform `subtitle` atom and the
+        // legacy `©nam = album - subtitle` suffix. Clearing the subtitle must
+        // not leave the recoverable suffix in `©nam`: a later title-write plus
+        // subtitle-preserve would otherwise recover the old subtitle from the
+        // suffix, undoing the clear. Such a tag routes through the
+        // resolve-and-rewrite path, which rewrites `©nam` to the base title.
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        {
+            let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+            tag.set_title("Book - Old Sub");
+            tag.set_album("Book");
+            Tagger::write_freeform(&mut tag, Tagger::FREEFORM_SUBTITLE, Some("Old Sub"));
+            tag.write_to_path(&path).unwrap();
+        }
+        let tagger = Tagger::new();
+
+        // title: preserve, subtitle: clear on the mixed-format tag.
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Preserve,
+            subtitle: crate::job::SubtitlePolicy::Clear,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).is_none(),
+            "the freeform subtitle atom is cleared"
+        );
+        // The legacy suffix must be gone: `©nam` no longer carries
+        // "Book - Old Sub", so a later preserve cannot recover it.
+        let title = tag.title().unwrap_or_default();
+        assert!(
+            !title.starts_with("Book - "),
+            "the legacy subtitle suffix is removed from ©nam, got {title:?}"
+        );
+
+        // A later title-write + subtitle-preserve must NOT recover "Old Sub".
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Write,
+            subtitle: crate::job::SubtitlePolicy::Preserve,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_ne!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("Old Sub"),
+            "the cleared subtitle is not recovered from a legacy suffix"
+        );
+    }
+
+    #[test]
+    fn policy_clear_subtitle_on_decorated_album_removes_recoverable_suffix() {
+        // A decorated album masks the base title, and the resolver recovers the
+        // subtitle from a stripped base candidate. A mixed-format tag with a
+        // decorated album must also route through the resolve-and-rewrite path
+        // on a subtitle clear, so the recoverable suffix is removed and a later
+        // title write cannot restore it.
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        {
+            // `©alb` is decorated (trailing parenthetical); `©nam` is the
+            // undecorated base plus the subtitle, the form the resolver
+            // recovers through match_decorated_album_candidates.
+            let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+            tag.set_title("Exoplanet - A Field Guide");
+            tag.set_album("Exoplanet (Unabridged)");
+            Tagger::write_freeform(&mut tag, Tagger::FREEFORM_SUBTITLE, Some("A Field Guide"));
+            tag.write_to_path(&path).unwrap();
+        }
+        let tagger = Tagger::new();
+
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Preserve,
+            subtitle: crate::job::SubtitlePolicy::Clear,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).is_none(),
+            "the freeform subtitle atom is cleared"
+        );
+
+        // A later title-write + subtitle-preserve must NOT recover the cleared
+        // subtitle from the decorated-album suffix.
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Write,
+            subtitle: crate::job::SubtitlePolicy::Preserve,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_ne!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("A Field Guide"),
+            "the cleared subtitle is not recovered from a decorated-album suffix"
+        );
     }
 
     #[test]
@@ -4539,9 +5197,11 @@ mod tests {
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
         // Title written from metadata; the preserved subtitle was none, so
-        // `©nam` is the bare title and `©alb` the base title only.
+        // `©nam` is the bare title, `©alb` the base title only, and no
+        // separate subtitle atom is written.
         assert_eq!(tag.title().unwrap(), "New Title");
         assert_eq!(tag.album().unwrap(), "New Title");
+        assert!(Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).is_none());
     }
 
     #[test]
@@ -4581,6 +5241,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Clear,
             year: crate::job::FieldPolicy::Clear,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -4612,6 +5274,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         let empty_authors = BookMetadata::new("ID1234567890", "T", "");
         let err =
@@ -4644,6 +5308,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         let err = tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap_err();
         assert!(matches!(err, TaggingError::PreserveUnresolvable { field: "title", .. }));
@@ -4709,7 +5375,11 @@ mod tests {
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
-        assert_eq!(tag.title(), Some("New Title - A Field Guide"));
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("A Field Guide")
+        );
         assert_eq!(tag.album(), Some("New Title"));
     }
 
@@ -4739,7 +5409,12 @@ mod tests {
             tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
             let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
-            assert_eq!(tag.title(), Some("New Title - A Field Guide"), "©nam for album {album:?}");
+            assert_eq!(tag.title(), Some("New Title"), "©nam for album {album:?}");
+            assert_eq!(
+                Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+                Some("A Field Guide"),
+                "album {album:?}"
+            );
             assert_eq!(tag.album(), Some("New Title"), "©alb for album {album:?}");
         }
     }
@@ -4765,7 +5440,11 @@ mod tests {
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
-        assert_eq!(tag.title(), Some("New Title - A Field Guide"));
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("A Field Guide")
+        );
         assert_eq!(tag.album(), Some("New Title"));
     }
 
@@ -4877,7 +5556,11 @@ mod tests {
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
-        assert_eq!(tag.title(), Some("New Title - A Field Guide"));
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("A Field Guide")
+        );
         assert_eq!(tag.album(), Some("New Title"));
     }
 
@@ -4903,7 +5586,11 @@ mod tests {
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
-        assert_eq!(tag.title(), Some("New Title - A Field Guide"));
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("A Field Guide")
+        );
         assert_eq!(tag.album(), Some("New Title"));
     }
 
@@ -5014,7 +5701,11 @@ mod tests {
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
-        assert_eq!(tag.title(), Some("New Title - A Field Guide"));
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("A Field Guide")
+        );
         assert_eq!(tag.album(), Some("New Title"));
     }
 
@@ -5046,7 +5737,11 @@ mod tests {
             tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
             let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
-            assert_eq!(tag.title(), Some("New Title - A Field Guide"));
+            assert_eq!(tag.title(), Some("New Title"));
+            assert_eq!(
+                Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+                Some("A Field Guide")
+            );
             assert_eq!(tag.album(), Some("New Title"));
         }
     }
@@ -5130,6 +5825,8 @@ mod tests {
                 genres: crate::job::FieldPolicy::Preserve,
                 year: crate::job::FieldPolicy::Preserve,
                 publisher: crate::job::FieldPolicy::Preserve,
+                language: crate::job::FieldPolicy::Preserve,
+                isbn: crate::job::FieldPolicy::Preserve,
             }
         };
         assert!(
@@ -5156,6 +5853,209 @@ mod tests {
         };
         let err = tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap_err();
         assert!(matches!(err, TaggingError::WriteWithoutValue { field: "publisher" }));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "a failed write must not mutate");
+    }
+
+    #[test]
+    fn policy_language_and_isbn_write_clear_preserve_round_trip() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let tagger = Tagger::new();
+
+        let mut meta_with_lang = meta();
+        meta_with_lang.language = Some("english".to_string());
+        meta_with_lang.isbn = Some("9781603935470".to_string());
+
+        // `write` creates the freeform atoms from the effective metadata.
+        let write_policies = crate::job::WritePolicies {
+            language: crate::job::FieldPolicy::Write,
+            isbn: crate::job::FieldPolicy::Write,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta_with_lang, &write_policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_LANGUAGE).as_deref(),
+            Some("english")
+        );
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_ISBN).as_deref(),
+            Some("9781603935470")
+        );
+
+        // `clear` removes them even though a previous write installed them.
+        let clear_policies = crate::job::WritePolicies {
+            language: crate::job::FieldPolicy::Clear,
+            isbn: crate::job::FieldPolicy::Clear,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta_with_lang, &clear_policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert!(Tagger::read_freeform(&tag, Tagger::FREEFORM_LANGUAGE).is_none());
+        assert!(Tagger::read_freeform(&tag, Tagger::FREEFORM_ISBN).is_none());
+
+        // `preserve` leaves a previously installed value untouched.
+        tagger.write_metadata_with_policies(&path, &meta_with_lang, &write_policies).unwrap();
+        let preserve_policies = crate::job::WritePolicies {
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta_with_lang, &preserve_policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_LANGUAGE).as_deref(),
+            Some("english")
+        );
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_ISBN).as_deref(),
+            Some("9781603935470")
+        );
+    }
+
+    #[test]
+    fn policy_language_and_isbn_write_without_value_fails() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let tagger = Tagger::new();
+        let before = std::fs::read(&path).unwrap();
+        // `meta()` carries no language or ISBN, so both writes are diagnosed
+        // failures before any atom is mutated.
+        let policies = crate::job::WritePolicies {
+            language: crate::job::FieldPolicy::Write,
+            ..all_write_policies()
+        };
+        let err = tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap_err();
+        assert!(matches!(err, TaggingError::WriteWithoutValue { field: "language" }));
+
+        let policies = crate::job::WritePolicies {
+            isbn: crate::job::FieldPolicy::Write,
+            ..all_write_policies()
+        };
+        let err = tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap_err();
+        assert!(matches!(err, TaggingError::WriteWithoutValue { field: "isbn" }));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "a failed write must not mutate");
+    }
+
+    #[test]
+    fn policy_asin_written_on_any_metadata_write_and_removed_when_absent() {
+        // The ASIN atom is engine-owned: no job policy selects it. A write
+        // that carries an ASIN writes it; a write without one removes it.
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let tagger = Tagger::new();
+
+        let mut meta_with_asin = meta();
+        meta_with_asin.asin = Some("B08XYZ1234".to_string());
+        tagger.write_metadata_with_policies(&path, &meta_with_asin, &all_write_policies()).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_ASIN).as_deref(),
+            Some("B08XYZ1234")
+        );
+
+        // A later write without an ASIN removes the atom (no stale value).
+        tagger.write_metadata_with_policies(&path, &meta(), &all_write_policies()).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert!(Tagger::read_freeform(&tag, Tagger::FREEFORM_ASIN).is_none());
+    }
+
+    #[test]
+    fn missing_asin_writes_no_atom_and_does_not_fail() {
+        // A metadata write with no ASIN writes no `asin` atom and fails
+        // nothing: the atom is simply absent.
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let tagger = Tagger::new();
+        tagger.write_metadata(&path, &meta()).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert!(Tagger::read_freeform(&tag, Tagger::FREEFORM_ASIN).is_none());
+    }
+
+    #[test]
+    fn policy_series_canonical_atoms_carry_the_first_entry() {
+        // The freeform `series`/`series-part` atoms carry the first entry's
+        // name and position; the full list lives on the model, never in a
+        // grouping atom. Only the series policy writes, so the metadata needs
+        // no other field.
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let tagger = Tagger::new();
+
+        let multi = BookMetadata::new("ID1234567890", "New Title", "d")
+            .with_series("First Series", Some("1".to_string()))
+            .with_series("Second Series", Some("2".to_string()));
+        let policies = crate::job::WritePolicies {
+            series: crate::job::FieldPolicy::Write,
+            ..crate::job::WritePolicies {
+                title: crate::job::TitlePolicy::Preserve,
+                subtitle: crate::job::SubtitlePolicy::Preserve,
+                authors: crate::job::FieldPolicy::Preserve,
+                narrators: crate::job::FieldPolicy::Preserve,
+                series: crate::job::FieldPolicy::Preserve,
+                description: crate::job::FieldPolicy::Preserve,
+                genres: crate::job::FieldPolicy::Preserve,
+                year: crate::job::FieldPolicy::Preserve,
+                publisher: crate::job::FieldPolicy::Preserve,
+                language: crate::job::FieldPolicy::Preserve,
+                isbn: crate::job::FieldPolicy::Preserve,
+            }
+        };
+        tagger.write_metadata_with_policies(&path, &multi, &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SERIES).as_deref(),
+            Some("First Series")
+        );
+        assert_eq!(Tagger::read_freeform(&tag, Tagger::FREEFORM_SERIES_PART).as_deref(), Some("1"));
+        // The grouping entry is the first entry's bare form; the second
+        // entry never appears in any atom.
+        assert_eq!(tag.grouping().unwrap(), "First Series #1");
+    }
+
+    #[test]
+    fn policy_clear_series_removes_the_canonical_atoms() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let tagger = Tagger::new();
+        tagger.write_metadata_with_policies(&path, &meta(), &all_write_policies()).unwrap();
+
+        let mut policies = all_write_policies();
+        policies.series = crate::job::FieldPolicy::Clear;
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert!(Tagger::read_freeform(&tag, Tagger::FREEFORM_SERIES).is_none());
+        assert!(Tagger::read_freeform(&tag, Tagger::FREEFORM_SERIES_PART).is_none());
+    }
+
+    #[test]
+    fn policy_series_write_without_value_fails() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        let tagger = Tagger::new();
+        let before = std::fs::read(&path).unwrap();
+        let policies = crate::job::WritePolicies {
+            series: crate::job::FieldPolicy::Write,
+            ..crate::job::WritePolicies {
+                title: crate::job::TitlePolicy::Preserve,
+                subtitle: crate::job::SubtitlePolicy::Preserve,
+                authors: crate::job::FieldPolicy::Preserve,
+                narrators: crate::job::FieldPolicy::Preserve,
+                series: crate::job::FieldPolicy::Preserve,
+                description: crate::job::FieldPolicy::Preserve,
+                genres: crate::job::FieldPolicy::Preserve,
+                year: crate::job::FieldPolicy::Preserve,
+                publisher: crate::job::FieldPolicy::Preserve,
+                language: crate::job::FieldPolicy::Preserve,
+                isbn: crate::job::FieldPolicy::Preserve,
+            }
+        };
+        // A blank-name entry is treated as absent, so the series write has no
+        // value and fails before any atom is mutated.
+        let no_series = BookMetadata::new("ID1234567890", "New Title", "d")
+            .with_series("  ", Some("1".to_string()));
+        let err = tagger.write_metadata_with_policies(&path, &no_series, &policies).unwrap_err();
+        assert!(matches!(err, TaggingError::WriteWithoutValue { field: "series" }));
         assert_eq!(std::fs::read(&path).unwrap(), before, "a failed write must not mutate");
     }
 
@@ -5205,6 +6105,11 @@ mod tests {
         // A freeform processing stamp: engine-written, never touched by clear.
         let ident = mp4ameta::FreeformIdent::new_static("org.m4b-merge", "M4B_MERGE_PROCESSOR");
         tag.set_data(ident, mp4ameta::Data::Utf8("Bragi".to_string()));
+        // The engine-owned ASIN atom: written on any metadata write when the
+        // metadata carries one, immune to the extra-atom clear.
+        let asin_ident =
+            mp4ameta::DataIdent::freeform(Tagger::FREEFORM_MEAN, Tagger::FREEFORM_ASIN);
+        tag.set_data(asin_ident, mp4ameta::Data::Utf8("B08XYZ1234".to_string()));
         tag.write_to_path(&path).unwrap();
 
         let tagger = Tagger::new();
@@ -5218,12 +6123,18 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
+        // The metadata carries an ASIN, so the engine-owned atom is written
+        // on this metadata write and must survive the extra-atom clear.
+        let mut meta_with_asin = meta();
+        meta_with_asin.asin = Some("B08XYZ1234".to_string());
         tagger
             .write_metadata_with_policies_file_ext(
                 &mut std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap(),
                 &path,
-                &meta(),
+                &meta_with_asin,
                 &all_preserve,
                 crate::job::ExtraAtomsPolicy::Clear,
             )
@@ -5262,6 +6173,13 @@ mod tests {
         assert!(tag.data_of(&mp4ameta::ident::PURCHASE_DATE).next().is_none());
         // The freeform processing stamp is untouched.
         assert_eq!(tag.strings_of(&ident).next().map(|s| s.to_string()), Some("Bragi".to_string()));
+        // The engine-owned ASIN atom survives the clear: it is written on any
+        // metadata write when the metadata carries one, and the clear never
+        // removes it.
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_ASIN).as_deref(),
+            Some("B08XYZ1234")
+        );
     }
 
     #[test]
@@ -5276,6 +6194,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         assert!(Tagger::all_preserve_public_ext(
             &all_preserve,
@@ -5369,6 +6289,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &all_preserve).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), before, "preserve must be byte-identical");
@@ -5506,6 +6428,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -5537,6 +6461,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
@@ -5548,8 +6474,8 @@ mod tests {
     fn policy_clear_series_keeps_an_unmarked_grouping_equal_to_the_series() {
         // Incoming metadata never proves ownership: only the marker (or the
         // legacy prefix) identifies an engine-written entry.
-        let mut metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
-        metadata.series_name = Some("Warlock".to_string());
+        let metadata =
+            BookMetadata::new("B08XYZ1234", "Test Book", "Desc").with_series("Warlock", None);
 
         let mut tag = mp4ameta::Tag::default();
         tag.set_grouping("Warlock");
@@ -5561,9 +6487,8 @@ mod tests {
     #[test]
     fn policy_clear_series_does_not_strip_a_marker_from_a_longer_segment() {
         // The marker is `Warlock #2`; the custom segment merely ends with it.
-        let mut metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
-        metadata.series_name = Some("Warlock".to_string());
-        metadata.series_position = Some("2".to_string());
+        let metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc")
+            .with_series("Warlock", Some("2".to_string()));
 
         let mut tag = mp4ameta::Tag::default();
         tag.set_grouping("Not Warlock #2");
@@ -5575,12 +6500,10 @@ mod tests {
 
     #[test]
     fn policy_series_marker_matches_a_name_containing_the_grouping_separator() {
-        let mut first = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
-        first.series_name = Some("North | South".to_string());
-        first.series_position = Some("2".to_string());
-        let mut second = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
-        second.series_name = Some("Warlock".to_string());
-        second.series_position = Some("3".to_string());
+        let first = BookMetadata::new("B08XYZ1234", "Test Book", "Desc")
+            .with_series("North | South", Some("2".to_string()));
+        let second = BookMetadata::new("B08XYZ1234", "Test Book", "Desc")
+            .with_series("Warlock", Some("3".to_string()));
 
         let tagger = Tagger::new();
         let mut tag = mp4ameta::Tag::default();
@@ -5594,12 +6517,10 @@ mod tests {
 
     #[test]
     fn policy_series_trims_position_whitespace_and_retags_cleanly() {
-        let mut first = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
-        first.series_name = Some("Warlock".to_string());
-        first.series_position = Some("2 ".to_string());
-        let mut second = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
-        second.series_name = Some("Warlock".to_string());
-        second.series_position = Some("3".to_string());
+        let first = BookMetadata::new("B08XYZ1234", "Test Book", "Desc")
+            .with_series("Warlock", Some("2 ".to_string()));
+        let second = BookMetadata::new("B08XYZ1234", "Test Book", "Desc")
+            .with_series("Warlock", Some("3".to_string()));
 
         let tagger = Tagger::new();
         let mut tag = mp4ameta::Tag::default();
@@ -5616,9 +6537,10 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let path = tagged_m4b(&temp_dir, "Base - Sub", "Base");
         let tagger = Tagger::new();
+        // `with_series` pushes, so the base entry must be cleared first.
         let mut written = meta();
-        written.series_name = Some("Warlock".to_string());
-        written.series_position = None;
+        written.series.clear();
+        written = written.with_series("Warlock", None);
         tagger.write_metadata_with_policies(&path, &written, &all_write_policies()).unwrap();
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
         assert_eq!(tag.grouping().unwrap(), "My Custom Segment | Warlock");
@@ -5649,6 +6571,8 @@ mod tests {
             genres: crate::job::FieldPolicy::Preserve,
             year: crate::job::FieldPolicy::Preserve,
             publisher: crate::job::FieldPolicy::Preserve,
+            language: crate::job::FieldPolicy::Preserve,
+            isbn: crate::job::FieldPolicy::Preserve,
         };
         tagger.write_metadata_with_policies(&path, &meta_no_sub, &policies).unwrap();
 
@@ -5915,7 +6839,11 @@ mod tests {
         tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
 
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
-        assert_eq!(tag.title(), Some("New Title - A Field Guide"));
+        assert_eq!(tag.title(), Some("New Title"));
+        assert_eq!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("A Field Guide")
+        );
         assert_eq!(tag.album(), Some("New Title"));
     }
 
