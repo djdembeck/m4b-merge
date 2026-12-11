@@ -90,13 +90,33 @@ const MAX_CUSTOM_STAMP_NAMESPACE_OR_NAME_BYTES: usize = 128;
 const MAX_CUSTOM_STAMP_VALUE_BYTES: usize = 4096;
 pub(crate) const ENGINE_STAMP_PROCESSOR: &str = "m4b-merge";
 
-/// The engine's portable freeform atom names. ffprobe exports custom MOV
-/// metadata by freeform `name` rather than `(mean, name)`, so a custom stamp
-/// may not reuse one of these names under any namespace without shadowing the
-/// engine atom a reader sees. Kept in sync with the freeform names the tagger
-/// writes (see `Tagger::FREEFORM_*`).
-const RESERVED_FREEFORM_NAMES: &[&str] =
-    &["subtitle", "series", "series-part", "asin", "language", "isbn"];
+/// The reader-visible metadata keys a custom stamp may not reuse under any
+/// namespace. ffprobe exports custom MOV metadata by freeform `name` rather
+/// than `(mean, name)`, so a stamp whose name collides with one of these can
+/// shadow the engine metadata a reader sees, or make a cleared field
+/// reappear. The list covers:
+/// - the engine's portable freeform atom names (see `Tagger::FREEFORM_*`);
+/// - the `date` key ffprobe derives from the `©day` release-year atom, so a
+///   `date` stamp cannot shadow the year a reader reads;
+/// - the engine and BragiBooks processing-provenance names, so a stamp cannot
+///   impersonate engine-emitted processor, version, or audio-action provenance
+///   in the flattened view.
+///
+/// Matching is case-insensitive, as the readers are.
+const RESERVED_FREEFORM_NAMES: &[&str] = &[
+    "subtitle",
+    "series",
+    "series-part",
+    "asin",
+    "language",
+    "isbn",
+    "date",
+    "BRAGIBOOKS_PROCESSOR",
+    "BRAGIBOOKS_AUDIO_ACTION",
+    "M4B_MERGE_PROCESSOR",
+    "M4B_MERGE_VERSION",
+    "M4B_MERGE_AUDIO_ACTION",
+];
 
 /// Additional stamp requests read from a machine job file.
 ///
@@ -1183,14 +1203,15 @@ fn validate_custom_stamps(stamps: &[CustomStamp]) -> Result<()> {
         }
         // ffprobe exports custom MOV metadata by freeform `name`, not by
         // `(mean, name)`, so a custom stamp whose name collides with one of
-        // the engine's portable freeform atoms can shadow that atom in the
-        // metadata a reader sees (or make a cleared field reappear) even
-        // under a different namespace. Reserve the portable names regardless
-        // of namespace, matching the readers case-insensitively.
+        // the reader-visible keys can shadow that metadata in the view a
+        // reader sees (or make a cleared field reappear, or impersonate
+        // engine provenance) even under a different namespace. Reserve those
+        // names regardless of namespace, matching the readers case-
+        // insensitively.
         if RESERVED_FREEFORM_NAMES.iter().any(|reserved| stamp.name.eq_ignore_ascii_case(reserved))
         {
             return Err(JobError::Invalid(format!(
-                "custom_stamps[{index}].name is reserved for an engine metadata atom"
+                "custom_stamps[{index}].name is reserved for reader-visible engine metadata"
             )));
         }
         if stamp.value.len() > MAX_CUSTOM_STAMP_VALUE_BYTES {
@@ -2600,6 +2621,35 @@ mod tests {
         assert!(error.contains("duplicates"), "{error}");
         assert!(!error.contains("secret-one"), "{error}");
         assert!(!error.contains("secret-two"), "{error}");
+    }
+
+    #[test]
+    fn custom_stamp_rejects_reserved_reader_visible_names() {
+        let make_stamp = |namespace: &str, name: &str| CustomStamp {
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+            value: "value".to_owned(),
+        };
+
+        // Every reader-visible key is rejected under any namespace, including
+        // a caller-owned one, because ffprobe flattens the namespace away.
+        for reserved in RESERVED_FREEFORM_NAMES {
+            for namespace in ["example.com", "org.caller", "com.apple.iTunes"] {
+                let error = validate_custom_stamps(&[make_stamp(namespace, reserved)]).unwrap_err();
+                assert!(
+                    error.to_string().contains("reserved"),
+                    "{reserved} under {namespace} must be reserved"
+                );
+            }
+            // Case-insensitive, as the readers are.
+            assert!(
+                validate_custom_stamps(&[make_stamp("example.com", &reserved.to_uppercase())])
+                    .is_err()
+            );
+        }
+
+        // A non-reserved name is still accepted.
+        assert!(validate_custom_stamps(&[make_stamp("example.com", "my-atom")]).is_ok());
     }
 
     #[test]

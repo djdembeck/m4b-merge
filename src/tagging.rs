@@ -728,20 +728,30 @@ impl Tagger {
                 tag.set_grouping(segments.join(" | "));
             }
             Self::set_series_grouping_marker(tag, series_info.as_deref());
-        } else if let Some(marker) = Self::series_grouping_marker(tag) {
+        } else {
             // A full retag whose metadata carries neither narrators nor a
             // series still removes the canonical freeform series atoms below,
-            // so the old generated `©grp` entry and its marker must be cleared
-            // too: otherwise a reader using grouping keeps seeing the prior
-            // book's series while a reader using the new atoms sees none. Drop
-            // only the marker-recorded generated entry and the marker; unrelated
-            // grouping text and legacy narrator text are left untouched.
+            // so the old generated `©grp` series entry must be cleared too:
+            // otherwise a reader using grouping keeps seeing the prior book's
+            // series while a reader using the new atoms sees none. Drop the
+            // marker-recorded generated entry, any recognized legacy `Series:`
+            // segment, and the marker; unrelated grouping text and legacy
+            // narrator text are left untouched.
             let grouping = tag.grouping().unwrap_or_default();
-            let kept = Self::grouping_without_marker_entry(grouping, Some(marker.as_str()));
-            if kept.trim().is_empty() {
+            let marker = Self::series_grouping_marker(tag);
+            let without_marker = Self::grouping_without_marker_entry(grouping, marker.as_deref());
+            // Rebuild without the legacy `Series:` segments, keeping
+            // narrators and unrelated text.
+            let kept: Vec<String> = without_marker
+                .split(" | ")
+                .map(str::trim)
+                .filter(|segment| !(segment.is_empty() || segment.starts_with("Series:")))
+                .map(str::to_string)
+                .collect();
+            if kept.is_empty() {
                 tag.remove_groupings();
             } else {
-                tag.set_grouping(kept);
+                tag.set_grouping(kept.join(" | "));
             }
             Self::set_series_grouping_marker(tag, None);
         }
@@ -791,6 +801,25 @@ impl Tagger {
     fn read_freeform(tag: &mp4ameta::Tag, name: &'static str) -> Option<String> {
         let ident = mp4ameta::DataIdent::freeform(Self::FREEFORM_MEAN, name);
         tag.strings_of(&ident).next().map(str::to_string).filter(|value| !value.trim().is_empty())
+    }
+
+    /// Whether `©nam` still carries the legacy `album - subtitle` suffix.
+    ///
+    /// A mixed-format tag can carry both the freeform `subtitle` atom and the
+    /// legacy combined title. Clearing only the atom would leave the recoverable
+    /// suffix in `©nam`, so such a tag must take the resolve-and-rewrite path
+    /// rather than the subtitle-only fast path. The suffix is recognized exactly
+    /// as the resolver recognizes it: `©nam` starting with `©alb` plus the
+    /// documented ` - ` separator, with a non-blank remainder.
+    fn title_carries_legacy_subtitle_suffix(tag: &mp4ameta::Tag) -> bool {
+        let Some(album) = tag.album().map(str::trim).filter(|a| !a.is_empty()) else {
+            return false;
+        };
+        let Some(title) = tag.title().map(str::trim).filter(|t| !t.is_empty()) else {
+            return false;
+        };
+        let sep = format!("{album} - ");
+        title.strip_prefix(&sep).is_some_and(|rest| !rest.trim().is_empty())
     }
 
     /// Write the canonical `series`/`series-part` freeform atoms from the
@@ -1068,15 +1097,18 @@ impl Tagger {
             debug!("Title and subtitle preserved; leaving ©nam/©alb untouched");
         } else if matches!(policies.title, crate::job::TitlePolicy::Preserve)
             && Self::read_freeform(&tag, Self::FREEFORM_SUBTITLE).is_some()
+            && !Self::title_carries_legacy_subtitle_suffix(&tag)
         {
             // The input already carries the subtitle in its own freeform
-            // atom, so the title component lives independently in `©nam`/
-            // `©alb` and is not derived from the subtitle. A subtitle-only
-            // write or clear replaces just that atom; the preserved title
-            // atoms are left byte-for-byte untouched. The legacy combined
-            // `©nam = title - subtitle` form (no separate atom) still takes
-            // the resolve path below, which is the only representation that
-            // embeds the subtitle in the title.
+            // atom and the title is a standalone base title, so the title
+            // component lives independently in `©nam`/`©alb` and is not
+            // derived from the subtitle. A subtitle-only write or clear
+            // replaces just that atom; the preserved title atoms are left
+            // byte-for-byte untouched. A mixed-format tag whose `©nam` still
+            // carries the legacy `album - subtitle` suffix (alongside the
+            // freeform atom) does NOT take this path: clearing the atom alone
+            // would leave the recoverable suffix in `©nam`, so it routes
+            // through the resolve-and-rewrite path below instead.
             let subtitle = match policies.subtitle {
                 crate::job::SubtitlePolicy::Write => policies.effective_subtitle(metadata),
                 crate::job::SubtitlePolicy::Clear => None,
@@ -4871,6 +4903,60 @@ mod tests {
         assert!(
             Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).is_none(),
             "cleared subtitle leaves no stale freeform atom"
+        );
+    }
+
+    #[test]
+    fn policy_clear_subtitle_on_mixed_format_removes_legacy_suffix() {
+        // A mixed-format tag carries BOTH the freeform `subtitle` atom and the
+        // legacy `©nam = album - subtitle` suffix. Clearing the subtitle must
+        // not leave the recoverable suffix in `©nam`: a later title-write plus
+        // subtitle-preserve would otherwise recover the old subtitle from the
+        // suffix, undoing the clear. Such a tag routes through the
+        // resolve-and-rewrite path, which rewrites `©nam` to the base title.
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        {
+            let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+            tag.set_title("Book - Old Sub");
+            tag.set_album("Book");
+            Tagger::write_freeform(&mut tag, Tagger::FREEFORM_SUBTITLE, Some("Old Sub"));
+            tag.write_to_path(&path).unwrap();
+        }
+        let tagger = Tagger::new();
+
+        // title: preserve, subtitle: clear on the mixed-format tag.
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Preserve,
+            subtitle: crate::job::SubtitlePolicy::Clear,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).is_none(),
+            "the freeform subtitle atom is cleared"
+        );
+        // The legacy suffix must be gone: `©nam` no longer carries
+        // "Book - Old Sub", so a later preserve cannot recover it.
+        let title = tag.title().unwrap_or_default();
+        assert!(
+            !title.starts_with("Book - "),
+            "the legacy subtitle suffix is removed from ©nam, got {title:?}"
+        );
+
+        // A later title-write + subtitle-preserve must NOT recover "Old Sub".
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Write,
+            subtitle: crate::job::SubtitlePolicy::Preserve,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_ne!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("Old Sub"),
+            "the cleared subtitle is not recovered from a legacy suffix"
         );
     }
 
