@@ -736,24 +736,33 @@ impl Tagger {
             // series while a reader using the new atoms sees none. Drop the
             // marker-recorded generated entry, any recognized legacy `Series:`
             // segment, and the marker; unrelated grouping text and legacy
-            // narrator text are left untouched.
+            // narrator text are left untouched. Only rewrite the grouping atom
+            // when something was actually removed, and keep the original text
+            // of retained segments (trimming only classifies a legacy entry).
             let grouping = tag.grouping().unwrap_or_default();
             let marker = Self::series_grouping_marker(tag);
             let without_marker = Self::grouping_without_marker_entry(grouping, marker.as_deref());
-            // Rebuild without the legacy `Series:` segments, keeping
-            // narrators and unrelated text.
-            let kept: Vec<String> = without_marker
-                .split(" | ")
-                .map(str::trim)
-                .filter(|segment| !(segment.is_empty() || segment.starts_with("Series:")))
-                .map(str::to_string)
-                .collect();
-            if kept.is_empty() {
-                tag.remove_groupings();
-            } else {
-                tag.set_grouping(kept.join(" | "));
+            let marker_removed = without_marker != grouping;
+            // Classify each original segment: a trimmed `Series:` prefix marks
+            // a legacy series entry to drop; everything else is kept verbatim.
+            let mut kept: Vec<String> = Vec::new();
+            let mut dropped_legacy = false;
+            for segment in grouping.split(" | ") {
+                let trimmed = segment.trim();
+                if trimmed.starts_with("Series:") {
+                    dropped_legacy = true;
+                } else if !trimmed.is_empty() {
+                    kept.push(segment.to_string());
+                }
             }
-            Self::set_series_grouping_marker(tag, None);
+            if marker_removed || dropped_legacy {
+                if kept.is_empty() {
+                    tag.remove_groupings();
+                } else {
+                    tag.set_grouping(kept.join(" | "));
+                }
+                Self::set_series_grouping_marker(tag, None);
+            }
         }
         Self::write_canonical_series(tag, metadata);
 
@@ -803,23 +812,38 @@ impl Tagger {
         tag.strings_of(&ident).next().map(str::to_string).filter(|value| !value.trim().is_empty())
     }
 
-    /// Whether `©nam` still carries the legacy `album - subtitle` suffix.
+    /// Whether the resolve path could recover a non-blank subtitle from
+    /// `©nam`/`©alb` for this tag.
     ///
     /// A mixed-format tag can carry both the freeform `subtitle` atom and the
     /// legacy combined title. Clearing only the atom would leave the recoverable
     /// suffix in `©nam`, so such a tag must take the resolve-and-rewrite path
-    /// rather than the subtitle-only fast path. The suffix is recognized exactly
-    /// as the resolver recognizes it: `©nam` starting with `©alb` plus the
-    /// documented ` - ` separator, with a non-blank remainder.
+    /// rather than the subtitle-only fast path. This guard must agree with the
+    /// resolver's subtitle recovery: it compares the raw (untrimmed) `©nam` and
+    /// `©alb`, short-circuits exact equality and the direct `album - subtitle`
+    /// prefix in the resolver's order, then checks the decorated-album
+    /// candidates. When this returns true, the clear path removes exactly the
+    /// suffix the recovery path would otherwise restore.
     fn title_carries_legacy_subtitle_suffix(tag: &mp4ameta::Tag) -> bool {
-        let Some(album) = tag.album().map(str::trim).filter(|a| !a.is_empty()) else {
+        let Some(album) = tag.album().filter(|a| !a.is_empty()) else {
             return false;
         };
-        let Some(title) = tag.title().map(str::trim).filter(|t| !t.is_empty()) else {
+        let Some(title) = tag.title().filter(|t| !t.is_empty()) else {
             return false;
         };
+        // The established "no subtitle" representation: `©nam` equals `©alb`.
+        if title == album {
+            return false;
+        }
+        // Direct combined form: `©nam` starts with `©alb` plus the separator.
         let sep = format!("{album} - ");
-        title.strip_prefix(&sep).is_some_and(|rest| !rest.trim().is_empty())
+        if let Some(stripped) = title.strip_prefix(&sep) {
+            return !stripped.trim().is_empty();
+        }
+        // Decorated album: the resolver recovers the subtitle from a stripped
+        // base candidate. Share that matcher so the guard removes exactly the
+        // suffixes the recovery path can restore.
+        matches!(match_decorated_album_candidates(album, title), Some(Some(_)))
     }
 
     /// Write the canonical `series`/`series-part` freeform atoms from the
@@ -4059,6 +4083,25 @@ mod tests {
     }
 
     #[test]
+    fn test_apply_metadata_preserves_grouping_text_when_no_series_to_clear() {
+        // A full retag whose metadata carries neither narrators nor a series
+        // must not rewrite unrelated grouping text when there is no marker and
+        // no legacy series entry to remove. The grouping atom is left verbatim.
+        let metadata = BookMetadata::new("B08XYZ1234", "Test Book", "Desc");
+
+        let mut tag = mp4ameta::Tag::default();
+        tag.set_grouping("  Reading List  ");
+
+        Tagger::apply_metadata(&mut tag, &metadata);
+
+        assert_eq!(
+            tag.grouping(),
+            Some("  Reading List  "),
+            "unrelated grouping text is preserved verbatim"
+        );
+    }
+
+    #[test]
     fn test_apply_metadata_clears_grouping_holding_only_legacy_narrator() {
         let metadata =
             BookMetadata::new("B08XYZ1234", "Test Book", "Desc").add_narrator("New Narrator");
@@ -4957,6 +5000,55 @@ mod tests {
             Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
             Some("Old Sub"),
             "the cleared subtitle is not recovered from a legacy suffix"
+        );
+    }
+
+    #[test]
+    fn policy_clear_subtitle_on_decorated_album_removes_recoverable_suffix() {
+        // A decorated album masks the base title, and the resolver recovers the
+        // subtitle from a stripped base candidate. A mixed-format tag with a
+        // decorated album must also route through the resolve-and-rewrite path
+        // on a subtitle clear, so the recoverable suffix is removed and a later
+        // title write cannot restore it.
+        let temp_dir = TempDir::new().unwrap();
+        let path = create_minimal_m4b(&temp_dir);
+        {
+            // `©alb` is decorated (trailing parenthetical); `©nam` is the
+            // undecorated base plus the subtitle, the form the resolver
+            // recovers through match_decorated_album_candidates.
+            let mut tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+            tag.set_title("Exoplanet - A Field Guide");
+            tag.set_album("Exoplanet (Unabridged)");
+            Tagger::write_freeform(&mut tag, Tagger::FREEFORM_SUBTITLE, Some("A Field Guide"));
+            tag.write_to_path(&path).unwrap();
+        }
+        let tagger = Tagger::new();
+
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Preserve,
+            subtitle: crate::job::SubtitlePolicy::Clear,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).is_none(),
+            "the freeform subtitle atom is cleared"
+        );
+
+        // A later title-write + subtitle-preserve must NOT recover the cleared
+        // subtitle from the decorated-album suffix.
+        let policies = crate::job::WritePolicies {
+            title: crate::job::TitlePolicy::Write,
+            subtitle: crate::job::SubtitlePolicy::Preserve,
+            ..all_write_policies()
+        };
+        tagger.write_metadata_with_policies(&path, &meta(), &policies).unwrap();
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_ne!(
+            Tagger::read_freeform(&tag, Tagger::FREEFORM_SUBTITLE).as_deref(),
+            Some("A Field Guide"),
+            "the cleared subtitle is not recovered from a decorated-album suffix"
         );
     }
 
