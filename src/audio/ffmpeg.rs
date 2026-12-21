@@ -308,6 +308,23 @@ impl DurationScope {
             state.entries.insert(key, value);
         }
     }
+
+    /// Verify that a later open of an input still describes the revision a
+    /// sealed scope measured; unsealed scopes accept any revision.
+    fn verify_sealed(
+        &self,
+        key: &Path,
+        fingerprint: FileFingerprint,
+    ) -> std::result::Result<(), MeasureError> {
+        let (cached, sealed) = self.lookup(key);
+        if !sealed {
+            return Ok(());
+        }
+        match cached {
+            Some(cached) if cached.fingerprint == fingerprint => Ok(()),
+            _ => Err(MeasureError::InputChanged(key.to_path_buf())),
+        }
+    }
 }
 
 /// Concat-list content plus the open input handles and private links it references.
@@ -316,6 +333,15 @@ pub(crate) struct PinnedConcatFileList {
     pub(crate) content: String,
     pub(crate) files: Vec<std::fs::File>,
     pub(crate) staged_dirs: Vec<tempfile::TempDir>,
+}
+
+/// One input opened and validated against the merge's duration scope, plus the
+/// path FFmpeg should read it through.
+#[derive(Debug)]
+pub(crate) struct PinnedSingleInput {
+    pub(crate) listed_path: PathBuf,
+    pub(crate) file: std::fs::File,
+    pub(crate) _staged_dir: Option<tempfile::TempDir>,
 }
 
 /// Kill the probe process tree created with `process_group(0)` and reap it.
@@ -411,6 +437,29 @@ fn open_pinned_input(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+#[cfg(unix)]
+fn open_staged_input(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(FFmpegError::IoError)?;
+    let metadata = file.metadata().map_err(FFmpegError::IoError)?;
+    if !metadata.file_type().is_file() {
+        return Err(FFmpegError::ExecutionFailed(format!(
+            "staged concat input is not a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_staged_input(path: &Path) -> Result<std::fs::File> {
+    open_pinned_input(path)
+}
+
 fn stage_private_input(
     path: &Path,
     source: &mut std::fs::File,
@@ -423,9 +472,22 @@ fn stage_private_input(
         .map_err(FFmpegError::IoError)?;
     let dest = dir.path().join("input");
 
-    let linked = std::fs::hard_link(path, &dest).is_ok();
-    if linked {
-        let staged = open_pinned_input(&dest)?;
+    // A pathname swapped for a symlink is hard-linked as that symlink; never
+    // accept it as staged input. Fall back to a copy from the opened source.
+    let staged_link = if std::fs::hard_link(path, &dest).is_ok() {
+        let is_symlink =
+            std::fs::symlink_metadata(&dest).map(|m| m.file_type().is_symlink()).unwrap_or(true);
+        if is_symlink {
+            let _ = std::fs::remove_file(&dest);
+            None
+        } else {
+            Some(open_staged_input(&dest)?)
+        }
+    } else {
+        None
+    };
+
+    if let Some(staged) = staged_link {
         let metadata = staged.metadata().map_err(FFmpegError::IoError)?;
         if FileFingerprint::from_metadata(&metadata) != expected {
             return Err(FFmpegError::ExecutionFailed(format!(
@@ -434,8 +496,8 @@ fn stage_private_input(
             )));
         }
     } else {
-        // Cross-device or unsupported hard links: copy from the already-opened
-        // source handle so the staged revision matches the measured handle.
+        // Cross-device, unsupported, or symlinked hard links: copy from the
+        // already-opened source handle so the staged revision matches it.
         source.seek(SeekFrom::Start(0)).map_err(FFmpegError::IoError)?;
         let mut out = std::fs::OpenOptions::new()
             .write(true)
@@ -443,7 +505,7 @@ fn stage_private_input(
             .open(&dest)
             .map_err(FFmpegError::IoError)?;
         std::io::copy(source, &mut out).map_err(FFmpegError::IoError)?;
-        let staged = open_pinned_input(&dest)?;
+        let staged = open_staged_input(&dest)?;
         let metadata = staged.metadata().map_err(FFmpegError::IoError)?;
         if metadata.len() != expected.len {
             return Err(FFmpegError::ExecutionFailed(format!(
@@ -1017,6 +1079,36 @@ impl FFmpeg {
         scope: &DurationScope,
     ) -> Result<Duration> {
         Ok(self.measure_path_duration(path, scope).map_err(FFmpegError::from)?.duration)
+    }
+
+    /// Open one single-file merge input, validate it against a sealed duration
+    /// scope, and return the handle plus the path FFmpeg should read it through.
+    pub(crate) fn pin_single_input(
+        &self,
+        path: &Path,
+        scope: &DurationScope,
+    ) -> Result<PinnedSingleInput> {
+        let source = open_pinned_input(path).map_err(|error| match error {
+            FFmpegError::IoError(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                FFmpegError::FileNotFound(path.to_path_buf())
+            }
+            other => other,
+        })?;
+        let metadata = source.metadata().map_err(FFmpegError::IoError)?;
+        let fingerprint = FileFingerprint::from_metadata(&metadata);
+        scope.verify_sealed(&stable_input_key(path), fingerprint).map_err(FFmpegError::from)?;
+
+        #[cfg(target_os = "linux")]
+        {
+            let listed_path = descriptor_path_for_file(&source);
+            Ok(PinnedSingleInput { listed_path, file: source, _staged_dir: None })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut source = source;
+            let (listed_path, dir) = stage_private_input(path, &mut source, fingerprint)?;
+            Ok(PinnedSingleInput { listed_path, file: source, _staged_dir: Some(dir) })
+        }
     }
 
     fn measure_path_duration(
@@ -2003,6 +2095,28 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
 
         let (private_path, _dir) = stage_private_input(&path, &mut source, expected).unwrap();
+        assert_eq!(std::fs::read(&private_path).unwrap(), b"payload");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stage_private_input_copies_when_source_swapped_for_symlink() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("input.mp3");
+        let other = temp_dir.path().join("other.mp3");
+        std::fs::write(&path, b"payload").unwrap();
+        std::fs::write(&other, b"evil!!!").unwrap();
+        let mut source = std::fs::File::open(&path).unwrap();
+        let expected = FileFingerprint::from_metadata(&source.metadata().unwrap());
+
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+
+        let (private_path, _dir) = stage_private_input(&path, &mut source, expected).unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&private_path).unwrap().file_type().is_symlink(),
+            "staged entry must be a regular copy, not a symlink"
+        );
         assert_eq!(std::fs::read(&private_path).unwrap(), b"payload");
     }
 

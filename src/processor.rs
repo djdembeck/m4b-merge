@@ -2172,7 +2172,7 @@ impl Processor {
         {
             return self
                 .merger
-                .copy_single_file_into(&files[0], staged_file)
+                .copy_single_file_into(&files[0], staged_file, duration_scope)
                 .map(|()| crate::merge::MergeMode::Copy);
         }
         let fd = staged_file.as_raw_fd();
