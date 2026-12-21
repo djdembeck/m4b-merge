@@ -2,11 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tracing::{info, trace};
+use tracing::{info, trace, warn};
 
 /// Upper bound on a packet-timeline probe so a stalled ffprobe cannot hang a merge.
 const PACKET_PROBE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -208,6 +208,59 @@ struct MeasuredDuration {
     concat_override: bool,
 }
 
+/// File identity used to invalidate cached measurements when an input changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileFingerprint {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self { len: metadata.len(), modified: metadata.modified().ok() }
+        }
+    }
+}
+
+/// Cached packet measurement and the input revision it describes.
+#[derive(Debug, Clone, Copy)]
+struct CachedDuration {
+    measured: MeasuredDuration,
+    fingerprint: FileFingerprint,
+}
+
+/// Kill the probe process tree created with `process_group(0)` and reap it.
+fn terminate_probe(child: &mut Child, pid: u32) {
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = i32::try_from(pid) {
+            // SAFETY: `process_group(0)` placed the probe and its descendants
+            // in process group `pid`; a negative pid signals that group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Running packet timeline across every mapped audio stream.
 #[derive(Debug, Default)]
 struct PacketTimeline {
@@ -262,7 +315,7 @@ pub struct FFmpeg {
     ffmpeg_path: PathBuf,
     ffprobe_path: PathBuf,
     version: Option<FFmpegVersion>,
-    duration_cache: Arc<Mutex<HashMap<PathBuf, MeasuredDuration>>>,
+    duration_cache: Arc<Mutex<HashMap<PathBuf, CachedDuration>>>,
 }
 
 pub trait MetadataProvider: std::fmt::Debug + Send + Sync {
@@ -524,14 +577,21 @@ impl FFmpeg {
     /// duration are measured from audio packet timestamps; successful scans are
     /// cached so chapter generation and concat share one measurement per input.
     fn measure_duration(&self, path: &Path) -> Result<MeasuredDuration> {
-        if !path.exists() {
-            return Err(FFmpegError::FileNotFound(path.to_path_buf()));
-        }
+        let file_metadata = std::fs::metadata(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FFmpegError::FileNotFound(path.to_path_buf())
+            } else {
+                FFmpegError::IoError(e)
+            }
+        })?;
+        let fingerprint = FileFingerprint::from_metadata(&file_metadata);
         let cache_key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(cached) =
             self.duration_cache.lock().ok().and_then(|cache| cache.get(&cache_key).copied())
         {
-            return Ok(cached);
+            if cached.fingerprint == fingerprint {
+                return Ok(cached.measured);
+            }
         }
 
         let metadata = self.get_metadata_impl(path)?;
@@ -544,17 +604,33 @@ impl FFmpeg {
             });
         }
 
-        let measured = if let Some(duration) = self.measure_packet_timeline(path)? {
-            MeasuredDuration { duration, concat_override: true }
-        } else {
-            let duration =
-                metadata.duration.ok_or_else(|| FFmpegError::NoAudioStream(path.to_path_buf()))?;
-            MeasuredDuration { duration, concat_override: false }
+        let measured = match self.measure_packet_timeline(path) {
+            Ok(Some(duration)) => MeasuredDuration { duration, concat_override: true },
+            Ok(None) => {
+                let duration = metadata
+                    .duration
+                    .ok_or_else(|| FFmpegError::NoAudioStream(path.to_path_buf()))?;
+                MeasuredDuration { duration, concat_override: false }
+            }
+            Err(error) => {
+                if let Some(duration) = metadata.duration {
+                    warn!(
+                        "Failed to measure packet timeline for {}; using container duration: {}",
+                        path.display(),
+                        error
+                    );
+                    MeasuredDuration { duration, concat_override: false }
+                } else {
+                    return Err(error);
+                }
+            }
         };
 
-        if measured.concat_override {
-            if let Ok(mut cache) = self.duration_cache.lock() {
-                cache.insert(cache_key, measured);
+        if let Ok(mut cache) = self.duration_cache.lock() {
+            if measured.concat_override {
+                cache.insert(cache_key, CachedDuration { measured, fingerprint });
+            } else {
+                cache.remove(&cache_key);
             }
         }
         Ok(measured)
@@ -562,7 +638,16 @@ impl FFmpeg {
 
     /// Stream packet timestamps from ffprobe and reduce them to an elapsed span.
     fn measure_packet_timeline(&self, path: &Path) -> Result<Option<Duration>> {
-        let mut child = Command::new(&self.ffprobe_path)
+        self.measure_packet_timeline_with_timeout(path, PACKET_PROBE_TIMEOUT)
+    }
+
+    fn measure_packet_timeline_with_timeout(
+        &self,
+        path: &Path,
+        timeout: Duration,
+    ) -> Result<Option<Duration>> {
+        let mut command = Command::new(&self.ffprobe_path);
+        command
             .args([
                 "-v",
                 "error",
@@ -575,24 +660,35 @@ impl FFmpeg {
             ])
             .arg(path)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| FFmpegError::ExecutionFailed(e.to_string()))?;
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().map_err(|e| FFmpegError::ExecutionFailed(e.to_string()))?;
+        let pid = child.id();
 
         let stdout = child.stdout.take().ok_or_else(|| {
+            terminate_probe(&mut child, pid);
             FFmpegError::ExecutionFailed("ffprobe stdout unavailable".to_string())
         })?;
         let stderr = child.stderr.take();
 
+        let (stdout_tx, stdout_rx) = mpsc::channel();
         let stdout_reader = std::thread::spawn(move || {
             let mut timeline = PacketTimeline::default();
             let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                timeline.push_csv_row(&line?);
-            }
-            Ok::<_, std::io::Error>(timeline)
+            let result = (|| {
+                for line in reader.lines() {
+                    timeline.push_csv_row(&line?);
+                }
+                Ok::<_, std::io::Error>(timeline)
+            })();
+            let _ = stdout_tx.send(result);
         });
 
+        let (stderr_tx, stderr_rx) = mpsc::channel();
         let stderr_reader = std::thread::spawn(move || {
             const MAX_STDERR_BYTES: usize = 8 * 1024;
             let mut captured = Vec::new();
@@ -611,40 +707,58 @@ impl FFmpeg {
                     }
                 }
             }
-            captured
+            let _ = stderr_tx.send(captured);
         });
 
-        let deadline = Instant::now() + PACKET_PROBE_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = stdout_reader.join();
-                        let _ = stderr_reader.join();
-                        return Err(FFmpegError::ExecutionFailed(format!(
-                            "ffprobe packet probe timed out for {}",
-                            path.display()
-                        )));
+        let deadline = Instant::now() + timeout;
+        let mut stdout_result = None;
+        let mut stderr = None;
+        let mut status = None;
+        loop {
+            if stdout_result.is_none() {
+                match stdout_rx.try_recv() {
+                    Ok(result) => stdout_result = Some(result),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        stdout_result =
+                            Some(Err(std::io::Error::other("ffprobe stdout reader stopped")));
                     }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
-                    return Err(FFmpegError::IoError(e));
                 }
             }
-        };
+            if stderr.is_none() {
+                if let Ok(captured) = stderr_rx.try_recv() {
+                    stderr = Some(captured);
+                }
+            }
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(exit_status)) => status = Some(exit_status),
+                    Ok(None) => {}
+                    Err(e) => {
+                        terminate_probe(&mut child, pid);
+                        return Err(FFmpegError::IoError(e));
+                    }
+                }
+            }
 
-        let stdout_result = stdout_reader
-            .join()
-            .map_err(|_| FFmpegError::ExecutionFailed("ffprobe stdout reader panicked".into()))?;
-        let stderr = stderr_reader.join().unwrap_or_default();
+            if stdout_result.is_some() && stderr.is_some() && status.is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                terminate_probe(&mut child, pid);
+                return Err(FFmpegError::ExecutionFailed(format!(
+                    "ffprobe packet probe timed out for {}",
+                    path.display()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let stdout_result = stdout_result.expect("stdout result checked");
+        let stderr = stderr.expect("stderr result checked");
+        let status = status.expect("status checked");
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
 
         if !status.success() {
             return Err(FFmpegError::NonZeroExit {
@@ -975,6 +1089,86 @@ mod tests {
         assert_eq!(range.start, 10.0);
         assert_eq!(range.end, 20.0);
         assert_eq!(range.duration(), 10.0);
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(path: &Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, content).unwrap();
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[test]
+    fn test_get_duration_cache_invalidates_replaced_file() {
+        let ffmpeg = create_test_ffmpeg();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("part.mp3");
+        generate_headerless_vbr_mp3(&path, 2, 8);
+
+        let first = ffmpeg.get_duration(&path).unwrap();
+        assert!(first.as_secs_f64() > 8.0, "expected ~10s, got {first:?}");
+
+        let replacement = temp_dir.path().join("replacement.mp3");
+        generate_headerless_vbr_mp3(&replacement, 1, 3);
+        std::fs::rename(&replacement, &path).unwrap();
+
+        let second = ffmpeg.get_duration(&path).unwrap();
+        assert!(
+            second.as_secs_f64() < 6.0,
+            "replaced file must invalidate cached duration, got {second:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_get_duration_falls_back_to_metadata_when_packet_probe_fails() {
+        let real = create_test_ffmpeg();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let mp3 = temp_dir.path().join("part.mp3");
+        generate_headerless_vbr_mp3(&mp3, 2, 8);
+        let metadata_duration = real.get_metadata(&mp3).unwrap().duration.unwrap();
+
+        let script = temp_dir.path().join("ffprobe-wrapper.sh");
+        let real_probe = real.ffprobe_path().display();
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *\"packet=pts_time,duration_time\"*) echo \"probe failed\" >&2; exit 1;;\n  *) exec \"{}\" \"$@\";;\nesac\n",
+                real_probe
+            ),
+        );
+        let ffmpeg = FFmpeg::new(real.ffmpeg_path(), script.as_path()).unwrap();
+
+        let duration = ffmpeg.get_duration(&mp3).unwrap();
+        assert_eq!(duration, metadata_duration);
+
+        let content = ffmpeg.create_concat_file_list(&[mp3]).unwrap();
+        assert!(!content.contains("duration "), "{content}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_packet_probe_timeout_bounds_pipe_draining() {
+        let real = create_test_ffmpeg();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dummy = temp_dir.path().join("input.mp3");
+        std::fs::write(&dummy, b"not probed").unwrap();
+
+        let script = temp_dir.path().join("ffprobe-wrapper.sh");
+        write_executable_script(&script, "#!/bin/sh\nsleep 5 &\nexit 0\n");
+        let ffmpeg = FFmpeg::new(real.ffmpeg_path(), script.as_path()).unwrap();
+
+        let started = Instant::now();
+        let result =
+            ffmpeg.measure_packet_timeline_with_timeout(&dummy, Duration::from_millis(150));
+        assert!(matches!(result, Err(FFmpegError::ExecutionFailed(_))), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must not wait for inherited pipe handles: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
