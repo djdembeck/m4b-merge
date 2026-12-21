@@ -598,14 +598,14 @@ impl Merger {
         info!("Copying single file: {} -> {}", file.path.display(), output_path.display());
         reject_single_file_output_alias(file, &pinned, output_path)?;
 
+        // Ensure the output directory exists for both copy and transcode paths.
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
         // Fast path: Use native file copy for single-file Copy mode (no transcoding needed)
         if target_bitrate.is_none() {
             info!("Using native file copy (fast path) for: {}", file.path.display());
-
-            // Ensure output directory exists
-            if let Some(parent) = output_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
 
             // Copy from the validated handle rather than reopening the pathname.
             pinned.file.seek(SeekFrom::Start(0))?;
@@ -1140,6 +1140,32 @@ mod tests {
         let error = merger.copy_single_file_into(&file, &mut staged, &scope).unwrap_err();
         assert!(error.to_string().contains("changed"), "{error}");
         assert_eq!(std::fs::metadata(&staged_path).unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_single_file_transcode_creates_missing_output_directory() {
+        if !Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let ffmpeg = Arc::new(FFmpeg::discover().expect("FFmpeg should be available"));
+        let merger = Merger::new(ffmpeg);
+        let temp_dir = TempDir::new().unwrap();
+        let input = temp_dir.path().join("part.mp3");
+        generate_headerless_vbr_mp3(&input);
+
+        let output = temp_dir.path().join("new-output-dir").join("single.m4b");
+        assert!(!output.parent().unwrap().exists());
+        let mut job = MergeJob::new(vec![AudioFile::new(input).unwrap()], output.clone());
+        job.target_bitrate = Some(128);
+        let merged = merger.merge(&job).unwrap();
+        assert_eq!(merged, output);
+        assert!(output.exists());
     }
 
     #[cfg(unix)]
