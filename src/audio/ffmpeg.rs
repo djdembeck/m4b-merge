@@ -570,12 +570,21 @@ impl FFmpeg {
         Ok(self.measure_duration(path)?.duration)
     }
 
+    /// Clear cached duration decisions at the boundary of a new merge job.
+    pub(crate) fn clear_duration_cache(&self) {
+        if let Ok(mut cache) = self.duration_cache.lock() {
+            cache.clear();
+        }
+    }
+
     /// Resolve an input's duration and whether concat needs an explicit override.
     ///
     /// Authoritative containers keep their metadata duration. MP3 (which may
     /// omit Xing/Info and expose only a bitrate estimate) and containers with no
-    /// duration are measured from audio packet timestamps; successful scans are
-    /// cached so chapter generation and concat share one measurement per input.
+    /// duration are measured from audio packet timestamps. The resolved
+    /// decision, including a metadata fallback, is cached per input revision so
+    /// chapter generation and concat share one timeline within a merge; the
+    /// processor clears the cache between jobs so later merges retry.
     fn measure_duration(&self, path: &Path) -> Result<MeasuredDuration> {
         let file_metadata = std::fs::metadata(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -597,41 +606,37 @@ impl FFmpeg {
         let metadata = self.get_metadata_impl(path)?;
         let needs_packet_probe =
             metadata.format_name.as_deref() == Some("mp3") || metadata.duration.is_none();
-        if !needs_packet_probe {
-            return Ok(MeasuredDuration {
+        let measured = if !needs_packet_probe {
+            MeasuredDuration {
                 duration: metadata.duration.expect("checked above"),
                 concat_override: false,
-            });
-        }
-
-        let measured = match self.measure_packet_timeline(path) {
-            Ok(Some(duration)) => MeasuredDuration { duration, concat_override: true },
-            Ok(None) => {
-                let duration = metadata
-                    .duration
-                    .ok_or_else(|| FFmpegError::NoAudioStream(path.to_path_buf()))?;
-                MeasuredDuration { duration, concat_override: false }
             }
-            Err(error) => {
-                if let Some(duration) = metadata.duration {
-                    warn!(
-                        "Failed to measure packet timeline for {}; using container duration: {}",
-                        path.display(),
-                        error
-                    );
+        } else {
+            match self.measure_packet_timeline(path) {
+                Ok(Some(duration)) => MeasuredDuration { duration, concat_override: true },
+                Ok(None) => {
+                    let duration = metadata
+                        .duration
+                        .ok_or_else(|| FFmpegError::NoAudioStream(path.to_path_buf()))?;
                     MeasuredDuration { duration, concat_override: false }
-                } else {
-                    return Err(error);
+                }
+                Err(error) => {
+                    if let Some(duration) = metadata.duration {
+                        warn!(
+                            "Failed to measure packet timeline for {}; using container duration: {}",
+                            path.display(),
+                            error
+                        );
+                        MeasuredDuration { duration, concat_override: false }
+                    } else {
+                        return Err(error);
+                    }
                 }
             }
         };
 
         if let Ok(mut cache) = self.duration_cache.lock() {
-            if measured.concat_override {
-                cache.insert(cache_key, CachedDuration { measured, fingerprint });
-            } else {
-                cache.remove(&cache_key);
-            }
+            cache.insert(cache_key, CachedDuration { measured, fingerprint });
         }
         Ok(measured)
     }
@@ -730,7 +735,8 @@ impl FFmpeg {
                     stderr = Some(captured);
                 }
             }
-            if status.is_none() {
+            let readers_done = stdout_result.is_some() && stderr.is_some();
+            if status.is_none() && readers_done {
                 match child.try_wait() {
                     Ok(Some(exit_status)) => status = Some(exit_status),
                     Ok(None) => {}
@@ -745,6 +751,8 @@ impl FFmpeg {
                 break;
             }
             if Instant::now() >= deadline {
+                // The leader is still unreaped here, so its process-group ID
+                // cannot have been recycled before the group kill.
                 terminate_probe(&mut child, pid);
                 return Err(FFmpegError::ExecutionFailed(format!(
                     "ffprobe packet probe timed out for {}",
@@ -894,10 +902,20 @@ impl FFmpeg {
             // Without an explicit duration the concat demuxer uses the container
             // duration to offset the next file; for headerless VBR MP3s that is
             // only a bitrate estimate and shifts every following timestamp.
-            // Authoritative containers keep the demuxer's own duration.
-            let measured = self.measure_duration(&absolute_path)?;
-            if measured.concat_override {
-                content.push_str(&format!("duration {:.6}\n", measured.duration.as_secs_f64()));
+            // Authoritative containers keep the demuxer's own duration, and an
+            // unmeasurable optional override must not block the merge.
+            match self.measure_duration(&absolute_path) {
+                Ok(measured) if measured.concat_override => {
+                    content.push_str(&format!("duration {:.6}\n", measured.duration.as_secs_f64()));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(
+                        "Failed to measure duration for {}; leaving concat offset to the demuxer: {}",
+                        absolute_path.display(),
+                        error
+                    );
+                }
             }
         }
 
@@ -1146,6 +1164,76 @@ mod tests {
 
         let content = ffmpeg.create_concat_file_list(&[mp3]).unwrap();
         assert!(!content.contains("duration "), "{content}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_duration_fallback_is_reused_for_concat_and_retried_after_cache_clear() {
+        let real = create_test_ffmpeg();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let mp3 = temp_dir.path().join("part.mp3");
+        generate_headerless_vbr_mp3(&mp3, 2, 8);
+        let metadata_duration = real.get_metadata(&mp3).unwrap().duration.unwrap();
+
+        let state = temp_dir.path().join("probe-state");
+        let script = temp_dir.path().join("ffprobe-wrapper.sh");
+        let real_probe = real.ffprobe_path().display();
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *\"packet=pts_time,duration_time\"*)\n    if [ -e \"{}\" ]; then\n      exec \"{}\" \"$@\";\n    else\n      : > \"{}\"\n      echo \"transient probe failure\" >&2\n      exit 1\n    fi;;\n  *) exec \"{}\" \"$@\";;\nesac\n",
+                state.display(),
+                real_probe,
+                state.display(),
+                real_probe
+            ),
+        );
+        let ffmpeg = FFmpeg::new(real.ffmpeg_path(), script.as_path()).unwrap();
+
+        let fallback = ffmpeg.get_duration(&mp3).unwrap();
+        assert_eq!(fallback, metadata_duration);
+
+        let content = ffmpeg.create_concat_file_list(&[mp3.as_path()]).unwrap();
+        assert!(
+            !content.contains("duration "),
+            "concat must reuse the cached fallback decision: {content}"
+        );
+
+        ffmpeg.clear_duration_cache();
+        let retried = ffmpeg.get_duration(&mp3).unwrap();
+        assert!(
+            retried.as_secs_f64() > 8.0,
+            "a later merge should retry the packet measurement, got {retried:?}"
+        );
+        let content = ffmpeg.create_concat_file_list(&[mp3.as_path()]).unwrap();
+        assert!(content.contains("duration "), "{content}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_create_concat_file_list_tolerates_unmeasurable_duration() {
+        let real = create_test_ffmpeg();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let dummy = temp_dir.path().join("input.mp3");
+        std::fs::write(&dummy, b"not probed").unwrap();
+
+        let script = temp_dir.path().join("ffprobe-wrapper.sh");
+        let real_probe = real.ffprobe_path().display();
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *\"packet=pts_time,duration_time\"*) echo \"probe failed\" >&2; exit 1;;\n  *\"-show_format\"*) echo '{{\"format\":{{\"format_name\":\"mp3\"}},\"streams\":[{{\"codec_type\":\"audio\"}}]}}';;\n  *) exec \"{}\" \"$@\";;\nesac\n",
+                real_probe
+            ),
+        );
+        let ffmpeg = FFmpeg::new(real.ffmpeg_path(), script.as_path()).unwrap();
+
+        assert!(ffmpeg.get_duration(&dummy).is_err());
+        let content = ffmpeg.create_concat_file_list(&[dummy]).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 1, "{content}");
+        assert!(lines[0].starts_with("file '"));
+        assert!(!content.contains("duration "));
     }
 
     #[cfg(unix)]

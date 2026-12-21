@@ -1137,6 +1137,9 @@ impl Processor {
         resolved_job: Option<&crate::job::EffectiveJob>,
         published_audio_pin: &mut Option<PublishedAudioPin>,
     ) -> Result<ProcessingResult> {
+        // Duration decisions are reused across chapter generation and concat
+        // for this merge, but each new merge/job retries measurements.
+        self.ffmpeg.clear_duration_cache();
         if let Some(job) = &self.job {
             return self
                 .process_group_job(group, job, resolved_job, progress_handler, published_audio_pin)
