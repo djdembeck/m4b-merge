@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -388,17 +389,19 @@ fn open_pinned_input(path: &Path) -> Result<std::fs::File> {
 }
 
 #[cfg(unix)]
-fn stage_private_input_link(path: &Path) -> Result<Option<(PathBuf, tempfile::TempDir)>> {
-    let Some(parent) = path.parent() else {
-        return Ok(None);
-    };
-    let Ok(dir) = tempfile::Builder::new().prefix(".m4b-merge-pin-").tempdir_in(parent) else {
-        return Ok(None);
-    };
+fn stage_private_input_link(path: &Path) -> Result<(PathBuf, tempfile::TempDir)> {
+    let dir = tempfile::Builder::new()
+        .prefix("m4b-merge-pin-")
+        .tempdir()
+        .map_err(FFmpegError::IoError)?;
     let dest = dir.path().join("input");
-    if std::fs::hard_link(path, &dest).is_err() {
-        return Ok(None);
-    }
+    std::fs::hard_link(path, &dest).map_err(|e| {
+        FFmpegError::ExecutionFailed(format!(
+            "failed to stage private concat input for {}: {}",
+            path.display(),
+            e
+        ))
+    })?;
     let metadata = std::fs::symlink_metadata(&dest).map_err(FFmpegError::IoError)?;
     if !metadata.file_type().is_file() {
         return Err(FFmpegError::ExecutionFailed(format!(
@@ -407,12 +410,23 @@ fn stage_private_input_link(path: &Path) -> Result<Option<(PathBuf, tempfile::Te
         )));
     }
     open_pinned_input(&dest)?;
-    Ok(Some((dest, dir)))
+    Ok((dest, dir))
 }
 
 #[cfg(not(unix))]
-fn stage_private_input_link(_path: &Path) -> Result<Option<(PathBuf, tempfile::TempDir)>> {
-    Ok(None)
+fn stage_private_input_link(_path: &Path) -> Result<(PathBuf, tempfile::TempDir)> {
+    Err(FFmpegError::ExecutionFailed(
+        "private concat input staging requires Unix hard links".to_string(),
+    ))
+}
+
+/// Stable cache key for the caller-visible input path, independent of symlink targets.
+fn stable_input_key(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    }
 }
 
 const MAX_PINNED_DESCRIPTORS: usize = 256;
@@ -459,6 +473,67 @@ fn concat_pin_mode(pin_inputs: bool, count: usize) -> ConcatPinMode {
     }
 }
 
+#[cfg(unix)]
+fn set_pipe_nonblocking<T: std::os::unix::io::AsRawFd>(handle: &T) {
+    let fd = handle.as_raw_fd();
+    // SAFETY: fd is a live pipe handle owned by this thread.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn set_pipe_nonblocking<T>(_handle: &T) {}
+
+fn read_loop_cancellable(
+    mut reader: impl Read,
+    cancel: &AtomicBool,
+    mut on_data: impl FnMut(&[u8]),
+) -> std::io::Result<()> {
+    let mut buf = [0u8; 4096];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => on_data(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn terminate_timed_out_probe(
+    child: &mut Child,
+    pid: u32,
+    cancel: &AtomicBool,
+    stdout_reader: std::thread::JoinHandle<impl Send>,
+    stderr_reader: std::thread::JoinHandle<impl Send>,
+) {
+    cancel.store(true, Ordering::Relaxed);
+    terminate_probe(child, pid);
+    #[cfg(unix)]
+    {
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
+    }
+    #[cfg(not(unix))]
+    {
+        drop(stdout_reader);
+        drop(stderr_reader);
+    }
+}
+
 /// Run a bounded ffprobe metadata command with deadline-bounded pipe capture.
 fn run_bounded_probe(
     mut command: Command,
@@ -479,45 +554,38 @@ fn run_bounded_probe(
     })?;
     let stderr = child.stderr.take();
 
+    set_pipe_nonblocking(&stdout);
+    if let Some(stderr) = stderr.as_ref() {
+        set_pipe_nonblocking(stderr);
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stdout_cancel = Arc::clone(&cancel);
     let (stdout_tx, stdout_rx) = mpsc::channel();
     let stdout_reader = std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
         let mut captured = Vec::new();
         let mut overflow = false;
-        let mut buf = [0u8; 4096];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if captured.len() + n > MAX_STDOUT_BYTES {
-                        overflow = true;
-                        captured.clear();
-                    } else {
-                        captured.extend_from_slice(&buf[..n]);
-                    }
-                }
+        let _ = read_loop_cancellable(stdout, &stdout_cancel, |data| {
+            if captured.len() + data.len() > MAX_STDOUT_BYTES {
+                overflow = true;
+                captured.clear();
+            } else {
+                captured.extend_from_slice(data);
             }
-        }
+        });
         let _ = stdout_tx.send((captured, overflow));
     });
 
+    let stderr_cancel = Arc::clone(&cancel);
     let (stderr_tx, stderr_rx) = mpsc::channel();
     let stderr_reader = std::thread::spawn(move || {
         let mut captured = Vec::new();
         if let Some(stderr) = stderr {
-            let mut reader = BufReader::new(stderr);
-            let mut buf = [0u8; 4096];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if captured.len() < MAX_STDERR_BYTES {
-                            let take = (MAX_STDERR_BYTES - captured.len()).min(n);
-                            captured.extend_from_slice(&buf[..take]);
-                        }
-                    }
+            let _ = read_loop_cancellable(stderr, &stderr_cancel, |data| {
+                if captured.len() < MAX_STDERR_BYTES {
+                    let take = (MAX_STDERR_BYTES - captured.len()).min(data.len());
+                    captured.extend_from_slice(&data[..take]);
                 }
-            }
+            });
         }
         let _ = stderr_tx.send(captured);
     });
@@ -543,7 +611,13 @@ fn run_bounded_probe(
                 Ok(Some(exit_status)) => status = Some(exit_status),
                 Ok(None) => {}
                 Err(e) => {
-                    terminate_probe(&mut child, pid);
+                    terminate_timed_out_probe(
+                        &mut child,
+                        pid,
+                        &cancel,
+                        stdout_reader,
+                        stderr_reader,
+                    );
                     return Err(FFmpegError::IoError(e));
                 }
             }
@@ -552,7 +626,7 @@ fn run_bounded_probe(
             break;
         }
         if Instant::now() >= deadline {
-            terminate_probe(&mut child, pid);
+            terminate_timed_out_probe(&mut child, pid, &cancel, stdout_reader, stderr_reader);
             return Err(FFmpegError::ExecutionFailed(format!(
                 "ffprobe metadata probe timed out for {}",
                 path.display()
@@ -912,24 +986,50 @@ impl FFmpeg {
         path: &Path,
         scope: &DurationScope,
     ) -> Result<MeasuredDuration> {
-        #[cfg(unix)]
-        {
-            open_pinned_input(path).map_err(|error| match error {
-                FFmpegError::IoError(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    FFmpegError::FileNotFound(path.to_path_buf())
-                }
-                other => other,
-            })?;
-        }
-        let file_metadata = std::fs::metadata(path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
+        let validated = open_pinned_input(path).map_err(|error| match error {
+            FFmpegError::IoError(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 FFmpegError::FileNotFound(path.to_path_buf())
-            } else {
-                FFmpegError::IoError(e)
             }
+            other => other,
         })?;
+        let file_metadata = validated.metadata().map_err(FFmpegError::IoError)?;
         let fingerprint = FileFingerprint::from_metadata(&file_metadata);
-        self.measure_duration_with_cache(path, path, fingerprint, scope, &[])
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = validated.as_raw_fd();
+            let descriptor = descriptor_path_for_file(&validated);
+            let result =
+                self.measure_duration_with_cache(&descriptor, path, fingerprint, scope, &[fd]);
+            drop(validated);
+            result
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            drop(validated);
+            if let Ok((private_path, dir)) = stage_private_input_link(path) {
+                let private_file = open_pinned_input(&private_path)?;
+                let private_metadata = private_file.metadata().map_err(FFmpegError::IoError)?;
+                let private_fingerprint = FileFingerprint::from_metadata(&private_metadata);
+                drop(private_file);
+                let result = self.measure_duration_with_cache(
+                    &private_path,
+                    path,
+                    private_fingerprint,
+                    scope,
+                    &[],
+                );
+                drop(dir);
+                return result;
+            }
+            self.measure_duration_with_cache(path, path, fingerprint, scope, &[])
+        }
+        #[cfg(not(unix))]
+        {
+            drop(validated);
+            self.measure_duration_with_cache(path, path, fingerprint, scope, &[])
+        }
     }
 
     fn measure_file_duration(
@@ -958,15 +1058,15 @@ impl FFmpeg {
         scope: &DurationScope,
         probe_fds: &[i32],
     ) -> Result<MeasuredDuration> {
-        let cache_key = cache_path.canonicalize().unwrap_or_else(|_| cache_path.to_path_buf());
+        let cache_key = stable_input_key(cache_path);
         let (cached, sealed) = scope.lookup(&cache_key);
         if let Some(cached) = cached {
             if cached.fingerprint == fingerprint {
                 return Ok(cached.measured);
             }
-            if sealed {
-                return Err(FFmpegError::InputChanged(cache_path.to_path_buf()));
-            }
+        }
+        if sealed {
+            return Err(FFmpegError::InputChanged(cache_path.to_path_buf()));
         }
 
         let metadata = self.get_metadata_impl_with_fds(probe_path, probe_fds)?;
@@ -1041,37 +1141,50 @@ impl FFmpeg {
         })?;
         let stderr = child.stderr.take();
 
+        set_pipe_nonblocking(&stdout);
+        if let Some(stderr) = stderr.as_ref() {
+            set_pipe_nonblocking(stderr);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stdout_cancel = Arc::clone(&cancel);
         let (stdout_tx, stdout_rx) = mpsc::channel();
         let stdout_reader = std::thread::spawn(move || {
             let mut timeline = PacketTimeline::default();
-            let reader = BufReader::new(stdout);
-            let result = (|| {
-                for line in reader.lines() {
-                    timeline.push_csv_row(&line?);
+            let mut pending = Vec::new();
+            let result = read_loop_cancellable(stdout, &stdout_cancel, |data| {
+                pending.extend_from_slice(data);
+                let mut consumed = 0;
+                while let Some(rel) = pending[consumed..].iter().position(|&b| b == b'\n') {
+                    let end = consumed + rel;
+                    match std::str::from_utf8(&pending[consumed..end]) {
+                        Ok(line) => timeline.push_csv_row(line),
+                        Err(_) => timeline.complete = false,
+                    }
+                    consumed = end + 1;
                 }
-                Ok::<_, std::io::Error>(timeline)
-            })();
-            let _ = stdout_tx.send(result);
+                pending.drain(..consumed);
+            });
+            if result.is_ok() && !pending.is_empty() {
+                match std::str::from_utf8(&pending) {
+                    Ok(line) => timeline.push_csv_row(line),
+                    Err(_) => timeline.complete = false,
+                }
+            }
+            let _ = stdout_tx.send(result.map(|()| timeline));
         });
 
+        let stderr_cancel = Arc::clone(&cancel);
         let (stderr_tx, stderr_rx) = mpsc::channel();
         let stderr_reader = std::thread::spawn(move || {
             const MAX_STDERR_BYTES: usize = 8 * 1024;
             let mut captured = Vec::new();
             if let Some(stderr) = stderr {
-                let mut reader = BufReader::new(stderr);
-                let mut buf = [0u8; 4096];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if captured.len() < MAX_STDERR_BYTES {
-                                let take = (MAX_STDERR_BYTES - captured.len()).min(n);
-                                captured.extend_from_slice(&buf[..take]);
-                            }
-                        }
+                let _ = read_loop_cancellable(stderr, &stderr_cancel, |data| {
+                    if captured.len() < MAX_STDERR_BYTES {
+                        let take = (MAX_STDERR_BYTES - captured.len()).min(data.len());
+                        captured.extend_from_slice(&data[..take]);
                     }
-                }
+                });
             }
             let _ = stderr_tx.send(captured);
         });
@@ -1102,7 +1215,13 @@ impl FFmpeg {
                     Ok(Some(exit_status)) => status = Some(exit_status),
                     Ok(None) => {}
                     Err(e) => {
-                        terminate_probe(&mut child, pid);
+                        terminate_timed_out_probe(
+                            &mut child,
+                            pid,
+                            &cancel,
+                            stdout_reader,
+                            stderr_reader,
+                        );
                         return Err(FFmpegError::IoError(e));
                     }
                 }
@@ -1114,7 +1233,7 @@ impl FFmpeg {
             if Instant::now() >= deadline {
                 // The leader is still unreaped here, so its process-group ID
                 // cannot have been recycled before the group kill.
-                terminate_probe(&mut child, pid);
+                terminate_timed_out_probe(&mut child, pid, &cancel, stdout_reader, stderr_reader);
                 return Err(FFmpegError::ExecutionFailed(format!(
                     "ffprobe packet probe timed out for {}",
                     path.display()
@@ -1292,50 +1411,30 @@ impl FFmpeg {
                     let descriptor = descriptor_path_for_file(&pinned);
                     let file_metadata = pinned.metadata().map_err(FFmpegError::IoError)?;
                     let fingerprint = FileFingerprint::from_metadata(&file_metadata);
-                    let measurement = self.measure_file_duration(
-                        &descriptor,
-                        &absolute_path,
-                        fingerprint,
-                        scope,
-                        &[fd],
-                    );
+                    let measurement =
+                        self.measure_file_duration(&descriptor, path, fingerprint, scope, &[fd]);
                     pinned_files.push(pinned);
                     (descriptor, measurement)
                 }
                 #[cfg(not(target_os = "linux"))]
                 ConcatPinMode::Descriptor => {
-                    let measurement = self.measure_path_duration(&absolute_path, scope);
+                    let measurement = self.measure_path_duration(path, scope);
                     (absolute_path.clone(), measurement)
                 }
-                ConcatPinMode::PrivateLinks => match stage_private_input_link(&absolute_path)? {
-                    Some((private_path, dir)) => {
-                        let private_file = open_pinned_input(&private_path)?;
-                        let file_metadata =
-                            private_file.metadata().map_err(FFmpegError::IoError)?;
-                        let fingerprint = FileFingerprint::from_metadata(&file_metadata);
-                        drop(private_file);
-                        let measurement = self.measure_file_duration(
-                            &private_path,
-                            &absolute_path,
-                            fingerprint,
-                            scope,
-                            &[],
-                        );
-                        staged_dirs.push(dir);
-                        (private_path, measurement)
-                    }
-                    None => {
-                        warn!(
-                            "Could not stage private concat input for {}; using its path",
-                            absolute_path.display()
-                        );
-                        let measurement = self.measure_path_duration(&absolute_path, scope);
-                        (absolute_path.clone(), measurement)
-                    }
-                },
+                ConcatPinMode::PrivateLinks => {
+                    let (private_path, dir) = stage_private_input_link(&absolute_path)?;
+                    let private_file = open_pinned_input(&private_path)?;
+                    let file_metadata = private_file.metadata().map_err(FFmpegError::IoError)?;
+                    let fingerprint = FileFingerprint::from_metadata(&file_metadata);
+                    drop(private_file);
+                    let measurement =
+                        self.measure_file_duration(&private_path, path, fingerprint, scope, &[]);
+                    staged_dirs.push(dir);
+                    (private_path, measurement)
+                }
                 ConcatPinMode::Canonical => {
                     drop(open_pinned_input(&absolute_path)?);
-                    let measurement = self.measure_path_duration(&absolute_path, scope);
+                    let measurement = self.measure_path_duration(path, scope);
                     (absolute_path.clone(), measurement)
                 }
             };
@@ -1775,6 +1874,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn test_sealed_scope_rejects_retargeted_symlink_input() {
+        let ffmpeg = create_test_ffmpeg();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let first_target = temp_dir.path().join("first.mp3");
+        let second_target = temp_dir.path().join("second.mp3");
+        generate_headerless_vbr_mp3(&first_target, 2, 8);
+        generate_headerless_vbr_mp3(&second_target, 1, 3);
+        let link = temp_dir.path().join("input.mp3");
+        std::os::unix::fs::symlink(&first_target, &link).unwrap();
+
+        let scope = DurationScope::new();
+        let first = ffmpeg.get_duration_scoped(&link, &scope).unwrap();
+        assert!(first.as_secs_f64() > 8.0);
+        scope.seal();
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second_target, &link).unwrap();
+
+        let error = ffmpeg.get_duration_scoped(&link, &scope).unwrap_err();
+        assert!(matches!(error, FFmpegError::InputChanged(_)), "{error:?}");
+        let error = ffmpeg.create_pinned_concat_file_list(&[link.as_path()], &scope).unwrap_err();
+        assert!(matches!(error, FFmpegError::InputChanged(_)), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_pinned_concat_rejects_non_regular_input() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
@@ -1812,7 +1937,7 @@ mod tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let path = temp_dir.path().join("input.mp3");
         std::fs::write(&path, b"payload").unwrap();
-        let (private_path, dir) = stage_private_input_link(&path).unwrap().unwrap();
+        let (private_path, dir) = stage_private_input_link(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(std::fs::read(&private_path).unwrap(), b"payload");
         drop(dir);
