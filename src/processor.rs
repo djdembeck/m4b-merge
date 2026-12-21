@@ -5,7 +5,7 @@ use thiserror::Error;
 use tracing::{debug, info, warn};
 
 use crate::api::{MetadataError, MetadataSource};
-use crate::audio::ffmpeg::{FFmpeg, FFmpegError};
+use crate::audio::ffmpeg::{DurationScope, FFmpeg, FFmpegError};
 use crate::config::Config;
 use crate::discovery::{AudioFile, AudioGroup, DiscoveryError};
 use crate::merge::{MergeError, MergeJob, Merger};
@@ -1137,12 +1137,19 @@ impl Processor {
         resolved_job: Option<&crate::job::EffectiveJob>,
         published_audio_pin: &mut Option<PublishedAudioPin>,
     ) -> Result<ProcessingResult> {
-        // Duration decisions are reused across chapter generation and concat
-        // for this merge, but each new merge/job retries measurements.
-        self.ffmpeg.clear_duration_cache();
+        // Duration decisions are shared by chapter generation and concat for
+        // this merge, then discarded so later merges retry measurements.
+        let duration_scope = DurationScope::new();
         if let Some(job) = &self.job {
             return self
-                .process_group_job(group, job, resolved_job, progress_handler, published_audio_pin)
+                .process_group_job(
+                    group,
+                    job,
+                    resolved_job,
+                    progress_handler,
+                    published_audio_pin,
+                    &duration_scope,
+                )
                 .await;
         }
 
@@ -1243,7 +1250,7 @@ impl Processor {
         let chapters = if let Some(meta) = metadata.as_ref().filter(|m| !m.chapters.is_empty()) {
             meta.chapters.clone()
         } else {
-            let resolved = self.input_chapters(group);
+            let resolved = self.input_chapters(group, &duration_scope);
             // Keep provider metadata in sync so chapters.txt matches the embedding.
             if let Some(meta) = metadata.as_mut() {
                 meta.chapters.clone_from(&resolved);
@@ -1262,7 +1269,8 @@ impl Processor {
 
         let merge_job = MergeJob::new(group.files.clone(), output_path.clone())
             .with_threads(self.config.num_cpus);
-        let merged_path = self.merger.merge(&merge_job).map_err(ProcessorError::Merge)?;
+        let merged_path =
+            self.merger.merge_scoped(&merge_job, &duration_scope).map_err(ProcessorError::Merge)?;
 
         info!("Successfully merged to: {}", merged_path.display());
 
@@ -1432,6 +1440,7 @@ impl Processor {
         resolved_job: Option<&crate::job::EffectiveJob>,
         progress_handler: &dyn ProgressHandler,
         published_audio_pin: &mut Option<PublishedAudioPin>,
+        duration_scope: &DurationScope,
     ) -> Result<ProcessingResult> {
         let input_paths: Vec<PathBuf> = group.files.iter().map(|f| f.path.clone()).collect();
         let is_single_input = group.files.len() == 1;
@@ -1528,7 +1537,7 @@ impl Processor {
                 None => {
                     let mut resolved = effective.metadata.chapters.clone();
                     if resolved.is_empty() {
-                        resolved = self.input_chapters(group);
+                        resolved = self.input_chapters(group, duration_scope);
                     }
                     resolved
                 }
@@ -1597,8 +1606,12 @@ impl Processor {
         // created. On Linux the descriptor stays open across the merge
         // (and its FFmpeg child), so native copies and FFmpeg write the
         // reserved inode, never a replacement at the staging pathname.
-        let merge_mode =
-            self.merge_into_stage_retaining(&group.files, &mut staged_file, &staged_path)?;
+        let merge_mode = self.merge_into_stage_retaining(
+            &group.files,
+            &mut staged_file,
+            &staged_path,
+            duration_scope,
+        )?;
         let audio_action = match merge_mode {
             crate::merge::MergeMode::Copy => crate::job::AudioAction::StreamCopy,
             crate::merge::MergeMode::Transcode => crate::job::AudioAction::Transcode,
@@ -2150,6 +2163,7 @@ impl Processor {
         &self,
         files: &[AudioFile],
         staged_file: &mut std::fs::File,
+        duration_scope: &DurationScope,
     ) -> crate::merge::Result<crate::merge::MergeMode> {
         use std::os::fd::AsRawFd;
 
@@ -2170,7 +2184,7 @@ impl Processor {
         let job = MergeJob::new(files.to_vec(), PathBuf::from(format!("/proc/self/fd/{fd}")))
             .with_threads(self.config.num_cpus)
             .with_format("mp4");
-        let result = self.merger.merge(&job).map(|_| job.mode);
+        let result = self.merger.merge_scoped(&job, duration_scope).map(|_| job.mode);
         let restored = unsafe { libc::fcntl(fd, libc::F_SETFD, flags) };
         if restored < 0 {
             return Err(MergeError::Io(std::io::Error::last_os_error()));
@@ -2187,10 +2201,13 @@ impl Processor {
         files: &[AudioFile],
         staged_file: &mut std::fs::File,
         staged_path: &std::path::Path,
+        duration_scope: &DurationScope,
     ) -> Result<crate::merge::MergeMode> {
-        self.merge_job_into_stage(files, staged_file).map_err(|e| ProcessorError::RetainedStaged {
-            path: staged_path.to_path_buf(),
-            source: Box::new(ProcessorError::Merge(e)),
+        self.merge_job_into_stage(files, staged_file, duration_scope).map_err(|e| {
+            ProcessorError::RetainedStaged {
+                path: staged_path.to_path_buf(),
+                source: Box::new(ProcessorError::Merge(e)),
+            }
         })
     }
     #[cfg(not(target_os = "linux"))]
@@ -2199,10 +2216,11 @@ impl Processor {
         files: &[AudioFile],
         staged_file: &mut std::fs::File,
         staged_path: &std::path::Path,
+        duration_scope: &DurationScope,
     ) -> Result<crate::merge::MergeMode> {
         // Unreachable: job execution is refused on non-Linux platforms
         // before any stage is created (see `job_execution_supported`).
-        let _ = (staged_file, staged_path);
+        let _ = (staged_file, staged_path, duration_scope);
         Ok(crate::merge::MergeMode::from_files(files))
     }
 
@@ -3264,7 +3282,11 @@ impl Processor {
     /// for split MP3s — a chapter is generated per input track, matching the old
     /// m4b-tool `ChaptersFromFileTracks` behavior, so the merged M4B still has
     /// chapter markers. Reading chapters from every input is tracked separately.
-    fn input_chapters(&self, group: &AudioGroup) -> Vec<crate::metadata::Chapter> {
+    fn input_chapters(
+        &self,
+        group: &AudioGroup,
+        duration_scope: &DurationScope,
+    ) -> Vec<crate::metadata::Chapter> {
         if let Some(first) = group.files.first() {
             match crate::chapters::read_chapters(&first.path, self.ffmpeg.ffprobe_path().to_str()) {
                 Ok(file_chapters) if !file_chapters.is_empty() => {
@@ -3291,7 +3313,7 @@ impl Processor {
         // chapter start times, so skip generation instead of emitting wrong times.
         let mut durations = Vec::with_capacity(group.files.len());
         for file in &group.files {
-            match self.ffmpeg.get_duration(&file.path) {
+            match self.ffmpeg.get_duration_scoped(&file.path, duration_scope) {
                 Ok(duration) => durations.push(duration.as_millis() as u64),
                 Err(e) => {
                     warn!(
@@ -4981,7 +5003,7 @@ mod tests {
             std::fs::rename(&stage, &reserved).unwrap();
             std::os::unix::fs::symlink(&external, &stage).unwrap();
 
-            processor.merge_job_into_stage(&files, &mut file).unwrap();
+            processor.merge_job_into_stage(&files, &mut file, &DurationScope::new()).unwrap();
             assert_eq!(file.metadata().unwrap().ino(), inode);
             assert_eq!(std::fs::metadata(&reserved).unwrap().ino(), inode);
             assert!(file.metadata().unwrap().len() > 0);

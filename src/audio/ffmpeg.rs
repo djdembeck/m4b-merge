@@ -245,9 +245,37 @@ struct CachedDuration {
     fingerprint: FileFingerprint,
 }
 
+/// Duration decisions shared by chapter generation and concat for one merge.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DurationScope {
+    entries: Arc<Mutex<HashMap<PathBuf, CachedDuration>>>,
+}
+
+impl DurationScope {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, key: &Path) -> Option<CachedDuration> {
+        self.entries.lock().ok().and_then(|cache| cache.get(key).copied())
+    }
+
+    fn insert(&self, key: PathBuf, value: CachedDuration) {
+        if let Ok(mut cache) = self.entries.lock() {
+            cache.insert(key, value);
+        }
+    }
+}
+
+/// Concat-list content plus the open input handles it references.
+pub(crate) struct PinnedConcatFileList {
+    pub(crate) content: String,
+    pub(crate) files: Vec<std::fs::File>,
+}
+
 /// Kill the probe process tree created with `process_group(0)` and reap it.
 fn terminate_probe(child: &mut Child, pid: u32) {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         if let Ok(pid) = i32::try_from(pid) {
             // SAFETY: `process_group(0)` placed the probe and its descendants
@@ -257,51 +285,104 @@ fn terminate_probe(child: &mut Child, pid: u32) {
             }
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
     let _ = child.kill();
     let _ = child.wait();
 }
 
+/// Open-file path used by probes and FFmpeg for a pinned concat input.
+#[cfg(unix)]
+fn pinned_descriptor_path(file: &std::fs::File, fallback: &Path) -> Result<PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(FFmpegError::IoError(std::io::Error::last_os_error()));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+        return Err(FFmpegError::IoError(std::io::Error::last_os_error()));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = fallback;
+        Ok(PathBuf::from(format!("/proc/self/fd/{fd}")))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fallback;
+        Ok(PathBuf::from(format!("/dev/fd/{fd}")))
+    }
+}
+
+#[cfg(not(unix))]
+fn pinned_descriptor_path(file: &std::fs::File, fallback: &Path) -> Result<PathBuf> {
+    let _ = file;
+    Ok(fallback.to_path_buf())
+}
+
 /// Running packet timeline across every mapped audio stream.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PacketTimeline {
     earliest_origin: Option<Duration>,
     latest_end: Option<Duration>,
+    complete: bool,
+}
+
+impl Default for PacketTimeline {
+    fn default() -> Self {
+        Self { earliest_origin: None, latest_end: None, complete: true }
+    }
 }
 
 impl PacketTimeline {
     /// Consume one `ffprobe -of csv=p=0` row (`pts_time,duration_time`).
     fn push_csv_row(&mut self, line: &str) {
+        if line.trim().is_empty() {
+            return;
+        }
         let mut fields = line.split(',');
         let Some(pts) = fields.next().and_then(|v| v.trim().parse::<f64>().ok()) else {
+            self.complete = false;
             return;
         };
         let Some(duration) = fields.next().and_then(|v| v.trim().parse::<f64>().ok()) else {
+            self.complete = false;
             return;
         };
         if !pts.is_finite() || !duration.is_finite() || duration < 0.0 {
+            self.complete = false;
             return;
         }
 
         let packet_end = pts + duration;
         if !packet_end.is_finite() || packet_end <= 0.0 {
+            self.complete = false;
             return;
         }
         let Ok(end) = Duration::try_from_secs_f64(packet_end) else {
+            self.complete = false;
+            return;
+        };
+        let origin = pts.max(0.0);
+        if !origin.is_finite() {
+            self.complete = false;
+            return;
+        }
+        let Ok(origin) = Duration::try_from_secs_f64(origin) else {
+            self.complete = false;
             return;
         };
         self.latest_end = Some(self.latest_end.map_or(end, |current| current.max(end)));
-
-        let origin = pts.max(0.0);
-        if origin.is_finite() {
-            if let Ok(origin) = Duration::try_from_secs_f64(origin) {
-                self.earliest_origin =
-                    Some(self.earliest_origin.map_or(origin, |current| current.min(origin)));
-            }
-        }
+        self.earliest_origin =
+            Some(self.earliest_origin.map_or(origin, |current| current.min(origin)));
     }
 
     /// Elapsed span from the earliest packet origin to the latest packet end.
     fn elapsed(&self) -> Option<Duration> {
+        if !self.complete {
+            return None;
+        }
         let latest_end = self.latest_end?;
         let origin = self.earliest_origin.unwrap_or(Duration::ZERO);
         let elapsed = latest_end.checked_sub(origin)?;
@@ -315,7 +396,6 @@ pub struct FFmpeg {
     ffmpeg_path: PathBuf,
     ffprobe_path: PathBuf,
     version: Option<FFmpegVersion>,
-    duration_cache: Arc<Mutex<HashMap<PathBuf, CachedDuration>>>,
 }
 
 pub trait MetadataProvider: std::fmt::Debug + Send + Sync {
@@ -357,12 +437,7 @@ impl FFmpeg {
             return Err(FFmpegError::BinaryNotFound(ffprobe_path));
         }
 
-        Ok(Self {
-            ffmpeg_path,
-            ffprobe_path,
-            version: None,
-            duration_cache: Arc::new(Mutex::new(HashMap::new())),
-        })
+        Ok(Self { ffmpeg_path, ffprobe_path, version: None })
     }
 
     /// Discover FFmpeg binaries in PATH or common locations
@@ -371,12 +446,7 @@ impl FFmpeg {
         if let Ok(ffmpeg_path) = Self::find_in_path("ffmpeg") {
             if let Ok(ffprobe_path) = Self::find_in_path("ffprobe") {
                 info!("Found FFmpeg in PATH: {}", ffmpeg_path.display());
-                return Ok(Self {
-                    ffmpeg_path,
-                    ffprobe_path,
-                    version: None,
-                    duration_cache: Arc::new(Mutex::new(HashMap::new())),
-                });
+                return Ok(Self { ffmpeg_path, ffprobe_path, version: None });
             }
         }
 
@@ -387,12 +457,7 @@ impl FFmpeg {
 
             if ffmpeg_path.exists() && ffprobe_path.exists() {
                 info!("Found FFmpeg in common location: {}", ffmpeg_path.display());
-                return Ok(Self {
-                    ffmpeg_path,
-                    ffprobe_path,
-                    version: None,
-                    duration_cache: Arc::new(Mutex::new(HashMap::new())),
-                });
+                return Ok(Self { ffmpeg_path, ffprobe_path, version: None });
             }
         }
 
@@ -565,27 +630,26 @@ impl FFmpeg {
         self.get_metadata_impl(path)
     }
 
-    /// Get duration of an audio file.
+    /// Get duration of an audio file. Standalone calls always re-probe so
+    /// transient packet-scan failures are retried on the next call.
     pub fn get_duration(&self, path: &Path) -> Result<Duration> {
-        Ok(self.measure_duration(path)?.duration)
+        Ok(self.measure_path_duration(path, &DurationScope::new())?.duration)
     }
 
-    /// Clear cached duration decisions at the boundary of a new merge job.
-    pub(crate) fn clear_duration_cache(&self) {
-        if let Ok(mut cache) = self.duration_cache.lock() {
-            cache.clear();
-        }
+    /// Get duration while sharing decisions with other work in the same merge.
+    pub(crate) fn get_duration_scoped(
+        &self,
+        path: &Path,
+        scope: &DurationScope,
+    ) -> Result<Duration> {
+        Ok(self.measure_path_duration(path, scope)?.duration)
     }
 
-    /// Resolve an input's duration and whether concat needs an explicit override.
-    ///
-    /// Authoritative containers keep their metadata duration. MP3 (which may
-    /// omit Xing/Info and expose only a bitrate estimate) and containers with no
-    /// duration are measured from audio packet timestamps. The resolved
-    /// decision, including a metadata fallback, is cached per input revision so
-    /// chapter generation and concat share one timeline within a merge; the
-    /// processor clears the cache between jobs so later merges retry.
-    fn measure_duration(&self, path: &Path) -> Result<MeasuredDuration> {
+    fn measure_path_duration(
+        &self,
+        path: &Path,
+        scope: &DurationScope,
+    ) -> Result<MeasuredDuration> {
         let file_metadata = std::fs::metadata(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 FFmpegError::FileNotFound(path.to_path_buf())
@@ -594,16 +658,43 @@ impl FFmpeg {
             }
         })?;
         let fingerprint = FileFingerprint::from_metadata(&file_metadata);
-        let cache_key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if let Some(cached) =
-            self.duration_cache.lock().ok().and_then(|cache| cache.get(&cache_key).copied())
-        {
+        self.measure_duration_with_cache(path, path, fingerprint, scope)
+    }
+
+    fn measure_open_file_duration(
+        &self,
+        probe_path: &Path,
+        cache_path: &Path,
+        file: &std::fs::File,
+        scope: &DurationScope,
+    ) -> Result<MeasuredDuration> {
+        let file_metadata = file.metadata().map_err(FFmpegError::IoError)?;
+        let fingerprint = FileFingerprint::from_metadata(&file_metadata);
+        self.measure_duration_with_cache(probe_path, cache_path, fingerprint, scope)
+    }
+
+    /// Resolve an input's duration and whether concat needs an explicit override.
+    ///
+    /// Authoritative containers keep their metadata duration. MP3 (which may
+    /// omit Xing/Info and expose only a bitrate estimate) and containers with no
+    /// duration are measured from audio packet timestamps. The resolved
+    /// decision, including a metadata fallback, is cached in the merge scope
+    /// per input revision so chapter generation and concat share one timeline.
+    fn measure_duration_with_cache(
+        &self,
+        probe_path: &Path,
+        cache_path: &Path,
+        fingerprint: FileFingerprint,
+        scope: &DurationScope,
+    ) -> Result<MeasuredDuration> {
+        let cache_key = cache_path.canonicalize().unwrap_or_else(|_| cache_path.to_path_buf());
+        if let Some(cached) = scope.get(&cache_key) {
             if cached.fingerprint == fingerprint {
                 return Ok(cached.measured);
             }
         }
 
-        let metadata = self.get_metadata_impl(path)?;
+        let metadata = self.get_metadata_impl(probe_path)?;
         let needs_packet_probe =
             metadata.format_name.as_deref() == Some("mp3") || metadata.duration.is_none();
         let measured = if !needs_packet_probe {
@@ -612,19 +703,19 @@ impl FFmpeg {
                 concat_override: false,
             }
         } else {
-            match self.measure_packet_timeline(path) {
+            match self.measure_packet_timeline(probe_path) {
                 Ok(Some(duration)) => MeasuredDuration { duration, concat_override: true },
                 Ok(None) => {
                     let duration = metadata
                         .duration
-                        .ok_or_else(|| FFmpegError::NoAudioStream(path.to_path_buf()))?;
+                        .ok_or_else(|| FFmpegError::NoAudioStream(probe_path.to_path_buf()))?;
                     MeasuredDuration { duration, concat_override: false }
                 }
                 Err(error) => {
                     if let Some(duration) = metadata.duration {
                         warn!(
                             "Failed to measure packet timeline for {}; using container duration: {}",
-                            path.display(),
+                            probe_path.display(),
                             error
                         );
                         MeasuredDuration { duration, concat_override: false }
@@ -635,9 +726,7 @@ impl FFmpeg {
             }
         };
 
-        if let Ok(mut cache) = self.duration_cache.lock() {
-            cache.insert(cache_key, CachedDuration { measured, fingerprint });
-        }
+        scope.insert(cache_key, CachedDuration { measured, fingerprint });
         Ok(measured)
     }
 
@@ -666,10 +755,21 @@ impl FFmpeg {
             .arg(path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
+            // SAFETY: `pre_exec` runs between fork and exec; `prctl` is
+            // async-signal-safe. Parent death kills the probe even if the CLI is
+            // cancelled by a signal before the timeout path runs.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
         let mut child = command.spawn().map_err(|e| FFmpegError::ExecutionFailed(e.to_string()))?;
         let pid = child.id();
@@ -866,14 +966,37 @@ impl FFmpeg {
         Ok(silence_periods)
     }
 
-    /// Create a concat file list and return the content as a string
-    /// This is useful for temporary concat lists that don't need to be saved
+    /// Create a concat file list and return the content as a string.
+    /// Standalone callers get a fresh duration scope and path-based entries.
     pub fn create_concat_file_list<P: AsRef<Path>>(&self, files: &[P]) -> Result<String> {
+        let scope = DurationScope::new();
+        let (content, _) = self.create_concat_file_list_inner(files, &scope, false)?;
+        Ok(content)
+    }
+
+    /// Create a concat list whose entries are backed by open descriptors that
+    /// stay pinned until the caller drops the returned handles.
+    pub(crate) fn create_pinned_concat_file_list<P: AsRef<Path>>(
+        &self,
+        files: &[P],
+        scope: &DurationScope,
+    ) -> Result<PinnedConcatFileList> {
+        let (content, files) = self.create_concat_file_list_inner(files, scope, true)?;
+        Ok(PinnedConcatFileList { content, files })
+    }
+
+    fn create_concat_file_list_inner<P: AsRef<Path>>(
+        &self,
+        files: &[P],
+        scope: &DurationScope,
+        pin_inputs: bool,
+    ) -> Result<(String, Vec<std::fs::File>)> {
         if files.is_empty() {
             return Err(FFmpegError::ParseError("Empty file list for concat".to_string()));
         }
 
         let mut content = String::new();
+        let mut pinned_files = Vec::with_capacity(if pin_inputs { files.len() } else { 0 });
 
         for file in files {
             let path = file.as_ref();
@@ -895,8 +1018,20 @@ impl FFmpeg {
                 }
             })?;
 
+            let (listed_path, measurement) = if pin_inputs {
+                let pinned = std::fs::File::open(&absolute_path).map_err(FFmpegError::IoError)?;
+                let descriptor = pinned_descriptor_path(&pinned, &absolute_path)?;
+                let measurement =
+                    self.measure_open_file_duration(&descriptor, &absolute_path, &pinned, scope);
+                pinned_files.push(pinned);
+                (descriptor, measurement)
+            } else {
+                let measurement = self.measure_path_duration(&absolute_path, scope);
+                (absolute_path.clone(), measurement)
+            };
+
             // Escape single quotes in path by replacing ' with '\''
-            let escaped_path = absolute_path.to_string_lossy().replace("'", "'\\''");
+            let escaped_path = listed_path.to_string_lossy().replace("'", "'\\''");
             content.push_str(&format!("file '{}'\n", escaped_path));
 
             // Without an explicit duration the concat demuxer uses the container
@@ -904,7 +1039,7 @@ impl FFmpeg {
             // only a bitrate estimate and shifts every following timestamp.
             // Authoritative containers keep the demuxer's own duration, and an
             // unmeasurable optional override must not block the merge.
-            match self.measure_duration(&absolute_path) {
+            match measurement {
                 Ok(measured) if measured.concat_override => {
                     content.push_str(&format!("duration {:.6}\n", measured.duration.as_secs_f64()));
                 }
@@ -919,7 +1054,7 @@ impl FFmpeg {
             }
         }
 
-        Ok(content)
+        Ok((content, pinned_files))
     }
 
     /// Get information about all available audio codecs
@@ -1125,14 +1260,15 @@ mod tests {
         let path = temp_dir.path().join("part.mp3");
         generate_headerless_vbr_mp3(&path, 2, 8);
 
-        let first = ffmpeg.get_duration(&path).unwrap();
+        let scope = DurationScope::new();
+        let first = ffmpeg.get_duration_scoped(&path, &scope).unwrap();
         assert!(first.as_secs_f64() > 8.0, "expected ~10s, got {first:?}");
 
         let replacement = temp_dir.path().join("replacement.mp3");
         generate_headerless_vbr_mp3(&replacement, 1, 3);
         std::fs::rename(&replacement, &path).unwrap();
 
-        let second = ffmpeg.get_duration(&path).unwrap();
+        let second = ffmpeg.get_duration_scoped(&path, &scope).unwrap();
         assert!(
             second.as_secs_f64() < 6.0,
             "replaced file must invalidate cached duration, got {second:?}"
@@ -1190,23 +1326,26 @@ mod tests {
         );
         let ffmpeg = FFmpeg::new(real.ffmpeg_path(), script.as_path()).unwrap();
 
-        let fallback = ffmpeg.get_duration(&mp3).unwrap();
+        let scope = DurationScope::new();
+        let fallback = ffmpeg.get_duration_scoped(&mp3, &scope).unwrap();
         assert_eq!(fallback, metadata_duration);
 
-        let content = ffmpeg.create_concat_file_list(&[mp3.as_path()]).unwrap();
+        let pinned = ffmpeg.create_pinned_concat_file_list(&[mp3.as_path()], &scope).unwrap();
         assert!(
-            !content.contains("duration "),
-            "concat must reuse the cached fallback decision: {content}"
+            !pinned.content.contains("duration "),
+            "concat must reuse the cached fallback decision: {}",
+            pinned.content
         );
+        drop(pinned);
 
-        ffmpeg.clear_duration_cache();
-        let retried = ffmpeg.get_duration(&mp3).unwrap();
+        let next_scope = DurationScope::new();
+        let retried = ffmpeg.get_duration_scoped(&mp3, &next_scope).unwrap();
         assert!(
             retried.as_secs_f64() > 8.0,
             "a later merge should retry the packet measurement, got {retried:?}"
         );
-        let content = ffmpeg.create_concat_file_list(&[mp3.as_path()]).unwrap();
-        assert!(content.contains("duration "), "{content}");
+        let pinned = ffmpeg.create_pinned_concat_file_list(&[mp3.as_path()], &next_scope).unwrap();
+        assert!(pinned.content.contains("duration "), "{}", pinned.content);
     }
 
     #[cfg(unix)]
@@ -1260,15 +1399,21 @@ mod tests {
     }
 
     #[test]
-    fn test_packet_timeline_uses_elapsed_span_and_rejects_overflow() {
+    fn test_packet_timeline_uses_elapsed_span_and_rejects_incomplete_rows() {
         let mut timeline = PacketTimeline::default();
         timeline.push_csv_row("5.000000,0.100000");
         timeline.push_csv_row("14.900000,0.100000");
         assert_eq!(timeline.elapsed(), Some(Duration::from_secs_f64(10.0)));
 
-        timeline.push_csv_row("1e30,0.026122");
-        timeline.push_csv_row("N/A,0.026122");
-        assert_eq!(timeline.elapsed(), Some(Duration::from_secs_f64(10.0)));
+        let mut overflow = PacketTimeline::default();
+        overflow.push_csv_row("0.000000,1.000000");
+        overflow.push_csv_row("1e30,0.026122");
+        assert_eq!(overflow.elapsed(), None);
+
+        let mut missing_duration = PacketTimeline::default();
+        missing_duration.push_csv_row("0.000000,1.000000");
+        missing_duration.push_csv_row("1.000000,N/A");
+        assert_eq!(missing_duration.elapsed(), None);
     }
 
     #[test]
@@ -1295,6 +1440,25 @@ mod tests {
             measured, container,
             "authoritative container duration must not be replaced by an absolute packet end"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_pinned_concat_list_uses_live_descriptor_path_after_replacement() {
+        let ffmpeg = create_test_ffmpeg();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("part.mp3");
+        generate_headerless_vbr_mp3(&path, 1, 3);
+
+        let scope = DurationScope::new();
+        let pinned = ffmpeg.create_pinned_concat_file_list(&[path.as_path()], &scope).unwrap();
+        let first_line = pinned.content.lines().next().unwrap();
+        assert!(first_line.contains("/proc/self/fd/"), "{}", pinned.content);
+
+        std::fs::remove_file(&path).unwrap();
+        let descriptor = first_line.trim_start_matches("file '").trim_end_matches('\'');
+        assert!(Path::new(descriptor).exists(), "descriptor must stay pinned after path removal");
+        assert!(pinned.files.len() == 1);
     }
 
     #[test]
