@@ -1,5 +1,6 @@
 use crate::audio::ffmpeg::{
-    DurationScope, FFmpeg, FFmpegError, PinnedSingleInput, configure_child,
+    DurationScope, FFmpeg, FFmpegError, PinnedInputCheck, PinnedSingleInput, configure_child,
+    verify_pinned_inputs,
 };
 use crate::discovery::{AudioFile, AudioFormat};
 use regex::Regex;
@@ -231,6 +232,7 @@ struct PinnedConcatList {
     temp_file: NamedTempFile,
     inputs: Vec<std::fs::File>,
     staged_dirs: Vec<tempfile::TempDir>,
+    checks: Vec<PinnedInputCheck>,
 }
 
 /// Manages audio file merging operations
@@ -370,10 +372,13 @@ impl Merger {
 
         // Pin the inputs for the duration probe and FFmpeg concat open, and keep
         // those handles/link directories alive until FFmpeg exits.
-        let PinnedConcatList { temp_file, inputs, staged_dirs } =
+        let PinnedConcatList { temp_file, inputs, staged_dirs, checks } =
             self.create_concat_file_list(&job.input_files, scope)?;
         // Convert to persisted path to take ownership of cleanup
         let temp_path = temp_file.into_temp_path();
+
+        // Reject an in-place rewrite between manifest creation and FFmpeg spawn.
+        verify_pinned_inputs(&checks).map_err(MergeError::FFmpeg)?;
 
         let mut child_fds = inherited_fds.to_vec();
         #[cfg(target_os = "linux")]
@@ -386,9 +391,18 @@ impl Merger {
         // Execute merge and pass temp_path for cleanup
         let result =
             self.execute_merge(job, Some(&temp_path), target_bitrate, progress_handler, &child_fds);
+        // A descriptor or hard link pins the inode, not its bytes. Reject a
+        // revision rewritten while FFmpeg was reading it before reporting success.
+        let verified = if result.is_ok() {
+            verify_pinned_inputs(&checks).map_err(MergeError::FFmpeg)
+        } else {
+            Ok(())
+        };
         drop(inputs);
         drop(staged_dirs);
-        result
+        let output = result?;
+        verified?;
+        Ok(output)
         // temp_path is dropped here, triggering NamedTempFile cleanup
     }
 
@@ -414,7 +428,12 @@ impl Merger {
 
         debug!("Created concat file list with {} entries", files.len());
 
-        Ok(PinnedConcatList { temp_file, inputs: pinned.files, staged_dirs: pinned.staged_dirs })
+        Ok(PinnedConcatList {
+            temp_file,
+            inputs: pinned.files,
+            staged_dirs: pinned.staged_dirs,
+            checks: pinned.checks,
+        })
     }
 
     /// Execute the actual FFmpeg merge command
@@ -558,6 +577,7 @@ impl Merger {
         output.seek(SeekFrom::Start(0))?;
         output.set_len(0)?;
         std::io::copy(&mut source, output)?;
+        pinned.check.verify().map_err(MergeError::FFmpeg)?;
         Ok(())
     }
 
@@ -596,6 +616,7 @@ impl Merger {
                     e
                 ))
             })?;
+            pinned.check.verify().map_err(MergeError::FFmpeg)?;
 
             info!("Native file copy completed: {}", output_path.display());
         } else {
@@ -636,6 +657,7 @@ impl Merger {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(MergeError::OperationFailed(format!("FFmpeg failed: {}", stderr)));
             }
+            pinned.check.verify().map_err(MergeError::FFmpeg)?;
 
             info!("FFmpeg file copy completed: {}", output_path.display());
         }

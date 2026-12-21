@@ -327,12 +327,46 @@ impl DurationScope {
     }
 }
 
+/// Fingerprint check for one pinned input path. A descriptor or hard link pins
+/// the inode, not its bytes, so the revision is verified before and after use.
+#[derive(Debug)]
+pub(crate) struct PinnedInputCheck {
+    probe_path: PathBuf,
+    expected: FileFingerprint,
+    source_path: PathBuf,
+}
+
+impl PinnedInputCheck {
+    fn new(probe_path: PathBuf, expected: FileFingerprint, source_path: PathBuf) -> Self {
+        Self { probe_path, expected, source_path }
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        let metadata = std::fs::metadata(&self.probe_path).map_err(FFmpegError::IoError)?;
+        if FileFingerprint::from_metadata(&metadata) != self.expected {
+            return Err(FFmpegError::from(MeasureError::InputChanged(self.source_path.clone())));
+        }
+        Ok(())
+    }
+}
+
+/// Reject any pinned input whose contents changed after it was measured.
+pub(crate) fn verify_pinned_inputs(checks: &[PinnedInputCheck]) -> Result<()> {
+    for check in checks {
+        check.verify()?;
+    }
+    Ok(())
+}
+
+type ConcatListParts = (String, Vec<std::fs::File>, Vec<tempfile::TempDir>, Vec<PinnedInputCheck>);
+
 /// Concat-list content plus the open input handles and private links it references.
 #[derive(Debug)]
 pub(crate) struct PinnedConcatFileList {
     pub(crate) content: String,
     pub(crate) files: Vec<std::fs::File>,
     pub(crate) staged_dirs: Vec<tempfile::TempDir>,
+    pub(crate) checks: Vec<PinnedInputCheck>,
 }
 
 /// One input opened and validated against the merge's duration scope, plus the
@@ -342,6 +376,7 @@ pub(crate) struct PinnedSingleInput {
     pub(crate) listed_path: PathBuf,
     pub(crate) file: std::fs::File,
     pub(crate) _staged_dir: Option<tempfile::TempDir>,
+    pub(crate) check: PinnedInputCheck,
 }
 
 /// Kill the probe process tree created with `process_group(0)` and reap it.
@@ -1101,13 +1136,15 @@ impl FFmpeg {
         #[cfg(target_os = "linux")]
         {
             let listed_path = descriptor_path_for_file(&source);
-            Ok(PinnedSingleInput { listed_path, file: source, _staged_dir: None })
+            let check = PinnedInputCheck::new(listed_path.clone(), fingerprint, path.to_path_buf());
+            Ok(PinnedSingleInput { listed_path, file: source, _staged_dir: None, check })
         }
         #[cfg(not(target_os = "linux"))]
         {
             let mut source = source;
             let (listed_path, dir) = stage_private_input(path, &mut source, fingerprint)?;
-            Ok(PinnedSingleInput { listed_path, file: source, _staged_dir: Some(dir) })
+            let check = PinnedInputCheck::new(listed_path.clone(), fingerprint, path.to_path_buf());
+            Ok(PinnedSingleInput { listed_path, file: source, _staged_dir: Some(dir), check })
         }
     }
 
@@ -1138,15 +1175,13 @@ impl FFmpeg {
         #[cfg(not(target_os = "linux"))]
         {
             let mut source = validated;
-            if let Ok((private_path, dir)) = stage_private_input(path, &mut source, fingerprint) {
-                drop(source);
-                let result =
-                    self.measure_duration_with_cache(&private_path, path, fingerprint, scope, &[]);
-                drop(dir);
-                return result;
-            }
+            let (private_path, dir) = stage_private_input(path, &mut source, fingerprint)
+                .map_err(MeasureError::FFmpeg)?;
             drop(source);
-            self.measure_duration_with_cache(path, path, fingerprint, scope, &[])
+            let result =
+                self.measure_duration_with_cache(&private_path, path, fingerprint, scope, &[]);
+            drop(dir);
+            result
         }
     }
 
@@ -1468,7 +1503,7 @@ impl FFmpeg {
     /// Standalone callers get a fresh duration scope and path-based entries.
     pub fn create_concat_file_list<P: AsRef<Path>>(&self, files: &[P]) -> Result<String> {
         let scope = DurationScope::new();
-        let (content, _, _) = self.create_concat_file_list_inner(files, &scope, false)?;
+        let (content, _, _, _) = self.create_concat_file_list_inner(files, &scope, false)?;
         Ok(content)
     }
 
@@ -1479,9 +1514,9 @@ impl FFmpeg {
         files: &[P],
         scope: &DurationScope,
     ) -> Result<PinnedConcatFileList> {
-        let (content, files, staged_dirs) =
+        let (content, files, staged_dirs, checks) =
             self.create_concat_file_list_inner(files, scope, true)?;
-        Ok(PinnedConcatFileList { content, files, staged_dirs })
+        Ok(PinnedConcatFileList { content, files, staged_dirs, checks })
     }
 
     fn create_concat_file_list_inner<P: AsRef<Path>>(
@@ -1489,7 +1524,7 @@ impl FFmpeg {
         files: &[P],
         scope: &DurationScope,
         pin_inputs: bool,
-    ) -> Result<(String, Vec<std::fs::File>, Vec<tempfile::TempDir>)> {
+    ) -> Result<ConcatListParts> {
         if files.is_empty() {
             return Err(FFmpegError::ParseError("Empty file list for concat".to_string()));
         }
@@ -1499,6 +1534,7 @@ impl FFmpeg {
         let mut pinned_files =
             Vec::with_capacity(if pin_mode == ConcatPinMode::Descriptor { files.len() } else { 0 });
         let mut staged_dirs = Vec::new();
+        let mut checks = Vec::new();
 
         for file in files {
             let path = file.as_ref();
@@ -1529,6 +1565,11 @@ impl FFmpeg {
                     let descriptor = descriptor_path_for_file(&pinned);
                     let file_metadata = pinned.metadata().map_err(FFmpegError::IoError)?;
                     let fingerprint = FileFingerprint::from_metadata(&file_metadata);
+                    checks.push(PinnedInputCheck::new(
+                        descriptor.clone(),
+                        fingerprint,
+                        path.to_path_buf(),
+                    ));
                     let measurement =
                         self.measure_file_duration(&descriptor, path, fingerprint, scope, &[fd]);
                     pinned_files.push(pinned);
@@ -1546,6 +1587,11 @@ impl FFmpeg {
                     let (private_path, dir) =
                         stage_private_input(&absolute_path, &mut source, fingerprint)?;
                     drop(source);
+                    checks.push(PinnedInputCheck::new(
+                        private_path.clone(),
+                        fingerprint,
+                        path.to_path_buf(),
+                    ));
                     let measurement =
                         self.measure_file_duration(&private_path, path, fingerprint, scope, &[]);
                     staged_dirs.push(dir);
@@ -1593,7 +1639,9 @@ impl FFmpeg {
             }
         }
 
-        Ok((content, pinned_files, staged_dirs))
+        // Catch in-place rewrites that happened while later inputs were probed.
+        verify_pinned_inputs(&checks)?;
+        Ok((content, pinned_files, staged_dirs, checks))
     }
 
     /// Get information about all available audio codecs
@@ -2144,6 +2192,58 @@ mod tests {
             run_bounded_probe(command, Path::new("ignored"), &[], Duration::from_millis(150));
         assert!(matches!(result, Err(FFmpegError::ExecutionFailed(_))), "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_pinned_concat_detects_in_place_content_change() {
+        let ffmpeg = create_test_ffmpeg();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("part.m4a");
+        generate_sine_m4a(&path, 1);
+
+        let scope = DurationScope::new();
+        let pinned = ffmpeg.create_pinned_concat_file_list(&[path.as_path()], &scope).unwrap();
+        verify_pinned_inputs(&pinned.checks).unwrap();
+
+        std::fs::write(&path, b"rewritten in place").unwrap();
+        let error = verify_pinned_inputs(&pinned.checks).unwrap_err();
+        assert!(
+            matches!(&error, FFmpegError::ExecutionFailed(message) if message.contains("changed")),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pinned_hard_link_check_detects_in_place_content_change() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("input.mp3");
+        std::fs::write(&path, b"payload").unwrap();
+        let mut source = std::fs::File::open(&path).unwrap();
+        let expected = FileFingerprint::from_metadata(&source.metadata().unwrap());
+        let (private_path, _dir) = stage_private_input(&path, &mut source, expected).unwrap();
+
+        let original_meta = std::fs::metadata(&path).unwrap();
+        let staged_meta = std::fs::metadata(&private_path).unwrap();
+        assert_eq!(
+            (original_meta.dev(), original_meta.ino()),
+            (staged_meta.dev(), staged_meta.ino()),
+            "expected same-filesystem hard link for this test"
+        );
+        let check = PinnedInputCheck::new(private_path, expected, path.clone());
+        check.verify().unwrap();
+
+        let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+        file.write_all(b"changed").unwrap();
+        let error = check.verify().unwrap_err();
+        assert!(
+            matches!(&error, FFmpegError::ExecutionFailed(message) if message.contains("changed")),
+            "{error:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]
