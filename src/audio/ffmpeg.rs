@@ -1,9 +1,15 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::{info, trace};
+
+/// Upper bound on a packet-timeline probe so a stalled ffprobe cannot hang a merge.
+const PACKET_PROBE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Errors that can occur when working with FFmpeg
 #[derive(Error, Debug)]
@@ -194,36 +200,69 @@ struct FFprobeStream {
     _extra: std::collections::HashMap<String, serde_json::Value>,
 }
 
+/// Duration measured for one input, plus whether the concat list must override
+/// the demuxer's container-duration estimate.
+#[derive(Debug, Clone, Copy)]
+struct MeasuredDuration {
+    duration: Duration,
+    concat_override: bool,
+}
+
+/// Running packet timeline across every mapped audio stream.
+#[derive(Debug, Default)]
+struct PacketTimeline {
+    earliest_origin: Option<Duration>,
+    latest_end: Option<Duration>,
+}
+
+impl PacketTimeline {
+    /// Consume one `ffprobe -of csv=p=0` row (`pts_time,duration_time`).
+    fn push_csv_row(&mut self, line: &str) {
+        let mut fields = line.split(',');
+        let Some(pts) = fields.next().and_then(|v| v.trim().parse::<f64>().ok()) else {
+            return;
+        };
+        let Some(duration) = fields.next().and_then(|v| v.trim().parse::<f64>().ok()) else {
+            return;
+        };
+        if !pts.is_finite() || !duration.is_finite() || duration < 0.0 {
+            return;
+        }
+
+        let packet_end = pts + duration;
+        if !packet_end.is_finite() || packet_end <= 0.0 {
+            return;
+        }
+        let Ok(end) = Duration::try_from_secs_f64(packet_end) else {
+            return;
+        };
+        self.latest_end = Some(self.latest_end.map_or(end, |current| current.max(end)));
+
+        let origin = pts.max(0.0);
+        if origin.is_finite() {
+            if let Ok(origin) = Duration::try_from_secs_f64(origin) {
+                self.earliest_origin =
+                    Some(self.earliest_origin.map_or(origin, |current| current.min(origin)));
+            }
+        }
+    }
+
+    /// Elapsed span from the earliest packet origin to the latest packet end.
+    fn elapsed(&self) -> Option<Duration> {
+        let latest_end = self.latest_end?;
+        let origin = self.earliest_origin.unwrap_or(Duration::ZERO);
+        let elapsed = latest_end.checked_sub(origin)?;
+        (!elapsed.is_zero()).then_some(elapsed)
+    }
+}
+
 /// Main FFmpeg wrapper struct
 #[derive(Debug, Clone)]
 pub struct FFmpeg {
     ffmpeg_path: PathBuf,
     ffprobe_path: PathBuf,
     version: Option<FFmpegVersion>,
-}
-
-/// Parse `ffprobe -of csv=p=0` packet lines (`pts_time,duration_time`) and
-/// return the latest packet end time.
-fn packet_timeline_end(stdout: &[u8]) -> Option<Duration> {
-    let text = std::str::from_utf8(stdout).ok()?;
-    let mut latest_end: Option<f64> = None;
-
-    for line in text.lines() {
-        let mut fields = line.split(',');
-        let Some(pts) = fields.next().and_then(|v| v.trim().parse::<f64>().ok()) else {
-            continue;
-        };
-        let Some(duration) = fields.next().and_then(|v| v.trim().parse::<f64>().ok()) else {
-            continue;
-        };
-
-        let packet_end = pts + duration;
-        if packet_end.is_finite() && packet_end > 0.0 {
-            latest_end = Some(latest_end.map_or(packet_end, |current| current.max(packet_end)));
-        }
-    }
-
-    latest_end.map(Duration::from_secs_f64)
+    duration_cache: Arc<Mutex<HashMap<PathBuf, MeasuredDuration>>>,
 }
 
 pub trait MetadataProvider: std::fmt::Debug + Send + Sync {
@@ -265,7 +304,12 @@ impl FFmpeg {
             return Err(FFmpegError::BinaryNotFound(ffprobe_path));
         }
 
-        Ok(Self { ffmpeg_path, ffprobe_path, version: None })
+        Ok(Self {
+            ffmpeg_path,
+            ffprobe_path,
+            version: None,
+            duration_cache: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     /// Discover FFmpeg binaries in PATH or common locations
@@ -274,7 +318,12 @@ impl FFmpeg {
         if let Ok(ffmpeg_path) = Self::find_in_path("ffmpeg") {
             if let Ok(ffprobe_path) = Self::find_in_path("ffprobe") {
                 info!("Found FFmpeg in PATH: {}", ffmpeg_path.display());
-                return Ok(Self { ffmpeg_path, ffprobe_path, version: None });
+                return Ok(Self {
+                    ffmpeg_path,
+                    ffprobe_path,
+                    version: None,
+                    duration_cache: Arc::new(Mutex::new(HashMap::new())),
+                });
             }
         }
 
@@ -285,7 +334,12 @@ impl FFmpeg {
 
             if ffmpeg_path.exists() && ffprobe_path.exists() {
                 info!("Found FFmpeg in common location: {}", ffmpeg_path.display());
-                return Ok(Self { ffmpeg_path, ffprobe_path, version: None });
+                return Ok(Self {
+                    ffmpeg_path,
+                    ffprobe_path,
+                    version: None,
+                    duration_cache: Arc::new(Mutex::new(HashMap::new())),
+                });
             }
         }
 
@@ -459,47 +513,148 @@ impl FFmpeg {
     }
 
     /// Get duration of an audio file.
-    ///
-    /// Measures the audio stream from its packet timestamps instead of trusting
-    /// the container duration. Headerless VBR MP3s (no Xing/Info frame) only
-    /// expose a bitrate-and-size estimate in `format.duration`, which can be far
-    /// shorter than the frames FFmpeg actually decodes. The latest packet end is
-    /// the real timeline used for concat offsets and generated chapters.
     pub fn get_duration(&self, path: &Path) -> Result<Duration> {
+        Ok(self.measure_duration(path)?.duration)
+    }
+
+    /// Resolve an input's duration and whether concat needs an explicit override.
+    ///
+    /// Authoritative containers keep their metadata duration. MP3 (which may
+    /// omit Xing/Info and expose only a bitrate estimate) and containers with no
+    /// duration are measured from audio packet timestamps; successful scans are
+    /// cached so chapter generation and concat share one measurement per input.
+    fn measure_duration(&self, path: &Path) -> Result<MeasuredDuration> {
         if !path.exists() {
             return Err(FFmpegError::FileNotFound(path.to_path_buf()));
         }
+        let cache_key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some(cached) =
+            self.duration_cache.lock().ok().and_then(|cache| cache.get(&cache_key).copied())
+        {
+            return Ok(cached);
+        }
 
-        let output = Command::new(&self.ffprobe_path)
+        let metadata = self.get_metadata_impl(path)?;
+        let needs_packet_probe =
+            metadata.format_name.as_deref() == Some("mp3") || metadata.duration.is_none();
+        if !needs_packet_probe {
+            return Ok(MeasuredDuration {
+                duration: metadata.duration.expect("checked above"),
+                concat_override: false,
+            });
+        }
+
+        let measured = if let Some(duration) = self.measure_packet_timeline(path)? {
+            MeasuredDuration { duration, concat_override: true }
+        } else {
+            let duration =
+                metadata.duration.ok_or_else(|| FFmpegError::NoAudioStream(path.to_path_buf()))?;
+            MeasuredDuration { duration, concat_override: false }
+        };
+
+        if measured.concat_override {
+            if let Ok(mut cache) = self.duration_cache.lock() {
+                cache.insert(cache_key, measured);
+            }
+        }
+        Ok(measured)
+    }
+
+    /// Stream packet timestamps from ffprobe and reduce them to an elapsed span.
+    fn measure_packet_timeline(&self, path: &Path) -> Result<Option<Duration>> {
+        let mut child = Command::new(&self.ffprobe_path)
             .args([
                 "-v",
                 "error",
                 "-select_streams",
-                "a:0",
+                "a",
                 "-show_entries",
                 "packet=pts_time,duration_time",
                 "-of",
                 "csv=p=0",
             ])
             .arg(path)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| FFmpegError::ExecutionFailed(e.to_string()))?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = child.stdout.take().ok_or_else(|| {
+            FFmpegError::ExecutionFailed("ffprobe stdout unavailable".to_string())
+        })?;
+        let stderr = child.stderr.take();
+
+        let stdout_reader = std::thread::spawn(move || {
+            let mut timeline = PacketTimeline::default();
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                timeline.push_csv_row(&line?);
+            }
+            Ok::<_, std::io::Error>(timeline)
+        });
+
+        let stderr_reader = std::thread::spawn(move || {
+            const MAX_STDERR_BYTES: usize = 8 * 1024;
+            let mut captured = Vec::new();
+            if let Some(stderr) = stderr {
+                let mut reader = BufReader::new(stderr);
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if captured.len() < MAX_STDERR_BYTES {
+                                let take = (MAX_STDERR_BYTES - captured.len()).min(n);
+                                captured.extend_from_slice(&buf[..take]);
+                            }
+                        }
+                    }
+                }
+            }
+            captured
+        });
+
+        let deadline = Instant::now() + PACKET_PROBE_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_reader.join();
+                        let _ = stderr_reader.join();
+                        return Err(FFmpegError::ExecutionFailed(format!(
+                            "ffprobe packet probe timed out for {}",
+                            path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(FFmpegError::IoError(e));
+                }
+            }
+        };
+
+        let stdout_result = stdout_reader
+            .join()
+            .map_err(|_| FFmpegError::ExecutionFailed("ffprobe stdout reader panicked".into()))?;
+        let stderr = stderr_reader.join().unwrap_or_default();
+
+        if !status.success() {
             return Err(FFmpegError::NonZeroExit {
-                code: output.status.code().unwrap_or(-1),
-                stderr: stderr.to_string(),
+                code: status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
             });
         }
 
-        if let Some(duration) = packet_timeline_end(&output.stdout) {
-            return Ok(duration);
-        }
-
-        // Formats without per-packet timestamps fall back to probed metadata.
-        let metadata = self.get_metadata_impl(path)?;
-        metadata.duration.ok_or_else(|| FFmpegError::NoAudioStream(path.to_path_buf()))
+        let timeline = stdout_result.map_err(FFmpegError::IoError)?;
+        Ok(timeline.elapsed())
     }
 
     /// Detect silence periods in an audio file
@@ -625,8 +780,11 @@ impl FFmpeg {
             // Without an explicit duration the concat demuxer uses the container
             // duration to offset the next file; for headerless VBR MP3s that is
             // only a bitrate estimate and shifts every following timestamp.
-            let duration = self.get_duration(&absolute_path)?;
-            content.push_str(&format!("duration {:.6}\n", duration.as_secs_f64()));
+            // Authoritative containers keep the demuxer's own duration.
+            let measured = self.measure_duration(&absolute_path)?;
+            if measured.concat_override {
+                content.push_str(&format!("duration {:.6}\n", measured.duration.as_secs_f64()));
+            }
         }
 
         Ok(content)
@@ -701,6 +859,29 @@ mod tests {
             .status()
             .expect("Failed to run FFmpeg");
         assert!(status.success(), "FFmpeg should generate test MP3");
+    }
+
+    fn generate_sine_m4a(path: &Path, duration_secs: u32) {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=1000:duration={}", duration_secs),
+                "-acodec",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-y",
+            ])
+            .arg(path)
+            .status()
+            .expect("Failed to run FFmpeg");
+        assert!(status.success(), "FFmpeg should generate test M4A");
     }
 
     fn generate_headerless_vbr_mp3(path: &Path, noise_secs: u32, silence_secs: u32) {
@@ -794,6 +975,58 @@ mod tests {
         assert_eq!(range.start, 10.0);
         assert_eq!(range.end, 20.0);
         assert_eq!(range.duration(), 10.0);
+    }
+
+    #[test]
+    fn test_packet_timeline_uses_elapsed_span_and_rejects_overflow() {
+        let mut timeline = PacketTimeline::default();
+        timeline.push_csv_row("5.000000,0.100000");
+        timeline.push_csv_row("14.900000,0.100000");
+        assert_eq!(timeline.elapsed(), Some(Duration::from_secs_f64(10.0)));
+
+        timeline.push_csv_row("1e30,0.026122");
+        timeline.push_csv_row("N/A,0.026122");
+        assert_eq!(timeline.elapsed(), Some(Duration::from_secs_f64(10.0)));
+    }
+
+    #[test]
+    fn test_get_duration_positive_start_authoritative_container() {
+        let ffmpeg = create_test_ffmpeg();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let base = temp_dir.path().join("base.m4a");
+        let offset = temp_dir.path().join("offset.m4a");
+        generate_sine_m4a(&base, 5);
+
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-itsoffset", "5", "-i"])
+            .arg(&base)
+            .args(["-c", "copy", "-y"])
+            .arg(&offset)
+            .status()
+            .expect("Failed to run FFmpeg");
+        assert!(status.success(), "FFmpeg should generate offset M4A");
+
+        let container = ffmpeg.get_metadata(&offset).unwrap().duration.unwrap();
+        assert!(container < Duration::from_secs(6), "unexpected fixture duration: {container:?}");
+        let measured = ffmpeg.get_duration(&offset).unwrap();
+        assert_eq!(
+            measured, container,
+            "authoritative container duration must not be replaced by an absolute packet end"
+        );
+    }
+
+    #[test]
+    fn test_create_concat_file_list_leaves_authoritative_container_alone() {
+        let ffmpeg = create_test_ffmpeg();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file = temp_dir.path().join("audio.m4a");
+        generate_sine_m4a(&file, 1);
+
+        let content = ffmpeg.create_concat_file_list(&[file]).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 1, "authoritative container should use the demuxer duration");
+        assert!(lines[0].starts_with("file '"));
+        assert!(!content.contains("duration "));
     }
 
     #[test]
