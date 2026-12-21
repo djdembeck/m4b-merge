@@ -314,13 +314,19 @@ impl Merger {
             target_bitrate
         );
 
+        // Single-file jobs copy directly and never read a concat list. Avoid
+        // probing the input for durations before that native copy.
+        if job.input_files.len() == 1 {
+            return self.execute_merge(job, None, target_bitrate, progress_handler);
+        }
+
         // Create temporary concat file list
         let temp_file = self.create_concat_file_list(&job.input_files)?;
         // Convert to persisted path to take ownership of cleanup
         let temp_path = temp_file.into_temp_path();
 
         // Execute merge and pass temp_path for cleanup
-        self.execute_merge(job, &temp_path, target_bitrate, progress_handler)
+        self.execute_merge(job, Some(&temp_path), target_bitrate, progress_handler)
         // temp_path is dropped here, triggering NamedTempFile cleanup
     }
 
@@ -345,7 +351,7 @@ impl Merger {
     fn execute_merge(
         &self,
         job: &MergeJob,
-        concat_list_path: &Path,
+        concat_list_path: Option<&Path>,
         target_bitrate: Option<u32>,
         progress_handler: &dyn ProgressHandler,
     ) -> Result<PathBuf> {
@@ -374,6 +380,9 @@ impl Merger {
         }
 
         // Add concat demuxer input
+        let concat_list_path = concat_list_path.ok_or_else(|| {
+            MergeError::OperationFailed("Multi-file merge requires a concat list".into())
+        })?;
         cmd.arg("-f").arg("concat").arg("-safe").arg("0").arg("-i").arg(concat_list_path);
 
         // For multi-file concat operations, only map audio streams to avoid

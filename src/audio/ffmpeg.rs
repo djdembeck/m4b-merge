@@ -202,6 +202,30 @@ pub struct FFmpeg {
     version: Option<FFmpegVersion>,
 }
 
+/// Parse `ffprobe -of csv=p=0` packet lines (`pts_time,duration_time`) and
+/// return the latest packet end time.
+fn packet_timeline_end(stdout: &[u8]) -> Option<Duration> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let mut latest_end: Option<f64> = None;
+
+    for line in text.lines() {
+        let mut fields = line.split(',');
+        let Some(pts) = fields.next().and_then(|v| v.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(duration) = fields.next().and_then(|v| v.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+
+        let packet_end = pts + duration;
+        if packet_end.is_finite() && packet_end > 0.0 {
+            latest_end = Some(latest_end.map_or(packet_end, |current| current.max(packet_end)));
+        }
+    }
+
+    latest_end.map(Duration::from_secs_f64)
+}
+
 pub trait MetadataProvider: std::fmt::Debug + Send + Sync {
     fn get_metadata(&self, path: &Path) -> Result<AudioMetadata>;
 }
@@ -434,9 +458,47 @@ impl FFmpeg {
         self.get_metadata_impl(path)
     }
 
-    /// Get duration of an audio file
+    /// Get duration of an audio file.
+    ///
+    /// Measures the audio stream from its packet timestamps instead of trusting
+    /// the container duration. Headerless VBR MP3s (no Xing/Info frame) only
+    /// expose a bitrate-and-size estimate in `format.duration`, which can be far
+    /// shorter than the frames FFmpeg actually decodes. The latest packet end is
+    /// the real timeline used for concat offsets and generated chapters.
     pub fn get_duration(&self, path: &Path) -> Result<Duration> {
-        let metadata = self.get_metadata(path)?;
+        if !path.exists() {
+            return Err(FFmpegError::FileNotFound(path.to_path_buf()));
+        }
+
+        let output = Command::new(&self.ffprobe_path)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "packet=pts_time,duration_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()
+            .map_err(|e| FFmpegError::ExecutionFailed(e.to_string()))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(FFmpegError::NonZeroExit {
+                code: output.status.code().unwrap_or(-1),
+                stderr: stderr.to_string(),
+            });
+        }
+
+        if let Some(duration) = packet_timeline_end(&output.stdout) {
+            return Ok(duration);
+        }
+
+        // Formats without per-packet timestamps fall back to probed metadata.
+        let metadata = self.get_metadata_impl(path)?;
         metadata.duration.ok_or_else(|| FFmpegError::NoAudioStream(path.to_path_buf()))
     }
 
@@ -559,6 +621,12 @@ impl FFmpeg {
             // Escape single quotes in path by replacing ' with '\''
             let escaped_path = absolute_path.to_string_lossy().replace("'", "'\\''");
             content.push_str(&format!("file '{}'\n", escaped_path));
+
+            // Without an explicit duration the concat demuxer uses the container
+            // duration to offset the next file; for headerless VBR MP3s that is
+            // only a bitrate estimate and shifts every following timestamp.
+            let duration = self.get_duration(&absolute_path)?;
+            content.push_str(&format!("duration {:.6}\n", duration.as_secs_f64()));
         }
 
         Ok(content)
@@ -607,11 +675,59 @@ impl FFmpeg {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use tempfile::NamedTempFile;
 
     fn create_test_ffmpeg() -> FFmpeg {
         FFmpeg::discover().expect("FFmpeg should be available for tests")
+    }
+
+    fn generate_sine_mp3(path: &Path, duration_secs: u32) {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=1000:duration={}", duration_secs),
+                "-acodec",
+                "libmp3lame",
+                "-b:a",
+                "128k",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-y",
+            ])
+            .arg(path)
+            .status()
+            .expect("Failed to run FFmpeg");
+        assert!(status.success(), "FFmpeg should generate test MP3");
+    }
+
+    fn generate_headerless_vbr_mp3(path: &Path, noise_secs: u32, silence_secs: u32) {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("anoisesrc=r=44100:d={}:seed=1", noise_secs),
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("anullsrc=r=44100:cl=mono:d={}", silence_secs),
+                "-filter_complex",
+                "[0:a][1:a]concat=n=2:v=0:a=1",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "0",
+                "-write_xing",
+                "0",
+                "-y",
+            ])
+            .arg(path)
+            .status()
+            .expect("Failed to run FFmpeg");
+        assert!(status.success(), "FFmpeg should generate headerless VBR MP3");
     }
 
     /// Build a path relative to `from` that points at `to` (both absolute).
@@ -684,13 +800,13 @@ mod tests {
     fn test_create_concat_file_list() {
         let ffmpeg = create_test_ffmpeg();
 
-        // Create temporary files
-        let mut temp_file1 = NamedTempFile::new().unwrap();
-        let mut temp_file2 = NamedTempFile::new().unwrap();
-        writeln!(temp_file1, "test1").unwrap();
-        writeln!(temp_file2, "test2").unwrap();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file1 = temp_dir.path().join("one.mp3");
+        let file2 = temp_dir.path().join("two.mp3");
+        generate_sine_mp3(&file1, 1);
+        generate_sine_mp3(&file2, 1);
 
-        let files = vec![temp_file1.path(), temp_file2.path()];
+        let files = vec![file1.as_path(), file2.as_path()];
         let result = ffmpeg.create_concat_file_list(&files);
 
         assert!(result.is_ok());
@@ -698,10 +814,42 @@ mod tests {
         assert!(content.contains("file '"));
         // Canonicalize expectations: create_concat_file_list emits canonical paths,
         // which differ from the raw tempdir path when TMPDIR traverses a symlink.
-        let canon1 = temp_file1.path().canonicalize().unwrap();
-        let canon2 = temp_file2.path().canonicalize().unwrap();
-        assert!(content.contains(&canon1.to_string_lossy().to_string()));
-        assert!(content.contains(&canon2.to_string_lossy().to_string()));
+        let canon1 = file1.canonicalize().unwrap();
+        let canon2 = file2.canonicalize().unwrap();
+        assert!(content.contains(&format!("file '{}'", canon1.to_string_lossy())));
+        assert!(content.contains(&format!("file '{}'", canon2.to_string_lossy())));
+
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].starts_with("file '"));
+        assert!(lines[1].starts_with("duration "));
+        assert!(lines[2].starts_with("file '"));
+        assert!(lines[3].starts_with("duration "));
+    }
+
+    #[test]
+    fn test_get_duration_headerless_vbr_mp3() {
+        let ffmpeg = create_test_ffmpeg();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("headerless-vbr.mp3");
+        generate_headerless_vbr_mp3(&path, 2, 8);
+
+        // The container duration is a bitrate estimate for this fixture and is
+        // far shorter than the decoded audio.
+        let container_duration =
+            ffmpeg.get_metadata(&path).unwrap().duration.unwrap().as_secs_f64();
+        assert!(
+            container_duration < 8.0,
+            "fixture should expose an underestimated container duration, got {}",
+            container_duration
+        );
+
+        let measured = ffmpeg.get_duration(&path).unwrap().as_secs_f64();
+        assert!(
+            (measured - 10.0).abs() < 0.2,
+            "measured duration should match decoded audio (~10s), got {}",
+            measured
+        );
     }
 
     #[test]
@@ -725,8 +873,8 @@ mod tests {
         std::fs::create_dir_all(&audiobooks_dir).unwrap();
         let file1 = audiobooks_dir.join("01.mp3");
         let file2 = audiobooks_dir.join("02.mp3");
-        std::fs::write(&file1, b"test1").unwrap();
-        std::fs::write(&file2, b"test2").unwrap();
+        generate_sine_mp3(&file1, 1);
+        generate_sine_mp3(&file2, 1);
 
         let cwd = std::env::current_dir().unwrap();
         let rel1 = relative_path(&cwd, &file1);
