@@ -2176,20 +2176,10 @@ impl Processor {
                 .map(|()| crate::merge::MergeMode::Copy);
         }
         let fd = staged_file.as_raw_fd();
-        // SAFETY: the File owns fd for this entire synchronous merge.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
-            return Err(MergeError::Io(std::io::Error::last_os_error()));
-        }
         let job = MergeJob::new(files.to_vec(), PathBuf::from(format!("/proc/self/fd/{fd}")))
             .with_threads(self.config.num_cpus)
             .with_format("mp4");
-        let result = self.merger.merge_scoped(&job, duration_scope).map(|_| job.mode);
-        let restored = unsafe { libc::fcntl(fd, libc::F_SETFD, flags) };
-        if restored < 0 {
-            return Err(MergeError::Io(std::io::Error::last_os_error()));
-        }
-        result
+        self.merger.merge_scoped_inheriting(&job, duration_scope, &[fd]).map(|_| job.mode)
     }
 
     /// Descriptor-bound merge with the no-unlink failure policy: a merge
@@ -3326,6 +3316,7 @@ impl Processor {
             }
         }
 
+        duration_scope.seal();
         let generated = crate::chapters::generate_chapters_from_durations(&durations);
         if !generated.is_empty() {
             info!("Generated {} chapters from {} input tracks", generated.len(), durations.len());

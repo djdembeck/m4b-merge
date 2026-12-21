@@ -1,4 +1,4 @@
-use crate::audio::ffmpeg::{DurationScope, FFmpeg, FFmpegError};
+use crate::audio::ffmpeg::{DurationScope, FFmpeg, FFmpegError, configure_child};
 use crate::discovery::{AudioFile, AudioFormat};
 use regex::Regex;
 use std::io::{BufRead, BufReader};
@@ -228,6 +228,7 @@ impl ProgressHandler for NoOpProgressHandler {
 struct PinnedConcatList {
     temp_file: NamedTempFile,
     inputs: Vec<std::fs::File>,
+    staged_dirs: Vec<tempfile::TempDir>,
 }
 
 /// Manages audio file merging operations
@@ -301,13 +302,24 @@ impl Merger {
         progress_handler: &dyn ProgressHandler,
     ) -> Result<PathBuf> {
         let scope = DurationScope::new();
-        self.merge_with_progress_scoped(job, progress_handler, &scope)
+        self.merge_with_progress_scoped(job, progress_handler, &scope, &[])
     }
 
     /// Execute a merge job while sharing duration decisions from the caller's
     /// chapter generation scope.
     pub(crate) fn merge_scoped(&self, job: &MergeJob, scope: &DurationScope) -> Result<PathBuf> {
-        self.merge_with_progress_scoped(job, &NoOpProgressHandler, scope)
+        self.merge_with_progress_scoped(job, &NoOpProgressHandler, scope, &[])
+    }
+
+    /// Execute a merge job while also making explicit descriptors inheritable
+    /// only by the final FFmpeg child (Linux job staging output).
+    pub(crate) fn merge_scoped_inheriting(
+        &self,
+        job: &MergeJob,
+        scope: &DurationScope,
+        inherited_fds: &[i32],
+    ) -> Result<PathBuf> {
+        self.merge_with_progress_scoped(job, &NoOpProgressHandler, scope, inherited_fds)
     }
 
     fn merge_with_progress_scoped(
@@ -315,6 +327,7 @@ impl Merger {
         job: &MergeJob,
         progress_handler: &dyn ProgressHandler,
         scope: &DurationScope,
+        inherited_fds: &[i32],
     ) -> Result<PathBuf> {
         // Validate job
         job.validate()?;
@@ -338,19 +351,29 @@ impl Merger {
         // Single-file jobs copy directly and never read a concat list. Avoid
         // probing the input for durations before that native copy.
         if job.input_files.len() == 1 {
-            return self.execute_merge(job, None, target_bitrate, progress_handler);
+            return self.execute_merge(job, None, target_bitrate, progress_handler, inherited_fds);
         }
 
         // Pin the inputs for the duration probe and FFmpeg concat open, and keep
-        // those descriptors alive until FFmpeg exits.
-        let PinnedConcatList { temp_file, inputs } =
+        // those handles/link directories alive until FFmpeg exits.
+        let PinnedConcatList { temp_file, inputs, staged_dirs } =
             self.create_concat_file_list(&job.input_files, scope)?;
         // Convert to persisted path to take ownership of cleanup
         let temp_path = temp_file.into_temp_path();
 
+        let mut child_fds = inherited_fds.to_vec();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            child_fds.extend(inputs.iter().map(|file| file.as_raw_fd()));
+        }
+        let _ = &inputs;
+
         // Execute merge and pass temp_path for cleanup
-        let result = self.execute_merge(job, Some(&temp_path), target_bitrate, progress_handler);
+        let result =
+            self.execute_merge(job, Some(&temp_path), target_bitrate, progress_handler, &child_fds);
         drop(inputs);
+        drop(staged_dirs);
         result
         // temp_path is dropped here, triggering NamedTempFile cleanup
     }
@@ -377,7 +400,7 @@ impl Merger {
 
         debug!("Created concat file list with {} entries", files.len());
 
-        Ok(PinnedConcatList { temp_file, inputs: pinned.files })
+        Ok(PinnedConcatList { temp_file, inputs: pinned.files, staged_dirs: pinned.staged_dirs })
     }
 
     /// Execute the actual FFmpeg merge command
@@ -387,6 +410,7 @@ impl Merger {
         concat_list_path: Option<&Path>,
         target_bitrate: Option<u32>,
         progress_handler: &dyn ProgressHandler,
+        inherited_fds: &[i32],
     ) -> Result<PathBuf> {
         // Ensure output directory exists
         if let Some(parent) = job.output_path.parent() {
@@ -401,6 +425,7 @@ impl Merger {
                 target_bitrate,
                 job.output_format,
                 progress_handler,
+                inherited_fds,
             );
         }
 
@@ -446,6 +471,7 @@ impl Merger {
         // Add output path (overwrite if exists)
         cmd.arg("-y").arg(&job.output_path);
 
+        configure_child(&mut cmd, inherited_fds, false);
         let progress_regex = get_progress_regex();
 
         debug!("Running FFmpeg command: {:?}", cmd);
@@ -538,6 +564,7 @@ impl Merger {
         target_bitrate: Option<u32>,
         output_format: Option<&str>,
         progress_handler: &dyn ProgressHandler,
+        inherited_fds: &[i32],
     ) -> Result<PathBuf> {
         info!("Copying single file: {} -> {}", file.path.display(), output_path.display());
 
@@ -581,6 +608,7 @@ impl Merger {
             }
             cmd.arg("-y").arg(output_path);
 
+            configure_child(&mut cmd, inherited_fds, false);
             let output = cmd.output().map_err(|e| {
                 MergeError::OperationFailed(format!("Failed to execute FFmpeg: {}", e))
             })?;
