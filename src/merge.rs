@@ -609,6 +609,18 @@ impl Merger {
 
             // Copy from the validated handle rather than reopening the pathname.
             pinned.file.seek(SeekFrom::Start(0))?;
+            let source_permissions = pinned.file.metadata()?.permissions();
+            #[cfg(unix)]
+            let mut output = {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(source_permissions.mode() & 0o7777)
+                    .open(output_path)?
+            };
+            #[cfg(not(unix))]
             let mut output = std::fs::File::create(output_path)?;
             std::io::copy(&mut pinned.file, &mut output).map_err(|e| {
                 MergeError::OperationFailed(format!(
@@ -617,6 +629,7 @@ impl Merger {
                     e
                 ))
             })?;
+            output.set_permissions(source_permissions)?;
             pinned.check.verify().map_err(MergeError::FFmpeg)?;
 
             info!("Native file copy completed: {}", output_path.display());
@@ -1166,6 +1179,29 @@ mod tests {
         let merged = merger.merge(&job).unwrap();
         assert_eq!(merged, output);
         assert!(output.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_single_file_native_copy_preserves_input_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let ffmpeg_bin = temp_dir.path().join("ffmpeg");
+        let ffprobe_bin = temp_dir.path().join("ffprobe");
+        std::fs::write(&ffmpeg_bin, b"").unwrap();
+        std::fs::write(&ffprobe_bin, b"").unwrap();
+        let ffmpeg = Arc::new(FFmpeg::new(&ffmpeg_bin, &ffprobe_bin).unwrap());
+        let merger = Merger::new(ffmpeg);
+
+        let input = create_test_audio_file(&temp_dir, "private.m4a", b"private audio");
+        std::fs::set_permissions(&input.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let output = temp_dir.path().join("copy.m4b");
+        let job = MergeJob::new(vec![input], output.clone());
+        merger.merge(&job).unwrap();
+
+        let mode = std::fs::metadata(&output).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "output mode {mode:o} must match input mode");
     }
 
     #[cfg(unix)]

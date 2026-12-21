@@ -499,7 +499,7 @@ fn stage_private_input(
     path: &Path,
     source: &mut std::fs::File,
     expected: FileFingerprint,
-) -> Result<(PathBuf, tempfile::TempDir)> {
+) -> Result<(PathBuf, tempfile::TempDir, FileFingerprint)> {
     use std::io::{Seek, SeekFrom};
     let dir = tempfile::Builder::new()
         .prefix("m4b-merge-pin-")
@@ -530,6 +530,7 @@ fn stage_private_input(
                 path.display()
             )));
         }
+        Ok((dest, dir, expected))
     } else {
         // Cross-device, unsupported, or symlinked hard links: copy from the
         // already-opened source handle so the staged revision matches it.
@@ -540,6 +541,13 @@ fn stage_private_input(
             .open(&dest)
             .map_err(FFmpegError::IoError)?;
         std::io::copy(source, &mut out).map_err(FFmpegError::IoError)?;
+        let source_metadata = source.metadata().map_err(FFmpegError::IoError)?;
+        if FileFingerprint::from_metadata(&source_metadata) != expected {
+            return Err(FFmpegError::ExecutionFailed(format!(
+                "source changed while staging concat input: {}",
+                path.display()
+            )));
+        }
         let staged = open_staged_input(&dest)?;
         let metadata = staged.metadata().map_err(FFmpegError::IoError)?;
         if metadata.len() != expected.len {
@@ -548,8 +556,9 @@ fn stage_private_input(
                 path.display()
             )));
         }
+        let staged_fingerprint = FileFingerprint::from_metadata(&metadata);
+        Ok((dest, dir, staged_fingerprint))
     }
-    Ok((dest, dir))
 }
 
 /// Stable cache key for the caller-visible input path, independent of symlink targets.
@@ -1142,8 +1151,10 @@ impl FFmpeg {
         #[cfg(not(target_os = "linux"))]
         {
             let mut source = source;
-            let (listed_path, dir) = stage_private_input(path, &mut source, fingerprint)?;
-            let check = PinnedInputCheck::new(listed_path.clone(), fingerprint, path.to_path_buf());
+            let (listed_path, dir, staged_fingerprint) =
+                stage_private_input(path, &mut source, fingerprint)?;
+            let check =
+                PinnedInputCheck::new(listed_path.clone(), staged_fingerprint, path.to_path_buf());
             Ok(PinnedSingleInput { listed_path, file: source, _staged_dir: Some(dir), check })
         }
     }
@@ -1175,7 +1186,7 @@ impl FFmpeg {
         #[cfg(not(target_os = "linux"))]
         {
             let mut source = validated;
-            let (private_path, dir) = stage_private_input(path, &mut source, fingerprint)
+            let (private_path, dir, _) = stage_private_input(path, &mut source, fingerprint)
                 .map_err(MeasureError::FFmpeg)?;
             drop(source);
             let result =
@@ -1584,12 +1595,12 @@ impl FFmpeg {
                     let mut source = open_pinned_input(&absolute_path)?;
                     let source_metadata = source.metadata().map_err(FFmpegError::IoError)?;
                     let fingerprint = FileFingerprint::from_metadata(&source_metadata);
-                    let (private_path, dir) =
+                    let (private_path, dir, staged_fingerprint) =
                         stage_private_input(&absolute_path, &mut source, fingerprint)?;
                     drop(source);
                     checks.push(PinnedInputCheck::new(
                         private_path.clone(),
-                        fingerprint,
+                        staged_fingerprint,
                         path.to_path_buf(),
                     ));
                     let measurement =
@@ -2125,7 +2136,7 @@ mod tests {
         std::fs::write(&path, b"payload").unwrap();
         let mut source = std::fs::File::open(&path).unwrap();
         let expected = FileFingerprint::from_metadata(&source.metadata().unwrap());
-        let (private_path, dir) = stage_private_input(&path, &mut source, expected).unwrap();
+        let (private_path, dir, _) = stage_private_input(&path, &mut source, expected).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(std::fs::read(&private_path).unwrap(), b"payload");
         drop(dir);
@@ -2142,8 +2153,11 @@ mod tests {
         let expected = FileFingerprint::from_metadata(&source.metadata().unwrap());
         std::fs::remove_file(&path).unwrap();
 
-        let (private_path, _dir) = stage_private_input(&path, &mut source, expected).unwrap();
+        let (private_path, _dir, staged_fingerprint) =
+            stage_private_input(&path, &mut source, expected).unwrap();
         assert_eq!(std::fs::read(&private_path).unwrap(), b"payload");
+        let check = PinnedInputCheck::new(private_path.clone(), staged_fingerprint, path.clone());
+        check.verify().unwrap();
     }
 
     #[cfg(unix)]
@@ -2160,7 +2174,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&other, &path).unwrap();
 
-        let (private_path, _dir) = stage_private_input(&path, &mut source, expected).unwrap();
+        let (private_path, _dir, _) = stage_private_input(&path, &mut source, expected).unwrap();
         assert!(
             !std::fs::symlink_metadata(&private_path).unwrap().file_type().is_symlink(),
             "staged entry must be a regular copy, not a symlink"
@@ -2225,7 +2239,8 @@ mod tests {
         std::fs::write(&path, b"payload").unwrap();
         let mut source = std::fs::File::open(&path).unwrap();
         let expected = FileFingerprint::from_metadata(&source.metadata().unwrap());
-        let (private_path, _dir) = stage_private_input(&path, &mut source, expected).unwrap();
+        let (private_path, _dir, staged_fingerprint) =
+            stage_private_input(&path, &mut source, expected).unwrap();
 
         let original_meta = std::fs::metadata(&path).unwrap();
         let staged_meta = std::fs::metadata(&private_path).unwrap();
@@ -2234,7 +2249,7 @@ mod tests {
             (staged_meta.dev(), staged_meta.ino()),
             "expected same-filesystem hard link for this test"
         );
-        let check = PinnedInputCheck::new(private_path, expected, path.clone());
+        let check = PinnedInputCheck::new(private_path, staged_fingerprint, path.clone());
         check.verify().unwrap();
 
         let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
