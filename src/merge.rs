@@ -596,6 +596,7 @@ impl Merger {
         let output_path = &job.output_path;
         let output_format = job.output_format;
         info!("Copying single file: {} -> {}", file.path.display(), output_path.display());
+        reject_single_file_output_alias(file, &pinned, output_path)?;
 
         // Fast path: Use native file copy for single-file Copy mode (no transcoding needed)
         if target_bitrate.is_none() {
@@ -690,6 +691,42 @@ impl Merger {
     pub fn recommended_bitrate(&self, files: &[AudioFile]) -> u32 {
         self.detect_bitrate(files).unwrap_or(DEFAULT_AAC_BITRATE_KBPS)
     }
+}
+
+/// Reject a single-file output path that resolves to the pinned input inode.
+/// Creating or truncating such an output would destroy the source before copy.
+fn reject_single_file_output_alias(
+    _file: &AudioFile,
+    pinned: &PinnedSingleInput,
+    output_path: &Path,
+) -> Result<()> {
+    let input_metadata = pinned.file.metadata()?;
+    let Ok(output_metadata) = std::fs::metadata(output_path) else {
+        return Ok(());
+    };
+
+    #[cfg(unix)]
+    let aliases = {
+        use std::os::unix::fs::MetadataExt;
+        input_metadata.dev() == output_metadata.dev()
+            && input_metadata.ino() == output_metadata.ino()
+    };
+    #[cfg(not(unix))]
+    let aliases = {
+        let _ = (&input_metadata, &output_metadata);
+        match (_file.path.canonicalize(), output_path.canonicalize()) {
+            (Ok(input), Ok(output)) => input == output,
+            _ => false,
+        }
+    };
+
+    if aliases {
+        return Err(MergeError::OperationFailed(format!(
+            "Single-file output path aliases input file: {}",
+            output_path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Parse FFmpeg time format (HH:MM:SS.xx) to Duration
@@ -1103,6 +1140,29 @@ mod tests {
         let error = merger.copy_single_file_into(&file, &mut staged, &scope).unwrap_err();
         assert!(error.to_string().contains("changed"), "{error}");
         assert_eq!(std::fs::metadata(&staged_path).unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_single_file_native_copy_rejects_output_aliasing_input() {
+        let temp_dir = TempDir::new().unwrap();
+        let ffmpeg_bin = temp_dir.path().join("ffmpeg");
+        let ffprobe_bin = temp_dir.path().join("ffprobe");
+        std::fs::write(&ffmpeg_bin, b"").unwrap();
+        std::fs::write(&ffprobe_bin, b"").unwrap();
+        let ffmpeg = Arc::new(FFmpeg::new(&ffmpeg_bin, &ffprobe_bin).unwrap());
+        let merger = Merger::new(ffmpeg);
+
+        let input = create_test_audio_file(&temp_dir, "input.m4a", b"original audio");
+        let hard_link = temp_dir.path().join("alias.m4a");
+        std::fs::hard_link(&input.path, &hard_link).unwrap();
+
+        for output in [input.path.clone(), hard_link] {
+            let job = MergeJob::new(vec![input.clone()], output);
+            let error = merger.merge(&job).unwrap_err();
+            assert!(error.to_string().contains("aliases"), "{error}");
+            assert_eq!(std::fs::read(&input.path).unwrap(), b"original audio");
+        }
     }
 
     #[test]
