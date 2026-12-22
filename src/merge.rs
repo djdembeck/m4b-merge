@@ -1,4 +1,7 @@
-use crate::audio::ffmpeg::{FFmpeg, FFmpegError};
+use crate::audio::ffmpeg::{
+    DurationScope, FFmpeg, FFmpegError, PinnedInputCheck, PinnedSingleInput, configure_child,
+    verify_pinned_inputs,
+};
 use crate::discovery::{AudioFile, AudioFormat};
 use regex::Regex;
 use std::io::{BufRead, BufReader};
@@ -225,6 +228,13 @@ impl ProgressHandler for NoOpProgressHandler {
     fn on_progress(&self, _progress: MergeProgress) {}
 }
 
+struct PinnedConcatList {
+    temp_file: NamedTempFile,
+    inputs: Vec<std::fs::File>,
+    staged_dirs: Vec<tempfile::TempDir>,
+    checks: Vec<PinnedInputCheck>,
+}
+
 /// Manages audio file merging operations
 #[derive(Clone)]
 pub struct Merger {
@@ -289,11 +299,39 @@ impl Merger {
         self.merge_with_progress(job, &NoOpProgressHandler)
     }
 
-    /// Execute a merge job with progress reporting
+    /// Execute a merge job with progress reporting.
     pub fn merge_with_progress(
         &self,
         job: &MergeJob,
         progress_handler: &dyn ProgressHandler,
+    ) -> Result<PathBuf> {
+        let scope = DurationScope::new();
+        self.merge_with_progress_scoped(job, progress_handler, &scope, &[])
+    }
+
+    /// Execute a merge job while sharing duration decisions from the caller's
+    /// chapter generation scope.
+    pub(crate) fn merge_scoped(&self, job: &MergeJob, scope: &DurationScope) -> Result<PathBuf> {
+        self.merge_with_progress_scoped(job, &NoOpProgressHandler, scope, &[])
+    }
+
+    /// Execute a merge job while also making explicit descriptors inheritable
+    /// only by the final FFmpeg child (Linux job staging output).
+    pub(crate) fn merge_scoped_inheriting(
+        &self,
+        job: &MergeJob,
+        scope: &DurationScope,
+        inherited_fds: &[i32],
+    ) -> Result<PathBuf> {
+        self.merge_with_progress_scoped(job, &NoOpProgressHandler, scope, inherited_fds)
+    }
+
+    fn merge_with_progress_scoped(
+        &self,
+        job: &MergeJob,
+        progress_handler: &dyn ProgressHandler,
+        scope: &DurationScope,
+        inherited_fds: &[i32],
     ) -> Result<PathBuf> {
         // Validate job
         job.validate()?;
@@ -314,55 +352,102 @@ impl Merger {
             target_bitrate
         );
 
-        // Create temporary concat file list
-        let temp_file = self.create_concat_file_list(&job.input_files)?;
+        // Single-file jobs copy directly and never read a concat list. Open and
+        // validate the input once against any sealed duration revision, then
+        // use that same handle for the native copy or transcoded FFmpeg input.
+        if job.input_files.len() == 1 {
+            let pinned = self
+                .ffmpeg
+                .pin_single_input(&job.input_files[0].path, scope)
+                .map_err(MergeError::FFmpeg)?;
+            return self.copy_single_file(
+                &job.input_files[0],
+                pinned,
+                target_bitrate,
+                job,
+                progress_handler,
+                inherited_fds,
+            );
+        }
+
+        // Pin the inputs for the duration probe and FFmpeg concat open, and keep
+        // those handles/link directories alive until FFmpeg exits.
+        let PinnedConcatList { temp_file, inputs, staged_dirs, checks } =
+            self.create_concat_file_list(&job.input_files, scope)?;
         // Convert to persisted path to take ownership of cleanup
         let temp_path = temp_file.into_temp_path();
 
+        // Reject an in-place rewrite between manifest creation and FFmpeg spawn.
+        verify_pinned_inputs(&checks).map_err(MergeError::FFmpeg)?;
+
+        let mut child_fds = inherited_fds.to_vec();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            child_fds.extend(inputs.iter().map(|file| file.as_raw_fd()));
+        }
+        let _ = &inputs;
+
         // Execute merge and pass temp_path for cleanup
-        self.execute_merge(job, &temp_path, target_bitrate, progress_handler)
+        let result =
+            self.execute_merge(job, Some(&temp_path), target_bitrate, progress_handler, &child_fds);
+        // A descriptor or hard link pins the inode, not its bytes. Reject a
+        // revision rewritten while FFmpeg was reading it before reporting success.
+        let verified = if result.is_ok() {
+            verify_pinned_inputs(&checks).map_err(MergeError::FFmpeg)
+        } else {
+            Ok(())
+        };
+        drop(inputs);
+        drop(staged_dirs);
+        let output = result?;
+        verified?;
+        Ok(output)
         // temp_path is dropped here, triggering NamedTempFile cleanup
     }
 
-    /// Create a temporary concat file list for FFmpeg
-    fn create_concat_file_list(&self, files: &[AudioFile]) -> Result<NamedTempFile> {
+    /// Create a temporary concat file list for FFmpeg, pinning input handles.
+    fn create_concat_file_list(
+        &self,
+        files: &[AudioFile],
+        scope: &DurationScope,
+    ) -> Result<PinnedConcatList> {
         let mut temp_file =
             NamedTempFile::new().map_err(|e| MergeError::TempFileCreation(e.to_string()))?;
 
-        // Use FFmpeg's helper to create the concat content
+        // Use FFmpeg's helper to create the pinned concat content
         let paths: Vec<&Path> = files.iter().map(|f| f.path.as_ref()).collect();
-        let content = self.ffmpeg.create_concat_file_list(&paths).map_err(MergeError::FFmpeg)?;
+        let pinned = self
+            .ffmpeg
+            .create_pinned_concat_file_list(&paths, scope)
+            .map_err(MergeError::FFmpeg)?;
 
         // Write to temp file
-        std::io::Write::write_all(&mut temp_file, content.as_bytes()).map_err(MergeError::Io)?;
+        std::io::Write::write_all(&mut temp_file, pinned.content.as_bytes())
+            .map_err(MergeError::Io)?;
 
         debug!("Created concat file list with {} entries", files.len());
 
-        Ok(temp_file)
+        Ok(PinnedConcatList {
+            temp_file,
+            inputs: pinned.files,
+            staged_dirs: pinned.staged_dirs,
+            checks: pinned.checks,
+        })
     }
 
     /// Execute the actual FFmpeg merge command
     fn execute_merge(
         &self,
         job: &MergeJob,
-        concat_list_path: &Path,
+        concat_list_path: Option<&Path>,
         target_bitrate: Option<u32>,
         progress_handler: &dyn ProgressHandler,
+        inherited_fds: &[i32],
     ) -> Result<PathBuf> {
         // Ensure output directory exists
         if let Some(parent) = job.output_path.parent() {
             std::fs::create_dir_all(parent)?;
-        }
-
-        // Special case: single file can be copied directly without concat
-        if job.input_files.len() == 1 {
-            return self.copy_single_file(
-                &job.input_files[0],
-                &job.output_path,
-                target_bitrate,
-                job.output_format,
-                progress_handler,
-            );
         }
 
         // Build FFmpeg command
@@ -374,6 +459,9 @@ impl Merger {
         }
 
         // Add concat demuxer input
+        let concat_list_path = concat_list_path.ok_or_else(|| {
+            MergeError::OperationFailed("Multi-file merge requires a concat list".into())
+        })?;
         cmd.arg("-f").arg("concat").arg("-safe").arg("0").arg("-i").arg(concat_list_path);
 
         // For multi-file concat operations, only map audio streams to avoid
@@ -404,6 +492,7 @@ impl Merger {
         // Add output path (overwrite if exists)
         cmd.arg("-y").arg(&job.output_path);
 
+        configure_child(&mut cmd, inherited_fds, false);
         let progress_regex = get_progress_regex();
 
         debug!("Running FFmpeg command: {:?}", cmd);
@@ -478,13 +567,17 @@ impl Merger {
         &self,
         file: &AudioFile,
         output: &mut std::fs::File,
+        scope: &DurationScope,
     ) -> Result<()> {
         use std::io::{Seek, SeekFrom};
 
-        let mut source = std::fs::File::open(&file.path)?;
+        let pinned = self.ffmpeg.pin_single_input(&file.path, scope).map_err(MergeError::FFmpeg)?;
+        let mut source = pinned.file;
+        source.seek(SeekFrom::Start(0))?;
         output.seek(SeekFrom::Start(0))?;
         output.set_len(0)?;
         std::io::copy(&mut source, output)?;
+        pinned.check.verify().map_err(MergeError::FFmpeg)?;
         Ok(())
     }
 
@@ -492,30 +585,52 @@ impl Merger {
     fn copy_single_file(
         &self,
         file: &AudioFile,
-        output_path: &Path,
+        mut pinned: PinnedSingleInput,
         target_bitrate: Option<u32>,
-        output_format: Option<&str>,
+        job: &MergeJob,
         progress_handler: &dyn ProgressHandler,
+        inherited_fds: &[i32],
     ) -> Result<PathBuf> {
+        use std::io::{Seek, SeekFrom};
+
+        let output_path = &job.output_path;
+        let output_format = job.output_format;
         info!("Copying single file: {} -> {}", file.path.display(), output_path.display());
+        reject_single_file_output_alias(file, &pinned, output_path)?;
+
+        // Ensure the output directory exists for both copy and transcode paths.
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
 
         // Fast path: Use native file copy for single-file Copy mode (no transcoding needed)
         if target_bitrate.is_none() {
             info!("Using native file copy (fast path) for: {}", file.path.display());
 
-            // Ensure output directory exists
-            if let Some(parent) = output_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-
-            // Perform native file copy
-            std::fs::copy(&file.path, output_path).map_err(|e| {
+            // Copy from the validated handle rather than reopening the pathname.
+            pinned.file.seek(SeekFrom::Start(0))?;
+            let source_permissions = pinned.file.metadata()?.permissions();
+            #[cfg(unix)]
+            let mut output = {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(source_permissions.mode() & 0o7777)
+                    .open(output_path)?
+            };
+            #[cfg(not(unix))]
+            let mut output = std::fs::File::create(output_path)?;
+            std::io::copy(&mut pinned.file, &mut output).map_err(|e| {
                 MergeError::OperationFailed(format!(
                     "Native file copy failed for {}: {}",
                     file.path.display(),
                     e
                 ))
             })?;
+            output.set_permissions(source_permissions)?;
+            pinned.check.verify().map_err(MergeError::FFmpeg)?;
 
             info!("Native file copy completed: {}", output_path.display());
         } else {
@@ -523,7 +638,15 @@ impl Merger {
             info!("Using FFmpeg copy (transcode mode) for: {}", file.path.display());
 
             let mut cmd = Command::new(self.ffmpeg.ffmpeg_path());
-            cmd.arg("-i").arg(&file.path);
+            cmd.arg("-i").arg(&pinned.listed_path);
+
+            let mut child_fds = inherited_fds.to_vec();
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                child_fds.push(pinned.file.as_raw_fd());
+            }
+            let _ = &child_fds;
 
             // Transcode mode: transcode audio, copy video (cover art)
             let bitrate = target_bitrate.unwrap_or(DEFAULT_AAC_BITRATE_KBPS);
@@ -539,6 +662,7 @@ impl Merger {
             }
             cmd.arg("-y").arg(output_path);
 
+            configure_child(&mut cmd, &child_fds, false);
             let output = cmd.output().map_err(|e| {
                 MergeError::OperationFailed(format!("Failed to execute FFmpeg: {}", e))
             })?;
@@ -547,6 +671,7 @@ impl Merger {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(MergeError::OperationFailed(format!("FFmpeg failed: {}", stderr)));
             }
+            pinned.check.verify().map_err(MergeError::FFmpeg)?;
 
             info!("FFmpeg file copy completed: {}", output_path.display());
         }
@@ -579,6 +704,42 @@ impl Merger {
     pub fn recommended_bitrate(&self, files: &[AudioFile]) -> u32 {
         self.detect_bitrate(files).unwrap_or(DEFAULT_AAC_BITRATE_KBPS)
     }
+}
+
+/// Reject a single-file output path that resolves to the pinned input inode.
+/// Creating or truncating such an output would destroy the source before copy.
+fn reject_single_file_output_alias(
+    _file: &AudioFile,
+    pinned: &PinnedSingleInput,
+    output_path: &Path,
+) -> Result<()> {
+    let input_metadata = pinned.file.metadata()?;
+    let Ok(output_metadata) = std::fs::metadata(output_path) else {
+        return Ok(());
+    };
+
+    #[cfg(unix)]
+    let aliases = {
+        use std::os::unix::fs::MetadataExt;
+        input_metadata.dev() == output_metadata.dev()
+            && input_metadata.ino() == output_metadata.ino()
+    };
+    #[cfg(not(unix))]
+    let aliases = {
+        let _ = (&input_metadata, &output_metadata);
+        match (_file.path.canonicalize(), output_path.canonicalize()) {
+            (Ok(input), Ok(output)) => input == output,
+            _ => false,
+        }
+    };
+
+    if aliases {
+        return Err(MergeError::OperationFailed(format!(
+            "Single-file output path aliases input file: {}",
+            output_path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Parse FFmpeg time format (HH:MM:SS.xx) to Duration
@@ -839,6 +1000,231 @@ mod tests {
         assert_eq!(job.mode, MergeMode::Copy);
         assert_eq!(job.output_path, output);
         assert_eq!(job.input_files.len(), 2);
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(path: &Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, content).unwrap();
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn generate_headerless_vbr_mp3(path: &Path) {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "anoisesrc=r=44100:d=1:seed=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=mono:d=3",
+                "-filter_complex",
+                "[0:a][1:a]concat=n=2:v=0:a=1",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "0",
+                "-write_xing",
+                "0",
+                "-y",
+            ])
+            .arg(path)
+            .status()
+            .expect("Failed to run FFmpeg");
+        assert!(status.success(), "FFmpeg should generate headerless VBR MP3");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_standalone_merger_retries_transient_fallback_across_jobs() {
+        if !Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let real = FFmpeg::discover().expect("FFmpeg should be available");
+        let temp_dir = TempDir::new().unwrap();
+        let input1 = temp_dir.path().join("part1.mp3");
+        let input2 = temp_dir.path().join("part2.mp3");
+        generate_headerless_vbr_mp3(&input1);
+        generate_headerless_vbr_mp3(&input2);
+
+        let state = temp_dir.path().join("probe-state");
+        let script = temp_dir.path().join("ffprobe-wrapper.sh");
+        let real_probe = real.ffprobe_path().display();
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *\"packet=pts_time,duration_time\"*)\n    if [ -e \"{}\" ]; then\n      exec \"{}\" \"$@\";\n    else\n      : > \"{}\"\n      echo \"transient probe failure\" >&2\n      exit 1\n    fi;;\n  *) exec \"{}\" \"$@\";;\nesac\n",
+                state.display(),
+                real_probe,
+                state.display(),
+                real_probe
+            ),
+        );
+        let ffmpeg = Arc::new(FFmpeg::new(real.ffmpeg_path(), script.as_path()).unwrap());
+        let merger = Merger::new(ffmpeg);
+        let files = vec![AudioFile::new(input1).unwrap(), AudioFile::new(input2).unwrap()];
+
+        let output1 = temp_dir.path().join("first.m4b");
+        merger.merge(&MergeJob::new(files.clone(), output1.clone())).unwrap();
+        let first = mp4ameta::Tag::read_from_path(&output1).unwrap().duration().as_secs_f64();
+
+        let output2 = temp_dir.path().join("second.m4b");
+        merger.merge(&MergeJob::new(files, output2.clone())).unwrap();
+        let second = mp4ameta::Tag::read_from_path(&output2).unwrap().duration().as_secs_f64();
+
+        assert!(
+            second > first + 1.0,
+            "second merge should retry the failed probe: first {first}, second {second}"
+        );
+        assert!((second - 8.0).abs() < 0.5, "expected ~8s, got {second}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_single_file_merge_rejects_changed_sealed_revision() {
+        if !Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let ffmpeg = Arc::new(FFmpeg::discover().expect("FFmpeg should be available"));
+        let merger = Merger::new(Arc::clone(&ffmpeg));
+        let temp_dir = TempDir::new().unwrap();
+        let input = temp_dir.path().join("part.mp3");
+        generate_headerless_vbr_mp3(&input);
+
+        let scope = DurationScope::new();
+        ffmpeg.get_duration_scoped(&input, &scope).unwrap();
+        scope.seal();
+
+        let replacement = temp_dir.path().join("replacement.mp3");
+        generate_headerless_vbr_mp3(&replacement);
+        std::fs::rename(&replacement, &input).unwrap();
+
+        let output = temp_dir.path().join("single.m4b");
+        let mut job = MergeJob::new(vec![AudioFile::new(input.clone()).unwrap()], output.clone());
+        job.target_bitrate = Some(128);
+        let error = merger.merge_scoped(&job, &scope).unwrap_err();
+        assert!(error.to_string().contains("changed"), "{error}");
+        assert!(!output.exists(), "rejected single-file merge must not create output");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_staged_single_copy_rejects_changed_sealed_revision() {
+        if !Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let ffmpeg = Arc::new(FFmpeg::discover().expect("FFmpeg should be available"));
+        let merger = Merger::new(Arc::clone(&ffmpeg));
+        let temp_dir = TempDir::new().unwrap();
+        let input = temp_dir.path().join("part.mp3");
+        generate_headerless_vbr_mp3(&input);
+
+        let scope = DurationScope::new();
+        ffmpeg.get_duration_scoped(&input, &scope).unwrap();
+        scope.seal();
+
+        let replacement = temp_dir.path().join("replacement.mp3");
+        generate_headerless_vbr_mp3(&replacement);
+        std::fs::rename(&replacement, &input).unwrap();
+
+        let staged_path = temp_dir.path().join("stage.m4b");
+        let mut staged = std::fs::File::create(&staged_path).unwrap();
+        let file = AudioFile::new(input).unwrap();
+        let error = merger.copy_single_file_into(&file, &mut staged, &scope).unwrap_err();
+        assert!(error.to_string().contains("changed"), "{error}");
+        assert_eq!(std::fs::metadata(&staged_path).unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_single_file_transcode_creates_missing_output_directory() {
+        if !Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let ffmpeg = Arc::new(FFmpeg::discover().expect("FFmpeg should be available"));
+        let merger = Merger::new(ffmpeg);
+        let temp_dir = TempDir::new().unwrap();
+        let input = temp_dir.path().join("part.mp3");
+        generate_headerless_vbr_mp3(&input);
+
+        let output = temp_dir.path().join("new-output-dir").join("single.m4b");
+        assert!(!output.parent().unwrap().exists());
+        let mut job = MergeJob::new(vec![AudioFile::new(input).unwrap()], output.clone());
+        job.target_bitrate = Some(128);
+        let merged = merger.merge(&job).unwrap();
+        assert_eq!(merged, output);
+        assert!(output.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_single_file_native_copy_preserves_input_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let ffmpeg_bin = temp_dir.path().join("ffmpeg");
+        let ffprobe_bin = temp_dir.path().join("ffprobe");
+        std::fs::write(&ffmpeg_bin, b"").unwrap();
+        std::fs::write(&ffprobe_bin, b"").unwrap();
+        let ffmpeg = Arc::new(FFmpeg::new(&ffmpeg_bin, &ffprobe_bin).unwrap());
+        let merger = Merger::new(ffmpeg);
+
+        let input = create_test_audio_file(&temp_dir, "private.m4a", b"private audio");
+        std::fs::set_permissions(&input.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let output = temp_dir.path().join("copy.m4b");
+        let job = MergeJob::new(vec![input], output.clone());
+        merger.merge(&job).unwrap();
+
+        let mode = std::fs::metadata(&output).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "output mode {mode:o} must match input mode");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_single_file_native_copy_rejects_output_aliasing_input() {
+        let temp_dir = TempDir::new().unwrap();
+        let ffmpeg_bin = temp_dir.path().join("ffmpeg");
+        let ffprobe_bin = temp_dir.path().join("ffprobe");
+        std::fs::write(&ffmpeg_bin, b"").unwrap();
+        std::fs::write(&ffprobe_bin, b"").unwrap();
+        let ffmpeg = Arc::new(FFmpeg::new(&ffmpeg_bin, &ffprobe_bin).unwrap());
+        let merger = Merger::new(ffmpeg);
+
+        let input = create_test_audio_file(&temp_dir, "input.m4a", b"original audio");
+        let hard_link = temp_dir.path().join("alias.m4a");
+        std::fs::hard_link(&input.path, &hard_link).unwrap();
+
+        for output in [input.path.clone(), hard_link] {
+            let job = MergeJob::new(vec![input.clone()], output);
+            let error = merger.merge(&job).unwrap_err();
+            assert!(error.to_string().contains("aliases"), "{error}");
+            assert_eq!(std::fs::read(&input.path).unwrap(), b"original audio");
+        }
     }
 
     #[test]
