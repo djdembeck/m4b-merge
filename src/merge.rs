@@ -372,6 +372,13 @@ pub fn resolve_merge_plan(job: &MergeJob, inputs: &[AudioStreamInfo]) -> Result<
     } else {
         job.target_bitrate
     };
+    if requested == OutputCodec::Usac {
+        if let Some(bitrate) = explicit_bitrate {
+            // USAC output is mono or stereo at a supported sample rate.
+            // Check the requested value before normalizing it to the encoder grid.
+            validate_bitrate_range(OutputCodec::Usac, bitrate, 2, 44100)?;
+        }
+    }
     let preserved_bitrate =
         if codec == OutputCodec::Auto || (copy_compatible && explicit_bitrate.is_none()) {
             // A verified stream copy does not need an audio bitrate target.
@@ -1739,34 +1746,21 @@ mod tests {
     }
 
     #[test]
-    fn usac_bitrate_is_validated_after_grid_rounding() {
+    fn usac_targets_are_validated_before_grid_rounding() {
         let temp_dir = TempDir::new().unwrap();
-        let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
-        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
-            .with_output_codec(OutputCodec::Usac, Some(39));
-        let plan = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap();
-        assert_eq!(plan.bitrate_kbps, Some(40));
+        for bitrate in [38, 39, 161] {
+            let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
+            let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+                .with_output_codec(OutputCodec::Usac, Some(bitrate));
+            let error = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("{bitrate} kbps")),
+                "unexpected error for {bitrate}: {error}"
+            );
+        }
 
-        let input = create_test_audio_file(&temp_dir, "second.m4a", b"input");
-        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
-            .with_output_codec(OutputCodec::Usac, Some(161));
-        let error = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap_err();
-        assert!(error.to_string().contains("162 kbps"), "{error}");
-
-        let input = create_test_audio_file(&temp_dir, "low.m4a", b"input");
-        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
-            .with_output_codec(OutputCodec::Usac, Some(38));
-        let error = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap_err();
-        assert!(error.to_string().contains("38 kbps"), "{error}");
-
-        let input = create_test_audio_file(&temp_dir, "stereo.m4a", b"input");
-        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
-            .with_output_codec(OutputCodec::Usac, Some(38));
-        let mut stereo = aac_stream(false);
-        stereo.channels = Some(2);
-        stereo.channel_layout = Some("stereo".into());
-        let error = resolve_merge_plan(&job, &[stereo]).unwrap_err();
-        assert!(error.to_string().contains("38 kbps"), "{error}");
+        assert_eq!(round_usac_bitrate(39), 40);
+        assert_eq!(round_usac_bitrate(161), 162);
     }
 
     #[test]
