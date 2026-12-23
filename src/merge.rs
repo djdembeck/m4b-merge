@@ -383,9 +383,9 @@ pub fn resolve_merge_plan(job: &MergeJob, inputs: &[AudioStreamInfo]) -> Result<
     };
     if requested == OutputCodec::Usac {
         if let Some(bitrate) = explicit_bitrate {
-            // Match the queue policy: odd requested values round upward before
-            // the supported encoder range and grid are validated.
-            validate_bitrate_range(OutputCodec::Usac, round_usac_bitrate(bitrate), 2, 44100)?;
+            // Reject values outside the supported range before rounding.
+            // Odd values inside the range still round upward to the encoder grid.
+            validate_bitrate_range(OutputCodec::Usac, bitrate, 2, 44100)?;
         }
     }
     let preserved_bitrate =
@@ -1777,9 +1777,9 @@ mod tests {
     }
 
     #[test]
-    fn usac_targets_round_upward_before_range_validation() {
+    fn usac_targets_round_upward_without_clamping_range() {
         let temp_dir = TempDir::new().unwrap();
-        for (bitrate, expected) in [(39, 40), (63, 64)] {
+        for (bitrate, expected) in [(40, 40), (63, 64), (159, 160)] {
             let input = create_test_audio_file(&temp_dir, "input.mp3", b"input");
             let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
                 .with_output_codec(OutputCodec::Usac, Some(bitrate));
@@ -1787,13 +1787,13 @@ mod tests {
             assert_eq!(plan.bitrate_kbps, Some(expected));
         }
 
-        for (bitrate, rounded) in [(38, 38), (161, 162), (162, 162)] {
+        for bitrate in [39, 161, 162] {
             let input = create_test_audio_file(&temp_dir, "input.mp3", b"input");
             let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
                 .with_output_codec(OutputCodec::Usac, Some(bitrate));
             let error = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap_err();
             assert!(
-                error.to_string().contains(&format!("{rounded} kbps")),
+                error.to_string().contains(&format!("{bitrate} kbps")),
                 "unexpected error for requested {bitrate}: {error}"
             );
         }

@@ -76,9 +76,9 @@ LABEL org.opencontainers.image.version=$VERSION \
 
 # Install runtime dependencies, create the non-root user, and prepare directories.
 RUN apk add --no-cache ca-certificates && \
-    addgroup -g 1000 appgroup && adduser -D -u 1000 -G appgroup appuser && \
+    addgroup -S appgroup && adduser -S -G appgroup appuser && \
     mkdir -p /input /output /config /usr/local/share/bragibooks/licenses && \
-    chown -R 1000:1000 /input /output /config
+    chown -R appuser:appgroup /input /output /config
 
 # Copy the engine and pinned media binaries from their builder stages.
 COPY --from=builder /usr/local/bin/m4b-merge /usr/local/bin/m4b-merge

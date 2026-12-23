@@ -164,10 +164,9 @@ impl AudioFile {
             Err(e) => return Err(DiscoveryError::IoError(e)),
         }
 
-        if matches!(
-            path.extension().and_then(|extension| extension.to_str()),
-            Some("usac" | "xhe") | Some("USAC" | "XHE")
-        ) {
+        if path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| {
+            matches!(extension.to_ascii_lowercase().as_str(), "usac" | "xhe")
+        }) {
             return Err(DiscoveryError::UnsupportedRawUsac(path));
         }
 
@@ -623,7 +622,7 @@ mod tests {
     #[test]
     fn test_raw_usac_inputs_are_rejected() {
         let temp_dir = TempDir::new().unwrap();
-        for name in ["track.usac", "track.xhe"] {
+        for name in ["track.usac", "track.xhe", "track.Usac", "track.XHE"] {
             let path = create_test_file(&temp_dir, name, b"raw usac");
             assert!(matches!(AudioFile::new(path), Err(DiscoveryError::UnsupportedRawUsac(_))));
         }
