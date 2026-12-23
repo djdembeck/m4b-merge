@@ -121,6 +121,9 @@ pub struct AudioStreamInfo {
     pub channels: Option<u32>,
     pub channel_layout: Option<String>,
     pub container_format: Option<String>,
+    /// Number of audio streams in the source file. A single-file native copy
+    /// preserves every stream, so structured codec policies require exactly one.
+    pub audio_stream_count: Option<usize>,
 }
 
 impl AudioStreamInfo {
@@ -323,6 +326,12 @@ pub fn resolve_merge_plan(job: &MergeJob, inputs: &[AudioStreamInfo]) -> Result<
         return Err(MergeError::OperationFailed(
             "codec-aware merge requires one probed audio stream per input".into(),
         ));
+    }
+    if let Some(input) = inputs.iter().find(|input| input.audio_stream_count != Some(1)) {
+        return Err(MergeError::OperationFailed(format!(
+            "codec-aware merge requires exactly one audio stream per input; got {}",
+            input.audio_stream_count.unwrap_or(0)
+        )));
     }
     if inputs.iter().any(|input| input.codec.eq_ignore_ascii_case("usac") && !input.is_usac()) {
         return Err(MergeError::OperationFailed("unsupported raw USAC input".into()));
@@ -717,7 +726,7 @@ fn probe_duration(stream: &serde_json::Value, format: &serde_json::Value) -> Opt
                 .and_then(|text| text.parse::<f64>().ok())
         })
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-        .map(Duration::from_secs_f64)
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
 }
 
 /// Manages audio file merging operations
@@ -760,6 +769,15 @@ impl Merger {
                 .get("format_name")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string),
+            audio_stream_count: Some(
+                streams
+                    .iter()
+                    .filter(|stream| {
+                        stream.get("codec_type").and_then(serde_json::Value::as_str)
+                            == Some("audio")
+                    })
+                    .count(),
+            ),
         })
     }
 
@@ -1410,6 +1428,7 @@ mod tests {
             channels: Some(1),
             channel_layout: Some("mono".into()),
             container_format: Some("mov,mp4,m4a,3gp,3g2,mj2".into()),
+            audio_stream_count: Some(1),
         }
     }
 
@@ -1469,6 +1488,7 @@ mod tests {
             channels: Some(1),
             channel_layout: Some("mono".into()),
             container_format: Some("mp3".into()),
+            audio_stream_count: Some(1),
             ..AudioStreamInfo::default()
         };
 
@@ -1724,7 +1744,7 @@ mod tests {
 
     #[test]
     fn probe_duration_rejects_invalid_values() {
-        for value in ["-1", "NaN", "inf", "not-a-number"] {
+        for value in ["-1", "NaN", "inf", "not-a-number", "1e300"] {
             let stream = serde_json::json!({"duration": value});
             let format = serde_json::json!({});
             assert_eq!(probe_duration(&stream, &format), None, "{value}");
@@ -1733,6 +1753,20 @@ mod tests {
         let stream = serde_json::json!({"duration": "1.5"});
         let format = serde_json::json!({});
         assert_eq!(probe_duration(&stream, &format), Some(Duration::from_secs_f64(1.5)));
+    }
+
+    #[test]
+    fn structured_merge_rejects_multiple_audio_streams() {
+        let temp_dir = TempDir::new().unwrap();
+        let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Match, None);
+        let mut stream = aac_stream(false);
+        stream.audio_stream_count = Some(2);
+
+        let error = resolve_merge_plan(&job, &[stream]).unwrap_err();
+
+        assert!(error.to_string().contains("exactly one audio stream"), "{error}");
     }
 
     #[test]
