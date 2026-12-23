@@ -383,9 +383,9 @@ pub fn resolve_merge_plan(job: &MergeJob, inputs: &[AudioStreamInfo]) -> Result<
     };
     if requested == OutputCodec::Usac {
         if let Some(bitrate) = explicit_bitrate {
-            // USAC output is mono or stereo at a supported sample rate.
-            // Check the requested value before normalizing it to the encoder grid.
-            validate_bitrate_range(OutputCodec::Usac, bitrate, 2, 44100)?;
+            // Match the queue policy: odd requested values round upward before
+            // the supported encoder range and grid are validated.
+            validate_bitrate_range(OutputCodec::Usac, round_usac_bitrate(bitrate), 2, 44100)?;
         }
     }
     let preserved_bitrate =
@@ -1777,16 +1777,24 @@ mod tests {
     }
 
     #[test]
-    fn usac_targets_are_validated_before_grid_rounding() {
+    fn usac_targets_round_upward_before_range_validation() {
         let temp_dir = TempDir::new().unwrap();
-        for bitrate in [38, 39, 161] {
-            let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
+        for (bitrate, expected) in [(39, 40), (63, 64)] {
+            let input = create_test_audio_file(&temp_dir, "input.mp3", b"input");
+            let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+                .with_output_codec(OutputCodec::Usac, Some(bitrate));
+            let plan = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap();
+            assert_eq!(plan.bitrate_kbps, Some(expected));
+        }
+
+        for (bitrate, rounded) in [(38, 38), (161, 162), (162, 162)] {
+            let input = create_test_audio_file(&temp_dir, "input.mp3", b"input");
             let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
                 .with_output_codec(OutputCodec::Usac, Some(bitrate));
             let error = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap_err();
             assert!(
-                error.to_string().contains(&format!("{bitrate} kbps")),
-                "unexpected error for {bitrate}: {error}"
+                error.to_string().contains(&format!("{rounded} kbps")),
+                "unexpected error for requested {bitrate}: {error}"
             );
         }
 
