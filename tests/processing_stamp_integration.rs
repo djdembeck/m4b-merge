@@ -627,6 +627,7 @@ fn processing_stamp_job_contract() {
             "engine_stamp",
             "extra_atom_policies",
             "field_policies",
+            "output_codecs",
             "path_tokens",
             "processing_stamps",
             "resolver_version",

@@ -59,6 +59,8 @@ Requires [FFmpeg](https://ffmpeg.org/) installed and available in your PATH.
 cargo install --path .
 ```
 
+The Docker build pins FFmpeg `9.1` and Fraunhofer FDK AAC `3.0.0`, uses `--enable-nonfree`, and includes their license notices. FFmpeg marks this nonfree build as unredistributable, so distributors must retain the required permission from the rights holders. The published image records the exact source revisions and build arguments, and `docker/THIRD_PARTY_NOTICES.md` gives the source URLs, source-request method, and patent notice.
+
 ## Usage
 
 Basic CLI interaction. Use `m4b-merge --help` for all available flags.
@@ -241,6 +243,33 @@ Field semantics:
   leaves every atom the engine does not own untouched; `clear` removes them
   all (encoder, lyrics, label, copyright, and the rest) from the staged file
   before publication, keeping the freeform processing stamps.
+- `output_codec` (optional) — `auto` (default), `match`, or `usac`. `auto`
+  keeps the legacy extension-based copy/transcode decision and bitrate
+  detection. `match` preserves compatible AAC or USAC streams when every input
+  has the same codec and MP4 parameters; a USAC set with differing layouts or
+  rates is re-encoded as USAC, and mixed-codec and non-MP4 inputs use AAC. A
+  compatible multi-input AAC or USAC set may stream-copy in `match`. `usac`
+  converts the complete set to USAC in an MP4/M4B container; only a compatible
+  single USAC input may be copied. USAC output uses 48 kHz when every input is
+  48 kHz and 44.1 kHz otherwise. It uses mono when every input is mono and
+  stereo otherwise, downmixing layouts with more than two channels. Raw
+  `.usac` and `.xhe` inputs are rejected.
+- `output_bitrate_kbps` (optional) — a positive total audio-stream bitrate in
+  kbit/s, not a per-channel rate. In `match` and `usac`, an omitted or zero
+  target preserves the resolved input bitrate; missing evidence fails with a
+  diagnosed request to set the target. In `auto`, an omitted target retains the
+  legacy detector. An explicit target applies on the existing transcode path:
+  an `auto` copy candidate remains a copy and the target is not applied to its
+  bytes. `match` and `usac` force re-encoding when a copy cannot meet the
+  target. USAC uses CBR with an explicit `-b:a` and rounds odd targets upward
+  to a 2 kbit/s step. Advertised bounds are 8–320 kbit/s for AAC and 40–160
+  kbit/s for USAC at the supported output layouts and sample rates.
+
+`output_codec` and `output_bitrate_kbps` are new job keys. Older readers reject
+unknown fields. Read `--capabilities` and send them only when the `output_codecs`
+document is present. Its encoder `available` and `diagnostic` fields gate jobs
+that require a missing encoder.
+
 - `processing_stamp` — optional. Omit it or set it to `null` to keep the
   current behavior. The only accepted non-null value is `"bragibooks_v1"`,
   which `--capabilities` advertises.
@@ -343,7 +372,7 @@ every setup and run-level failure of a machine-accepted invocation
 (`--machine --job` without `--dry-run`) emits a `failed` document:
 
 ```json
-{ "schema_version": 2, "resolver_version": "3",
+{ "schema_version": 2, "resolver_version": "4",
   "status": "succeeded | partial_failure | failed",
   "groups": [{ "group": "job", "outcome": "succeeded", "input_files": ["track1.m4b"],
     "artifacts": [ { "relative_path": "Author/Title.m4b", "kind": "audio", "exists": true },
@@ -566,10 +595,21 @@ supported processing-stamp presets. The `processing_stamps` array includes
 whether this build accepts those optional job inputs. Older job readers reject
 unknown fields, so callers should check these flags before sending the new
 keys.
+
+The `output_codecs` object advertises the `auto`, `match`, and `usac` modes,
+the native AAC and `libfdk_xhe_aac` encoders, USAC CBR and layout capabilities,
+and bitrate bounds. Its `available` and `diagnostic` fields report whether the
+local media tools provide each encoder. The CLI discovers FFmpeg and reads its
+encoder list once for this document. `Capabilities::build()` remains pure and
+self-contained for library callers: it performs no FFmpeg discovery or
+subprocesses, and `Capabilities::to_json()` retains the released JSON keys
+without `output_codecs`. The machine document is the separate place for the
+probed audio capabilities.
+
 Callers build pickers, examples, and validation from this document instead of
 maintaining their own registry, and reject protocol/resolver versions they do
-not understand. The command is self-contained (no FFmpeg, job, or network).
-The `--job-preview` and `--machine` surfaces carry the same
+not understand. The command loads no job and uses no network. The
+`--job-preview` and `--machine` surfaces carry the same
 `schema_version`/`resolver_version` identity, so a caller can verify that a
 path came from the resolver version it validated.
 
@@ -586,4 +626,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on contributing to this pr
 
 ## License
 
-GPL-3.0
+GPL-3.0-only. The image also includes FFmpeg and Fraunhofer FDK AAC/xHE-AAC binaries and notices; see `docker/THIRD_PARTY_NOTICES.md` for redistribution, source-access, nonfree-build, and patent details.
