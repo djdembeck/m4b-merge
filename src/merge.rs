@@ -498,7 +498,7 @@ fn resolve_input_bitrate(inputs: &[AudioStreamInfo]) -> Result<Option<u32>> {
         });
     }
     let mut weighted_bps = 0u64;
-    let mut total_duration = Duration::ZERO;
+    let mut total_duration_nanos = 0u64;
     for input in inputs {
         let bitrate = input.bitrate_bps.filter(|bps| *bps > 0).ok_or_else(|| {
             MergeError::OperationFailed(
@@ -510,26 +510,21 @@ fn resolve_input_bitrate(inputs: &[AudioStreamInfo]) -> Result<Option<u32>> {
                 "missing audio duration evidence; set output_bitrate_kbps".into(),
             )
         })?;
-        let duration_micros = duration.as_micros();
-        if duration_micros == 0 {
+        let duration_nanos = u64::try_from(duration.as_nanos())
+            .map_err(|_| MergeError::OperationFailed("bitrate evidence overflow".into()))?;
+        if duration_nanos == 0 {
             return Err(MergeError::OperationFailed(
                 "audio duration evidence is too small; set output_bitrate_kbps".into(),
             ));
         }
-        let duration_micros = u64::try_from(duration_micros)
-            .map_err(|_| MergeError::OperationFailed("bitrate evidence overflow".into()))?;
         weighted_bps = weighted_bps
-            .checked_add(bitrate.saturating_mul(duration_micros))
+            .checked_add(bitrate.saturating_mul(duration_nanos))
             .ok_or_else(|| MergeError::OperationFailed("bitrate evidence overflow".into()))?;
-        total_duration += duration;
+        total_duration_nanos = total_duration_nanos
+            .checked_add(duration_nanos)
+            .ok_or_else(|| MergeError::OperationFailed("bitrate evidence overflow".into()))?;
     }
-    let total_duration_micros = total_duration.as_micros();
-    if total_duration_micros == 0 {
-        return Ok(None);
-    }
-    let total_duration_micros = u64::try_from(total_duration_micros)
-        .map_err(|_| MergeError::OperationFailed("bitrate evidence overflow".into()))?;
-    let average_bps = weighted_bps / total_duration_micros;
+    let average_bps = weighted_bps / total_duration_nanos;
     Ok(Some(((average_bps + 500) / 1000).min(u32::MAX as u64) as u32))
 }
 
@@ -716,17 +711,14 @@ struct PinnedConcatList {
 }
 
 fn probe_duration(stream: &serde_json::Value, format: &serde_json::Value) -> Option<Duration> {
-    stream
-        .get("duration")
-        .and_then(|value| value.as_str().and_then(|text| text.parse::<f64>().ok()))
-        .or_else(|| {
-            format
-                .get("duration")
-                .and_then(|value| value.as_str())
-                .and_then(|text| text.parse::<f64>().ok())
-        })
-        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+    let parse = |container: &serde_json::Value| {
+        container
+            .get("duration")
+            .and_then(|value| value.as_str().and_then(|text| text.parse::<f64>().ok()))
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+    };
+    parse(stream).or_else(|| parse(format))
 }
 
 /// Manages audio file merging operations
@@ -1753,6 +1745,10 @@ mod tests {
         let stream = serde_json::json!({"duration": "1.5"});
         let format = serde_json::json!({});
         assert_eq!(probe_duration(&stream, &format), Some(Duration::from_secs_f64(1.5)));
+
+        let stream = serde_json::json!({"duration": "-1"});
+        let format = serde_json::json!({"duration": "1.5"});
+        assert_eq!(probe_duration(&stream, &format), Some(Duration::from_secs_f64(1.5)));
     }
 
     #[test]
@@ -1772,11 +1768,12 @@ mod tests {
     #[test]
     fn sub_millisecond_duration_evidence_uses_precise_average() {
         let mut short = aac_stream(false);
-        short.duration = Some(Duration::from_micros(125));
+        short.duration = Some(Duration::from_nanos(22_676));
+        short.bitrate_bps = Some(96_000);
 
         let bitrate = resolve_input_bitrate(&[short.clone(), short]).unwrap();
 
-        assert_eq!(bitrate, Some(64));
+        assert_eq!(bitrate, Some(96));
     }
 
     #[test]
