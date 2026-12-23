@@ -349,9 +349,10 @@ pub fn resolve_merge_plan(job: &MergeJob, inputs: &[AudioStreamInfo]) -> Result<
     });
     let mixed_codecs =
         inputs.iter().any(|input| input.is_usac()) && inputs.iter().any(|input| !input.is_usac());
+    let all_usac = inputs.iter().all(AudioStreamInfo::is_usac);
     let matched_codec = if mixed_codecs || !all_mp4 || !all_aac_or_usac {
         OutputCodec::Auto
-    } else if inputs.iter().all(AudioStreamInfo::is_usac) {
+    } else if all_usac && codec == OutputCodec::Match {
         OutputCodec::Usac
     } else if codec == OutputCodec::Match && same_profile {
         OutputCodec::Match
@@ -1546,6 +1547,24 @@ mod tests {
         assert_eq!(plan.mode, MergeMode::Copy);
         assert_eq!(plan.codec, OutputCodec::Usac);
         assert_eq!(plan.bitrate_kbps, None);
+    }
+
+    #[test]
+    fn match_homogeneous_usac_keeps_usac_when_layouts_differ() {
+        let temp_dir = TempDir::new().unwrap();
+        let first = create_test_audio_file(&temp_dir, "first.m4b", b"first");
+        let second = create_test_audio_file(&temp_dir, "second.m4b", b"second");
+        let job = MergeJob::new(vec![first, second], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Match, None);
+        let mut stereo = aac_stream(true);
+        stereo.channels = Some(2);
+        stereo.channel_layout = Some("stereo".into());
+
+        let plan = resolve_merge_plan(&job, &[aac_stream(true), stereo]).unwrap();
+
+        assert_eq!(plan.mode, MergeMode::Transcode);
+        assert_eq!(plan.codec, OutputCodec::Usac);
+        assert_eq!(plan.channels, Some(2));
     }
 
     #[test]
