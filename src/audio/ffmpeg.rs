@@ -358,15 +358,32 @@ pub(crate) fn verify_pinned_inputs(checks: &[PinnedInputCheck]) -> Result<()> {
     Ok(())
 }
 
-type ConcatListParts = (String, Vec<std::fs::File>, Vec<tempfile::TempDir>, Vec<PinnedInputCheck>);
+type ConcatListParts =
+    (String, Vec<PathBuf>, Vec<std::fs::File>, Vec<tempfile::TempDir>, Vec<PinnedInputCheck>);
 
 /// Concat-list content plus the open input handles and private links it references.
 #[derive(Debug)]
 pub(crate) struct PinnedConcatFileList {
     pub(crate) content: String,
+    pub(crate) listed_paths: Vec<PathBuf>,
     pub(crate) files: Vec<std::fs::File>,
     pub(crate) staged_dirs: Vec<tempfile::TempDir>,
     pub(crate) checks: Vec<PinnedInputCheck>,
+}
+
+impl PinnedConcatFileList {
+    /// The pinned path and inherited descriptor ffprobe should read for entry
+    /// `index`, so codec probing describes the same revision concat reads.
+    pub(crate) fn probe_target(&self, index: usize) -> (&Path, Option<i32>) {
+        #[cfg(target_os = "linux")]
+        let fd = self.files.get(index).map(|file| {
+            use std::os::unix::io::AsRawFd;
+            file.as_raw_fd()
+        });
+        #[cfg(not(target_os = "linux"))]
+        let fd = None;
+        (&self.listed_paths[index], fd)
+    }
 }
 
 /// One input opened and validated against the merge's duration scope, plus the
@@ -377,6 +394,21 @@ pub(crate) struct PinnedSingleInput {
     pub(crate) file: std::fs::File,
     pub(crate) _staged_dir: Option<tempfile::TempDir>,
     pub(crate) check: PinnedInputCheck,
+}
+
+impl PinnedSingleInput {
+    /// The pinned path and inherited descriptor ffprobe should read, so codec
+    /// probing describes the same revision the merge reads.
+    pub(crate) fn probe_target(&self) -> (&Path, Option<i32>) {
+        #[cfg(target_os = "linux")]
+        let fd = {
+            use std::os::unix::io::AsRawFd;
+            Some(self.file.as_raw_fd())
+        };
+        #[cfg(not(target_os = "linux"))]
+        let fd = None;
+        (&self.listed_path, fd)
+    }
 }
 
 /// Kill the probe process tree created with `process_group(0)` and reap it.
@@ -1011,7 +1043,11 @@ impl FFmpeg {
         self.probe_with_fds(path, &[])
     }
 
-    fn probe_with_fds(&self, path: &Path, probe_fds: &[i32]) -> Result<serde_json::Value> {
+    pub(crate) fn probe_with_fds(
+        &self,
+        path: &Path,
+        probe_fds: &[i32],
+    ) -> Result<serde_json::Value> {
         if !path.exists() {
             return Err(FFmpegError::FileNotFound(path.to_path_buf()));
         }
@@ -1514,7 +1550,7 @@ impl FFmpeg {
     /// Standalone callers get a fresh duration scope and path-based entries.
     pub fn create_concat_file_list<P: AsRef<Path>>(&self, files: &[P]) -> Result<String> {
         let scope = DurationScope::new();
-        let (content, _, _, _) = self.create_concat_file_list_inner(files, &scope, false)?;
+        let (content, _, _, _, _) = self.create_concat_file_list_inner(files, &scope, false)?;
         Ok(content)
     }
 
@@ -1525,9 +1561,9 @@ impl FFmpeg {
         files: &[P],
         scope: &DurationScope,
     ) -> Result<PinnedConcatFileList> {
-        let (content, files, staged_dirs, checks) =
+        let (content, listed_paths, files, staged_dirs, checks) =
             self.create_concat_file_list_inner(files, scope, true)?;
-        Ok(PinnedConcatFileList { content, files, staged_dirs, checks })
+        Ok(PinnedConcatFileList { content, listed_paths, files, staged_dirs, checks })
     }
 
     fn create_concat_file_list_inner<P: AsRef<Path>>(
@@ -1542,6 +1578,7 @@ impl FFmpeg {
 
         let pin_mode = concat_pin_mode(pin_inputs, files.len());
         let mut content = String::new();
+        let mut listed_paths = Vec::with_capacity(files.len());
         let mut pinned_files =
             Vec::with_capacity(if pin_mode == ConcatPinMode::Descriptor { files.len() } else { 0 });
         let mut staged_dirs = Vec::new();
@@ -1616,6 +1653,7 @@ impl FFmpeg {
             };
 
             // ffconcat is line-oriented; reject paths that cannot be one directive.
+            listed_paths.push(listed_path.clone());
             let listed_text = listed_path.to_string_lossy();
             if listed_text.contains(['\n', '\r']) {
                 return Err(FFmpegError::ExecutionFailed(format!(
@@ -1652,7 +1690,7 @@ impl FFmpeg {
 
         // Catch in-place rewrites that happened while later inputs were probed.
         verify_pinned_inputs(&checks)?;
-        Ok((content, pinned_files, staged_dirs, checks))
+        Ok((content, listed_paths, pinned_files, staged_dirs, checks))
     }
 
     /// Get information about all available audio codecs

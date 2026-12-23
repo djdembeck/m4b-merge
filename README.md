@@ -59,7 +59,7 @@ Requires [FFmpeg](https://ffmpeg.org/) installed and available in your PATH.
 cargo install --path .
 ```
 
-The Docker build pins FFmpeg `9.1` and Fraunhofer FDK AAC `3.0.0`, uses `--enable-nonfree`, and includes their license notices. The published image records the exact source revisions and build arguments. Binary recipients receive the corresponding source through the public repositories and release identity.
+The Docker build pins FFmpeg `9.1` and Fraunhofer FDK AAC `3.0.0`, uses `--enable-nonfree`, and includes their license notices. FFmpeg marks this nonfree build as unredistributable, so distributors must retain the required permission from the rights holders. The published image records the exact source revisions and build arguments, and `docker/THIRD_PARTY_NOTICES.md` gives the source URLs, source-request method, and patent notice.
 
 ## Usage
 
@@ -246,11 +246,14 @@ Field semantics:
 - `output_codec` (optional) — `auto` (default), `match`, or `usac`. `auto`
   keeps the legacy extension-based copy/transcode decision and bitrate
   detection. `match` preserves compatible AAC or USAC streams when every input
-  has the same codec and MP4 parameters; mixed-codec and non-MP4 inputs use
-  AAC. A compatible multi-input AAC or USAC set may stream-copy in `match`.
-  `usac` converts the complete set to USAC in an MP4/M4B container; only a
-  compatible single USAC input may be copied. Raw `.usac` and `.xhe` inputs
-  are rejected.
+  has the same codec and MP4 parameters; a USAC set with differing layouts or
+  rates is re-encoded as USAC, and mixed-codec and non-MP4 inputs use AAC. A
+  compatible multi-input AAC or USAC set may stream-copy in `match`. `usac`
+  converts the complete set to USAC in an MP4/M4B container; only a compatible
+  single USAC input may be copied. USAC output uses 48 kHz when every input is
+  48 kHz and 44.1 kHz otherwise. It uses mono when every input is mono and
+  stereo otherwise, downmixing layouts with more than two channels. Raw
+  `.usac` and `.xhe` inputs are rejected.
 - `output_bitrate_kbps` (optional) — a positive total audio-stream bitrate in
   kbit/s, not a per-channel rate. In `match` and `usac`, an omitted or zero
   target preserves the resolved input bitrate; missing evidence fails with a
@@ -369,7 +372,7 @@ every setup and run-level failure of a machine-accepted invocation
 (`--machine --job` without `--dry-run`) emits a `failed` document:
 
 ```json
-{ "schema_version": 2, "resolver_version": "3",
+{ "schema_version": 2, "resolver_version": "4",
   "status": "succeeded | partial_failure | failed",
   "groups": [{ "group": "job", "outcome": "succeeded", "input_files": ["track1.m4b"],
     "artifacts": [ { "relative_path": "Author/Title.m4b", "kind": "audio", "exists": true },

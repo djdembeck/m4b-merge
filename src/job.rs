@@ -118,7 +118,7 @@ const RESERVED_FREEFORM_NAMES: &[&str] = &[
     "M4B_MERGE_AUDIO_ACTION",
 ];
 
-/// Additional stamp requests read from a machine job file.
+/// Machine-only job options read from a machine job file.
 ///
 /// Load this value with [`Job::load_with_machine_stamp_options`] and pass it
 /// to [`crate::processor::Processor::for_job_with_machine_stamp_options`].
@@ -127,6 +127,10 @@ pub struct MachineStampOptions {
     pub(crate) processing_stamp: Option<ProcessingStampPreset>,
     pub(crate) engine_stamp: bool,
     pub(crate) custom_stamps: Vec<CustomStamp>,
+    /// Optional output codec policy. Omitted preserves legacy Auto behavior.
+    pub(crate) output_codec: Option<crate::merge::OutputCodec>,
+    /// Optional explicit output bitrate in kbps.
+    pub(crate) output_bitrate_kbps: Option<u32>,
 }
 
 impl MachineStampOptions {
@@ -722,12 +726,6 @@ pub struct Job {
     pub input_supplied: Option<SuppliedInput>,
     pub overrides: Option<OverrideFields>,
     pub output_root: PathBuf,
-    /// Optional output codec policy. Omitted preserves legacy Auto behavior.
-    #[serde(default)]
-    pub output_codec: Option<crate::merge::OutputCodec>,
-    /// Optional explicit output bitrate in kbps.
-    #[serde(default)]
-    pub output_bitrate_kbps: Option<u32>,
     #[serde(default)]
     pub path_format: String,
     #[serde(default)]
@@ -774,10 +772,10 @@ pub struct Job {
 }
 
 impl Job {
-    /// Read a machine job file, including its optional stamp requests.
+    /// Read a machine job file, including its optional machine-only options.
     ///
-    /// The returned [`MachineStampOptions`] contains the validated stamp
-    /// requests without changing the public [`Job`] data shape.
+    /// The returned [`MachineStampOptions`] contains the validated stamp and
+    /// output codec options without changing the public [`Job`] data shape.
     pub fn load_with_machine_stamp_options(
         path: &std::path::Path,
     ) -> Result<(Self, MachineStampOptions)> {
@@ -790,11 +788,19 @@ impl Job {
         Ok((job, options))
     }
 
-    /// Read and parse a job file, then validate it.
+    /// Read and parse a job file, then validate it. Codec policy requires
+    /// [`Self::load_with_machine_stamp_options`] because it is machine-only
+    /// state and cannot be silently dropped by this released loader shape.
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
-        let job: Self = serde_json::from_str(&raw)
+        let wire: MachineJobWire = serde_json::from_str(&raw)
             .map_err(|e| JobError::Parse(format!("{}: {e}", path.display())))?;
+        let (job, options) = wire.into_parts();
+        if options.output_codec.is_some() || options.output_bitrate_kbps.is_some() {
+            return Err(JobError::Invalid(
+                "output codec and bitrate require load_with_machine_stamp_options".into(),
+            ));
+        }
         job.validate()?;
         Ok(job)
     }
@@ -957,8 +963,8 @@ impl Job {
 
         Ok(EffectiveJob {
             metadata: effective,
-            output_codec: self.output_codec,
-            output_bitrate_kbps: self.output_bitrate_kbps,
+            output_codec: None,
+            output_bitrate_kbps: None,
             policies: self.policies_from(),
             extra_atoms: self.extra_atoms,
             cover: self.cover.clone(),
@@ -1199,8 +1205,6 @@ impl MachineJobWire {
                 input_supplied,
                 overrides,
                 output_root,
-                output_codec,
-                output_bitrate_kbps,
                 path_format,
                 completed_directory,
                 processing_stamp,
@@ -1220,7 +1224,13 @@ impl MachineJobWire {
                 cover,
                 chapters,
             },
-            MachineStampOptions { processing_stamp, engine_stamp, custom_stamps },
+            MachineStampOptions {
+                processing_stamp,
+                engine_stamp,
+                custom_stamps,
+                output_codec,
+                output_bitrate_kbps,
+            },
         )
     }
 }
@@ -1872,9 +1882,8 @@ mod tests {
     #[test]
     fn current_api_job_schema_2_literal_compiles() {
         // The schema-2 `Job` shape, including the `language` and `isbn` policy
-        // fields the schema-2 cutover added. The released-compatibility fixture
-        // no longer carries a `Job` literal (its shape changed), so this is the
-        // current-API coverage for the new public shape.
+        // fields the schema-2 cutover added. Codec policy lives in the machine
+        // options, so the public struct stays at the released v2.5.0 shape.
         let _job = Job {
             schema_version: SCHEMA_VERSION,
             inputs: vec![std::path::PathBuf::from("input.m4b")],
@@ -1882,8 +1891,6 @@ mod tests {
             input_supplied: None,
             overrides: None,
             output_root: std::path::PathBuf::from("output"),
-            output_codec: None,
-            output_bitrate_kbps: None,
             path_format: String::new(),
             completed_directory: None,
             processing_stamp: None,
@@ -2007,33 +2014,47 @@ mod tests {
             "inputs": ["synthetic.m4b"],
             "input_supplied": { "title": "Fixture Book" },
             "output_root": output_root,
+            "processing_stamp": "bragibooks_v1",
             "output_codec": "usac",
             "output_bitrate_kbps": 96
         });
         let job_path = temp.path().join("codec.json");
         std::fs::write(&job_path, serde_json::to_vec(&job_json).unwrap()).expect("write codec job");
 
-        let job = Job::load(&job_path).expect("load codec job");
-        assert_eq!(job.output_codec, Some(crate::merge::OutputCodec::Usac));
-        assert_eq!(job.output_bitrate_kbps, Some(96));
-        let (machine_job, _) =
+        // The released loader reports the explicit boundary instead of dropping policy.
+        let error = Job::load(&job_path).unwrap_err();
+        assert!(error.to_string().contains("load_with_machine_stamp_options"), "{error}");
+        let (machine_job, options) =
             Job::load_with_machine_stamp_options(&job_path).expect("load machine codec job");
-        assert_eq!(machine_job.output_codec, Some(crate::merge::OutputCodec::Usac));
-        assert_eq!(machine_job.output_bitrate_kbps, Some(96));
+        assert_eq!(machine_job.processing_stamp, Some(ProcessingStampPreset::BragibooksV1));
+        assert_eq!(options.processing_stamp, Some(ProcessingStampPreset::BragibooksV1));
+        assert_eq!(options.output_codec, Some(crate::merge::OutputCodec::Usac));
+        assert_eq!(options.output_bitrate_kbps, Some(96));
 
         // Omitted fields keep the legacy defaults.
         let mut omitted = job_json;
         let object = omitted.as_object_mut().unwrap();
         object.remove("output_codec");
         object.remove("output_bitrate_kbps");
-        let parsed: Job = serde_json::from_value(omitted).unwrap();
-        assert_eq!(parsed.output_codec, None);
-        assert_eq!(parsed.output_bitrate_kbps, None);
+        let omitted_path = temp.path().join("omitted.json");
+        std::fs::write(&omitted_path, serde_json::to_vec(&omitted).unwrap())
+            .expect("write omitted job");
+        let (parsed, parsed_options) =
+            Job::load_with_machine_stamp_options(&omitted_path).expect("load omitted codec job");
+        assert_eq!(parsed.processing_stamp, Some(ProcessingStampPreset::BragibooksV1));
+        assert_eq!(parsed_options.output_codec, None);
+        assert_eq!(parsed_options.output_bitrate_kbps, None);
+        assert_eq!(Job::load(&omitted_path).unwrap().schema_version, 2);
 
         // Unknown codec names stay strict on both loaders.
-        let invalid = r#"{"schema_version":2,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"/o","output_codec":"opus"}"#;
-        assert!(serde_json::from_str::<Job>(invalid).is_err());
-        assert!(serde_json::from_str::<MachineJobWire>(invalid).is_err());
+        let invalid = temp.path().join("invalid-codec.json");
+        std::fs::write(
+            &invalid,
+            r#"{"schema_version":2,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"/o","output_codec":"opus"}"#,
+        )
+        .expect("write invalid codec job");
+        assert!(Job::load(&invalid).is_err());
+        assert!(Job::load_with_machine_stamp_options(&invalid).is_err());
     }
 
     #[test]

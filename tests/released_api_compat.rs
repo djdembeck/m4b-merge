@@ -6,15 +6,13 @@ use m4b_merge::capabilities::{
 use m4b_merge::job::Artifact;
 use m4b_merge::processor::ProcessingResult;
 
-// The released v2.4.0 public surface that has NOT changed. The `Job` struct is
-// deliberately absent: the schema-2 cutover added the required `language` and
-// `isbn` policy fields and USAC added optional codec fields, so a v2.4.0 `Job`
-// struct literal no longer compiles. That source break is intentional and is
-// covered by the current-API job tests in `src/job.rs`; the
-// released-compatibility fixture keeps only the types whose shape and
-// serialization are unchanged, so it still verifies that a downstream caller's
-// `Artifact`, `ProcessingResult`, and `Capabilities` literals and JSON keep
-// their released form.
+// The released v2.4.0 public surface that has NOT changed. The v2.4.0 `Job`
+// struct literal no longer compiles because the schema-2 cutover added the
+// required `language` and `isbn` policy fields; its current shape is covered
+// below as the released v2.5.0 surface. This fixture keeps the types whose
+// shape and serialization are unchanged, so it still verifies that a
+// downstream caller's `Artifact`, `ProcessingResult`, and `Capabilities`
+// literals and JSON keep their released form.
 #[test]
 fn released_v2_4_0_struct_literals_still_compile() {
     let artifact = Artifact {
@@ -80,4 +78,67 @@ fn released_v2_4_0_struct_literals_still_compile() {
     assert_eq!(machine["engine_stamp"], true);
     assert_eq!(machine["custom_stamps"], true);
     assert!(machine.get("output_codecs").is_none());
+}
+
+#[test]
+fn released_v2_5_0_job_literal_still_compiles() {
+    use m4b_merge::job::{
+        ChaptersPolicy, CoverPolicy, ExtraAtomsPolicy, FieldPolicy, Job, SubtitlePolicy,
+        TitlePolicy,
+    };
+
+    let job = Job {
+        schema_version: 2,
+        inputs: vec![PathBuf::from("input.m4b")],
+        input_provider: None,
+        input_supplied: None,
+        overrides: None,
+        output_root: PathBuf::from("output"),
+        path_format: String::new(),
+        completed_directory: None,
+        processing_stamp: None,
+        source: None,
+        title: TitlePolicy::default(),
+        subtitle: SubtitlePolicy::default(),
+        authors: FieldPolicy::default(),
+        narrators: FieldPolicy::default(),
+        series: FieldPolicy::default(),
+        description: FieldPolicy::default(),
+        genres: FieldPolicy::default(),
+        year: FieldPolicy::default(),
+        publisher: FieldPolicy::default(),
+        language: FieldPolicy::default(),
+        isbn: FieldPolicy::default(),
+        extra_atoms: ExtraAtomsPolicy::default(),
+        cover: CoverPolicy::default(),
+        chapters: ChaptersPolicy::default(),
+    };
+    assert_eq!(job.schema_version, 2);
+}
+
+#[test]
+fn released_loaders_accept_machine_job_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let job_path = temp.path().join("job.json");
+    std::fs::write(
+        &job_path,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 2,
+            "inputs": ["synthetic.m4b"],
+            "input_supplied": { "title": "Fixture Book" },
+            "output_root": temp.path().join("output"),
+            "processing_stamp": "bragibooks_v1",
+            "output_codec": "usac",
+            "output_bitrate_kbps": 64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let error = m4b_merge::job::Job::load(&job_path).unwrap_err();
+    assert!(error.to_string().contains("load_with_machine_stamp_options"), "{error}");
+    let (job, options) = m4b_merge::job::Job::load_with_machine_stamp_options(&job_path)
+        .expect("machine loader accepts new job keys");
+    assert_eq!(job.schema_version, 2);
+    let _ = options;
 }

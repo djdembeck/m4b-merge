@@ -915,7 +915,12 @@ impl Processor {
         // fetch of the run; in supplied mode no client exists at all. Dry-run
         // never resolves, so it stays network-free.
         let resolved_job: Option<crate::job::EffectiveJob> = match &self.job {
-            Some(job) if !self.config.dry_run => Some(job.resolve(self.api_client.as_ref()).await?),
+            Some(job) if !self.config.dry_run => {
+                let mut effective = job.resolve(self.api_client.as_ref()).await?;
+                effective.output_codec = self.stamp_options.output_codec;
+                effective.output_bitrate_kbps = self.stamp_options.output_bitrate_kbps;
+                Some(effective)
+            }
             _ => None,
         };
         if resolved_job.is_some() {
@@ -1582,6 +1587,38 @@ impl Processor {
         // end of the provider's chapter list but before the longer merged
         // audio ends.
 
+        // Pin and resolve the merge once, using the pinned input revision for
+        // codec probing. The resolved mode, not the file extension alone,
+        // decides whether strict preservation is possible before staging.
+        let (codec, bitrate) = (effective.output_codec, effective.output_bitrate_kbps);
+        let mut merge_job = MergeJob::new(group.files.clone(), PathBuf::new())
+            .with_threads(self.config.num_cpus)
+            .with_format("mp4");
+        if let Some(codec) = codec {
+            merge_job = merge_job.with_output_codec(codec, bitrate);
+        } else if let Some(bitrate) = bitrate {
+            merge_job.output_bitrate_kbps = Some(bitrate);
+        }
+        let prepared_merge = self
+            .merger
+            .prepare_scoped(&merge_job, duration_scope)
+            .map_err(ProcessorError::Merge)?;
+        let resolved_native_copy =
+            is_single_input && prepared_merge.mode() == crate::merge::MergeMode::Copy;
+        if !resolved_native_copy
+            && (effective.preserve_chapters_requires_single_input()
+                || effective.preserve_cover_requires_single_input())
+        {
+            let policy = if effective.preserve_chapters_requires_single_input() {
+                "chapters"
+            } else {
+                "cover"
+            };
+            return Err(ProcessorError::Job(crate::job::JobError::Invalid(format!(
+                "{policy} policy 'preserve' requires a native copy; the resolved merge transcoded "
+            ))));
+        }
+
         // Engine-side no-clobber: no name is reserved at the final path.
         // This advisory precheck creates and validates the parent directories
         // and reports an already-taken final name early; the binding
@@ -1630,13 +1667,40 @@ impl Processor {
         // created. On Linux the descriptor stays open across the merge
         // (and its FFmpeg child), so native copies and FFmpeg write the
         // reserved inode, never a replacement at the staging pathname.
-        let merge_mode = self.merge_into_stage_retaining(
-            &group.files,
-            &mut staged_file,
-            &staged_path,
-            Some((effective.output_codec, effective.output_bitrate_kbps)),
-            duration_scope,
-        )?;
+        let merge_mode = if resolved_native_copy {
+            #[cfg(target_os = "linux")]
+            let result = self
+                .merger
+                .copy_prepared_single_into(prepared_merge, &mut staged_file)
+                .map(|()| crate::merge::MergeMode::Copy);
+            #[cfg(not(target_os = "linux"))]
+            let result = {
+                drop(prepared_merge);
+                Ok(crate::merge::MergeMode::Copy)
+            };
+            result.map_err(|e| ProcessorError::RetainedStaged {
+                path: staged_path.clone(),
+                source: Box::new(ProcessorError::Merge(e)),
+            })?
+        } else {
+            #[cfg(target_os = "linux")]
+            let result = {
+                use std::os::fd::AsRawFd;
+                let fd = staged_file.as_raw_fd();
+                merge_job.output_path = PathBuf::from(format!("/proc/self/fd/{fd}"));
+                self.merger.execute_prepared_inheriting(&merge_job, prepared_merge, &[fd])
+            };
+            #[cfg(not(target_os = "linux"))]
+            let result = {
+                let mode = prepared_merge.mode();
+                drop(prepared_merge);
+                Ok(mode)
+            };
+            result.map_err(|e| ProcessorError::RetainedStaged {
+                path: staged_path.clone(),
+                source: Box::new(ProcessorError::Merge(e)),
+            })?
+        };
         if merge_mode != crate::merge::MergeMode::Copy
             && (effective.preserve_chapters_requires_single_input()
                 || effective.preserve_cover_requires_single_input())
@@ -2193,84 +2257,6 @@ impl Processor {
                     ProcessorError::OutputDirCreation(format!("Failed to create staging file: {e}"))
                 })
         }
-    }
-
-    /// Linux procfs descriptor paths reopen the reserved inode, even if its
-    /// original directory entry was replaced. Rust opens files CLOEXEC, so
-    /// temporarily clear that flag while FFmpeg inherits the reservation.
-    #[cfg(target_os = "linux")]
-    fn merge_job_into_stage(
-        &self,
-        files: &[AudioFile],
-        staged_file: &mut std::fs::File,
-        audio_policy: Option<(Option<crate::merge::OutputCodec>, Option<u32>)>,
-        duration_scope: &DurationScope,
-    ) -> crate::merge::Result<crate::merge::MergeMode> {
-        use std::os::fd::AsRawFd;
-
-        let codec_policy_requires_merge = audio_policy.is_some_and(|(codec, bitrate)| {
-            let requested_target = bitrate.is_some();
-            requested_target
-                || matches!(
-                    codec,
-                    Some(crate::merge::OutputCodec::Match | crate::merge::OutputCodec::Usac)
-                )
-        });
-        if !codec_policy_requires_merge
-            && files.len() == 1
-            && crate::merge::MergeMode::from_files(files) == crate::merge::MergeMode::Copy
-        {
-            return self
-                .merger
-                .copy_single_file_into(&files[0], staged_file, duration_scope)
-                .map(|()| crate::merge::MergeMode::Copy);
-        }
-        let fd = staged_file.as_raw_fd();
-        let mut job = MergeJob::new(files.to_vec(), PathBuf::from(format!("/proc/self/fd/{fd}")))
-            .with_threads(self.config.num_cpus)
-            .with_format("mp4");
-        if let Some((codec, bitrate)) = audio_policy {
-            if let Some(codec) = codec {
-                job = job.with_output_codec(codec, bitrate);
-            } else if let Some(bitrate) = bitrate {
-                job.output_bitrate_kbps = Some(bitrate);
-            }
-        }
-        self.merger.merge_scoped_inheriting(&job, duration_scope, &[fd])
-    }
-
-    /// Descriptor-bound merge with the no-unlink failure policy: a merge
-    /// failure retains the completed stage and reports it, never cleans it
-    /// up by pathname.
-    #[cfg(target_os = "linux")]
-    fn merge_into_stage_retaining(
-        &self,
-        files: &[AudioFile],
-        staged_file: &mut std::fs::File,
-        staged_path: &std::path::Path,
-        audio_policy: Option<(Option<crate::merge::OutputCodec>, Option<u32>)>,
-        duration_scope: &DurationScope,
-    ) -> Result<crate::merge::MergeMode> {
-        self.merge_job_into_stage(files, staged_file, audio_policy, duration_scope).map_err(|e| {
-            ProcessorError::RetainedStaged {
-                path: staged_path.to_path_buf(),
-                source: Box::new(ProcessorError::Merge(e)),
-            }
-        })
-    }
-    #[cfg(not(target_os = "linux"))]
-    fn merge_into_stage_retaining(
-        &self,
-        files: &[AudioFile],
-        staged_file: &mut std::fs::File,
-        staged_path: &std::path::Path,
-        audio_policy: Option<(Option<crate::merge::OutputCodec>, Option<u32>)>,
-        duration_scope: &DurationScope,
-    ) -> Result<crate::merge::MergeMode> {
-        // Unreachable: job execution is refused on non-Linux platforms
-        // before any stage is created (see `job_execution_supported`).
-        let _ = (staged_file, staged_path, audio_policy, duration_scope);
-        Ok(crate::merge::MergeMode::from_files(files))
     }
 
     /// Test-only staging basename for deterministic pre-install races.
@@ -5053,7 +5039,19 @@ mod tests {
             std::fs::rename(&stage, &reserved).unwrap();
             std::os::unix::fs::symlink(&external, &stage).unwrap();
 
-            processor.merge_job_into_stage(&files, &mut file, None, &DurationScope::new()).unwrap();
+            let mut job = MergeJob::new(files.clone(), PathBuf::new())
+                .with_threads(processor.config.num_cpus)
+                .with_format("mp4");
+            let prepared = processor.merger.prepare_scoped(&job, &DurationScope::new()).unwrap();
+            let mode = prepared.mode();
+            if mode == crate::merge::MergeMode::Copy && files.len() == 1 {
+                processor.merger.copy_prepared_single_into(prepared, &mut file).unwrap();
+            } else {
+                use std::os::fd::AsRawFd;
+                let fd = file.as_raw_fd();
+                job.output_path = PathBuf::from(format!("/proc/self/fd/{fd}"));
+                processor.merger.execute_prepared_inheriting(&job, prepared, &[fd]).unwrap();
+            }
             assert_eq!(file.metadata().unwrap().ino(), inode);
             assert_eq!(std::fs::metadata(&reserved).unwrap().ino(), inode);
             assert!(file.metadata().unwrap().len() > 0);
@@ -7083,27 +7081,72 @@ mod tests {
         assert!(!output_root.join("A/P.m4b").exists());
     }
 
+    #[tokio::test]
+    async fn machine_loader_preserves_codec_policy_with_released_job_shape() {
+        let temp = TempDir::new().unwrap();
+        let input = create_test_m4b(&temp.path().join("Book"), 1);
+        let output_root = temp.path().join("out");
+        let job_path = temp.path().join("job.json");
+        std::fs::write(
+            &job_path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 2,
+                "inputs": [input],
+                "input_supplied": { "title": "P" },
+                "output_root": output_root,
+                "output_codec": "usac",
+                "output_bitrate_kbps": 64
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let job = crate::job::Job::load(&job_path).unwrap_err();
+        assert!(job.to_string().contains("load_with_machine_stamp_options"), "{job}");
+
+        let (job, options) = crate::job::Job::load_with_machine_stamp_options(&job_path).unwrap();
+        let processor = Processor::for_job_with_machine_stamp_options(
+            job.clone(),
+            job_config(&temp, &output_root),
+            options,
+        )
+        .unwrap();
+        let mut effective = job.resolve(None).await.unwrap();
+        effective.output_codec = processor.stamp_options.output_codec;
+        effective.output_bitrate_kbps = processor.stamp_options.output_bitrate_kbps;
+        assert_eq!(effective.output_codec, Some(crate::merge::OutputCodec::Usac));
+        assert_eq!(effective.output_bitrate_kbps, Some(64));
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn strict_preservation_rejects_resolved_transcode_and_retains_stage() {
+    async fn strict_preservation_rejects_resolved_transcode_before_staging() {
         let temp = TempDir::new().unwrap();
         for (index, policy) in ["chapters", "cover"].into_iter().enumerate() {
             let input = create_test_m4b(&temp.path().join(format!("Book{index}")), 2);
             let output_root = temp.path().join(format!("out{index}"));
-            let job: crate::job::Job = serde_json::from_value(serde_json::json!({
-                "schema_version": 2,
-                "inputs": [input],
-                "input_supplied": { "title": "P", "authors": ["A"] },
-                "output_root": output_root,
-                "path_format": "{author}/{title}",
-                "output_codec": "match",
-                "output_bitrate_kbps": 96,
-                policy: "preserve"
-            }))
+            let job_path = temp.path().join(format!("job-{index}.json"));
+            std::fs::write(
+                &job_path,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 2,
+                    "inputs": [input],
+                    "input_supplied": { "title": "P", "authors": ["A"] },
+                    "output_root": output_root,
+                    "path_format": "{author}/{title}",
+                    "output_codec": "match",
+                    "output_bitrate_kbps": 96,
+                    policy: "preserve"
+                }))
+                .unwrap(),
+            )
             .unwrap();
-            let mut processor = Processor::for_job(
+            let (job, options) =
+                crate::job::Job::load_with_machine_stamp_options(&job_path).unwrap();
+            let processor = Processor::for_job_with_machine_stamp_options(
                 job,
                 job_config(&temp, &temp.path().join(format!("cfg{index}"))),
+                options,
             )
             .unwrap();
             let run = processor.run(vec![input.clone()], &NoOpProgressHandler).await.unwrap();
@@ -7111,7 +7154,10 @@ mod tests {
             assert!(!run.complete, "{policy} preserve must reject a transcode");
             let error = run.outcomes[0].error.as_deref().unwrap();
             assert!(error.contains("resolved merge transcoded"), "{policy}: {error}");
-            assert_eq!(run.outcomes[0].preserved_artifacts.len(), 1, "{policy}: stage retained");
+            assert!(
+                run.outcomes[0].preserved_artifacts.is_empty(),
+                "{policy}: pre-merge rejection creates no stage"
+            );
             assert!(!output_root.join("A/P.m4b").exists(), "{policy}: no final output");
             assert!(input.exists(), "{policy}: source retained");
         }
@@ -7157,20 +7203,28 @@ mod tests {
 
         for (index, policy) in ["chapters", "cover"].into_iter().enumerate() {
             let output_root = temp.path().join(format!("out-{index}"));
-            let job: crate::job::Job = serde_json::from_value(serde_json::json!({
-                "schema_version": 2,
-                "inputs": [input],
-                "input_supplied": { "title": "P", "authors": ["A"] },
-                "output_root": output_root,
-                "path_format": "{author}/{title}",
-                "output_codec": "usac",
-                "output_bitrate_kbps": 64,
-                policy: "preserve"
-            }))
+            let job_path = temp.path().join(format!("job-{index}.json"));
+            std::fs::write(
+                &job_path,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 2,
+                    "inputs": [input],
+                    "input_supplied": { "title": "P", "authors": ["A"] },
+                    "output_root": output_root,
+                    "path_format": "{author}/{title}",
+                    "output_codec": "usac",
+                    "output_bitrate_kbps": 64,
+                    policy: "preserve"
+                }))
+                .unwrap(),
+            )
             .unwrap();
-            let mut processor = Processor::for_job(
+            let (job, options) =
+                crate::job::Job::load_with_machine_stamp_options(&job_path).unwrap();
+            let mut processor = Processor::for_job_with_machine_stamp_options(
                 job,
                 job_config(&temp, &temp.path().join(format!("cfg-{index}"))),
+                options,
             )
             .unwrap();
             processor.ffmpeg = ffmpeg.clone();
@@ -7180,14 +7234,14 @@ mod tests {
             assert!(!run.complete, "{policy} preserve must reject a transcode");
             let error = run.outcomes[0].error.as_deref().unwrap();
             assert!(error.contains("resolved merge transcoded"), "{policy}: {error}");
-            assert_eq!(run.outcomes[0].preserved_artifacts.len(), 1, "{policy}: stage retained");
+            assert!(
+                run.outcomes[0].preserved_artifacts.is_empty(),
+                "{policy}: pre-merge rejection creates no stage"
+            );
             assert!(!output_root.join("A/P.m4b").exists(), "{policy}: no final output");
             assert!(input.exists(), "{policy}: source retained");
         }
-        let arguments = std::fs::read_to_string(arguments).unwrap();
-        assert!(arguments.contains("libfdk_xhe_aac"), "{arguments}");
-        assert!(arguments.contains("-ar 44100"), "{arguments}");
-        assert!(arguments.contains("-ac 1"), "{arguments}");
+        assert!(!arguments.exists(), "a rejected strict-preservation job must never invoke FFmpeg");
     }
 
     #[test]
