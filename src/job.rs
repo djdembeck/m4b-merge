@@ -788,19 +788,13 @@ impl Job {
         Ok((job, options))
     }
 
-    /// Read and parse a job file, then validate it. Codec policy requires
-    /// [`Self::load_with_machine_stamp_options`] because it is machine-only
-    /// state and cannot be silently dropped by this released loader shape.
+    /// Read and parse a job file, then validate it. Codec policy belongs to
+    /// the explicit machine loader because this released loader rejects
+    /// unknown fields instead of silently dropping machine-only state.
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
-        let wire: MachineJobWire = serde_json::from_str(&raw)
+        let job: Self = serde_json::from_str(&raw)
             .map_err(|e| JobError::Parse(format!("{}: {e}", path.display())))?;
-        let (job, options) = wire.into_parts();
-        if options.output_codec.is_some() || options.output_bitrate_kbps.is_some() {
-            return Err(JobError::Invalid(
-                "output codec and bitrate require load_with_machine_stamp_options".into(),
-            ));
-        }
         job.validate()?;
         Ok(job)
     }
@@ -963,8 +957,6 @@ impl Job {
 
         Ok(EffectiveJob {
             metadata: effective,
-            output_codec: None,
-            output_bitrate_kbps: None,
             policies: self.policies_from(),
             extra_atoms: self.extra_atoms,
             cover: self.cover.clone(),
@@ -1763,8 +1755,6 @@ pub enum GroupOutcome {
 pub struct EffectiveJob {
     /// Effective (base + overrides) metadata; feeds naming and `Write` values.
     pub metadata: BookMetadata,
-    pub output_codec: Option<crate::merge::OutputCodec>,
-    pub output_bitrate_kbps: Option<u32>,
     /// Per-atom write policies for the scalar metadata fields.
     pub policies: WritePolicies,
     /// What happens to every mp4ameta-named atom the engine does not own.
@@ -2021,9 +2011,9 @@ mod tests {
         let job_path = temp.path().join("codec.json");
         std::fs::write(&job_path, serde_json::to_vec(&job_json).unwrap()).expect("write codec job");
 
-        // The released loader reports the explicit boundary instead of dropping policy.
+        // Job's released deny-unknown-fields contract rejects machine-only keys.
         let error = Job::load(&job_path).unwrap_err();
-        assert!(error.to_string().contains("load_with_machine_stamp_options"), "{error}");
+        assert!(error.to_string().contains("unknown field `output_bitrate_kbps`"), "{error}");
         let (machine_job, options) =
             Job::load_with_machine_stamp_options(&job_path).expect("load machine codec job");
         assert_eq!(machine_job.processing_stamp, Some(ProcessingStampPreset::BragibooksV1));

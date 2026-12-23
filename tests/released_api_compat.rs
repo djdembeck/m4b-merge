@@ -114,10 +114,43 @@ fn released_v2_5_0_job_literal_still_compiles() {
         chapters: ChaptersPolicy::default(),
     };
     assert_eq!(job.schema_version, 2);
+
+    let effective = m4b_merge::job::EffectiveJob {
+        metadata: m4b_merge::metadata::BookMetadata::new("id", "P", ""),
+        policies: m4b_merge::job::WritePolicies {
+            title: TitlePolicy::default(),
+            subtitle: SubtitlePolicy::default(),
+            authors: FieldPolicy::default(),
+            narrators: FieldPolicy::default(),
+            series: FieldPolicy::default(),
+            description: FieldPolicy::default(),
+            genres: FieldPolicy::default(),
+            year: FieldPolicy::default(),
+            publisher: FieldPolicy::default(),
+            language: FieldPolicy::default(),
+            isbn: FieldPolicy::default(),
+        },
+        extra_atoms: ExtraAtomsPolicy::default(),
+        cover: CoverPolicy::default(),
+        chapters: ChaptersPolicy::default(),
+        path_format: String::new(),
+        completed_directory: None,
+    };
+    assert_eq!(effective.metadata.title, "P");
+
+    let merge_job = m4b_merge::merge::MergeJob {
+        input_files: vec![],
+        output_path: PathBuf::from("output/Book.m4b"),
+        mode: m4b_merge::merge::MergeMode::Copy,
+        target_bitrate: None,
+        num_threads: None,
+        output_format: None,
+    };
+    assert!(merge_job.input_files.is_empty());
 }
 
 #[test]
-fn released_loaders_accept_machine_job_keys() {
+fn released_loader_rejects_machine_only_codec_keys() {
     let temp = tempfile::tempdir().unwrap();
     let job_path = temp.path().join("job.json");
     std::fs::write(
@@ -136,7 +169,7 @@ fn released_loaders_accept_machine_job_keys() {
     .unwrap();
 
     let error = m4b_merge::job::Job::load(&job_path).unwrap_err();
-    assert!(error.to_string().contains("load_with_machine_stamp_options"), "{error}");
+    assert!(error.to_string().contains("unknown field `output_bitrate_kbps`"), "{error}");
     let (job, options) = m4b_merge::job::Job::load_with_machine_stamp_options(&job_path)
         .expect("machine loader accepts new job keys");
     assert_eq!(job.schema_version, 2);

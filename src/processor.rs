@@ -8,7 +8,7 @@ use crate::api::{MetadataError, MetadataSource};
 use crate::audio::ffmpeg::{DurationScope, FFmpeg, FFmpegError};
 use crate::config::Config;
 use crate::discovery::{AudioFile, AudioGroup, DiscoveryError};
-use crate::merge::{MergeError, MergeJob, Merger};
+use crate::merge::{MergeError, MergeJob, Merger, StructuredMergeJob};
 use crate::metadata::BookMetadata;
 use crate::tagging::{Tagger, TaggingError, describe_out_of_range_chapters, format_duration};
 
@@ -916,9 +916,7 @@ impl Processor {
         // never resolves, so it stays network-free.
         let resolved_job: Option<crate::job::EffectiveJob> = match &self.job {
             Some(job) if !self.config.dry_run => {
-                let mut effective = job.resolve(self.api_client.as_ref()).await?;
-                effective.output_codec = self.stamp_options.output_codec;
-                effective.output_bitrate_kbps = self.stamp_options.output_bitrate_kbps;
+                let effective = job.resolve(self.api_client.as_ref()).await?;
                 Some(effective)
             }
             _ => None,
@@ -1590,15 +1588,15 @@ impl Processor {
         // Pin and resolve the merge once, using the pinned input revision for
         // codec probing. The resolved mode, not the file extension alone,
         // decides whether strict preservation is possible before staging.
-        let (codec, bitrate) = (effective.output_codec, effective.output_bitrate_kbps);
-        let mut merge_job = MergeJob::new(group.files.clone(), PathBuf::new())
-            .with_threads(self.config.num_cpus)
-            .with_format("mp4");
-        if let Some(codec) = codec {
-            merge_job = merge_job.with_output_codec(codec, bitrate);
-        } else if let Some(bitrate) = bitrate {
-            merge_job.output_bitrate_kbps = Some(bitrate);
-        }
+        let (codec, bitrate) =
+            (self.stamp_options.output_codec, self.stamp_options.output_bitrate_kbps);
+        let merge_job = StructuredMergeJob::from_job_and_codec(
+            MergeJob::new(group.files.clone(), PathBuf::new())
+                .with_threads(self.config.num_cpus)
+                .with_format("mp4"),
+            codec,
+            bitrate,
+        );
         let prepared_merge = self
             .merger
             .prepare_scoped(&merge_job, duration_scope)
@@ -1687,6 +1685,7 @@ impl Processor {
             let result = {
                 use std::os::fd::AsRawFd;
                 let fd = staged_file.as_raw_fd();
+                let mut merge_job = merge_job.merge_job().clone();
                 merge_job.output_path = PathBuf::from(format!("/proc/self/fd/{fd}"));
                 self.merger.execute_prepared_inheriting(&merge_job, prepared_merge, &[fd])
             };
@@ -7101,8 +7100,8 @@ mod tests {
         )
         .unwrap();
 
-        let job = crate::job::Job::load(&job_path).unwrap_err();
-        assert!(job.to_string().contains("load_with_machine_stamp_options"), "{job}");
+        let error = crate::job::Job::load(&job_path).unwrap_err();
+        assert!(error.to_string().contains("unknown field `output_bitrate_kbps`"), "{error}");
 
         let (job, options) = crate::job::Job::load_with_machine_stamp_options(&job_path).unwrap();
         let processor = Processor::for_job_with_machine_stamp_options(
@@ -7111,11 +7110,10 @@ mod tests {
             options,
         )
         .unwrap();
-        let mut effective = job.resolve(None).await.unwrap();
-        effective.output_codec = processor.stamp_options.output_codec;
-        effective.output_bitrate_kbps = processor.stamp_options.output_bitrate_kbps;
-        assert_eq!(effective.output_codec, Some(crate::merge::OutputCodec::Usac));
-        assert_eq!(effective.output_bitrate_kbps, Some(64));
+        let effective = job.resolve(None).await.unwrap();
+        assert_eq!(effective.metadata.title, "P");
+        assert_eq!(processor.stamp_options.output_codec, Some(crate::merge::OutputCodec::Usac));
+        assert_eq!(processor.stamp_options.output_bitrate_kbps, Some(64));
     }
 
     #[cfg(target_os = "linux")]

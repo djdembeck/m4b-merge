@@ -210,10 +210,110 @@ pub struct MergeJob {
     pub num_threads: Option<usize>,
     /// Explicit muxer for descriptor-bound job outputs without an extension.
     pub output_format: Option<&'static str>,
-    /// Optional structured-job codec policy. `None` is legacy Auto.
+}
+
+/// Optional codec policy for the structured merge path. Kept outside the
+/// released MergeJob struct so existing struct literals remain source compatible.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MergeCodecPolicy {
     pub output_codec: Option<OutputCodec>,
-    /// Optional explicit target bitrate in kbps.
     pub output_bitrate_kbps: Option<u32>,
+}
+
+/// A merge job with structured codec policy. Legacy MergeJob values use an
+/// empty policy; machine jobs use this wrapper to carry their frozen policy.
+#[derive(Debug, Clone)]
+pub struct StructuredMergeJob {
+    job: MergeJob,
+    policy: MergeCodecPolicy,
+}
+
+impl StructuredMergeJob {
+    pub fn from_job_and_codec(
+        job: MergeJob,
+        codec: Option<OutputCodec>,
+        bitrate_kbps: Option<u32>,
+    ) -> Self {
+        Self {
+            job,
+            policy: MergeCodecPolicy { output_codec: codec, output_bitrate_kbps: bitrate_kbps },
+        }
+    }
+
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.job.num_threads = Some(threads);
+        self
+    }
+
+    pub fn with_format(mut self, format: &'static str) -> Self {
+        self.job.output_format = Some(format);
+        self
+    }
+
+    pub fn with_mode(mut self, mode: MergeMode) -> Self {
+        self.job.mode = mode;
+        self
+    }
+
+    pub fn with_bitrate(mut self, bitrate: u32) -> Self {
+        self.job.target_bitrate = Some(bitrate);
+        self
+    }
+
+    pub fn with_output_codec(mut self, codec: OutputCodec, bitrate_kbps: Option<u32>) -> Self {
+        self.policy.output_codec = Some(codec);
+        self.policy.output_bitrate_kbps = bitrate_kbps;
+        self
+    }
+
+    pub fn with_output_bitrate(mut self, bitrate_kbps: Option<u32>) -> Self {
+        self.policy.output_bitrate_kbps = bitrate_kbps;
+        self
+    }
+
+    pub fn merge_job(&self) -> &MergeJob {
+        &self.job
+    }
+
+    pub fn codec_policy(&self) -> MergeCodecPolicy {
+        self.policy
+    }
+}
+
+/// Read-only access to a merge job and its optional structured codec policy.
+pub trait MergeJobLike: Clone {
+    fn merge_job(&self) -> &MergeJob;
+    fn codec_policy(&self) -> MergeCodecPolicy;
+}
+
+impl MergeJobLike for MergeJob {
+    fn merge_job(&self) -> &MergeJob {
+        self
+    }
+
+    fn codec_policy(&self) -> MergeCodecPolicy {
+        MergeCodecPolicy::default()
+    }
+}
+
+impl MergeJobLike for StructuredMergeJob {
+    fn merge_job(&self) -> &MergeJob {
+        &self.job
+    }
+
+    fn codec_policy(&self) -> MergeCodecPolicy {
+        self.policy
+    }
+}
+
+impl<T: MergeJobLike> MergeJobLike for &T {
+    fn merge_job(&self) -> &MergeJob {
+        (*self).merge_job()
+    }
+
+    fn codec_policy(&self) -> MergeCodecPolicy {
+        (*self).codec_policy()
+    }
 }
 
 impl MergeJob {
@@ -228,8 +328,6 @@ impl MergeJob {
             target_bitrate: None,
             num_threads: None,
             output_format: None,
-            output_codec: None,
-            output_bitrate_kbps: None,
         }
     }
 
@@ -245,11 +343,18 @@ impl MergeJob {
         self
     }
 
-    /// Set the structured-job output codec policy and optional target.
-    pub fn with_output_codec(mut self, codec: OutputCodec, bitrate_kbps: Option<u32>) -> Self {
-        self.output_codec = Some(codec);
-        self.output_bitrate_kbps = bitrate_kbps;
-        self
+    /// Attach structured codec policy without changing the released MergeJob shape.
+    pub fn with_output_codec(
+        self,
+        codec: OutputCodec,
+        bitrate_kbps: Option<u32>,
+    ) -> StructuredMergeJob {
+        StructuredMergeJob::from_job_and_codec(self, Some(codec), bitrate_kbps)
+    }
+
+    /// Attach an explicit target to structured Auto policy.
+    pub fn with_output_bitrate(self, bitrate_kbps: Option<u32>) -> StructuredMergeJob {
+        StructuredMergeJob::from_job_and_codec(self, None, bitrate_kbps)
     }
 
     /// Set number of threads for encoding
@@ -313,15 +418,20 @@ impl ResolvedMergePlan {
 }
 
 /// Resolve the structured-job codec policy from probed input evidence.
-pub fn resolve_merge_plan(job: &MergeJob, inputs: &[AudioStreamInfo]) -> Result<ResolvedMergePlan> {
-    if job.output_codec.is_none() && job.output_bitrate_kbps.is_none() {
+pub fn resolve_merge_plan(
+    job: impl MergeJobLike,
+    inputs: &[AudioStreamInfo],
+) -> Result<ResolvedMergePlan> {
+    let policy = job.codec_policy();
+    let job = job.merge_job();
+    if policy.output_codec.is_none() && policy.output_bitrate_kbps.is_none() {
         let bitrate = (job.mode == MergeMode::Transcode)
             .then(|| job.target_bitrate.unwrap_or(DEFAULT_AAC_BITRATE_KBPS));
         return Ok(ResolvedMergePlan::legacy(job.mode, bitrate));
     }
 
     // A bitrate without a codec is an explicit target for legacy Auto.
-    let codec = job.output_codec.unwrap_or(OutputCodec::Auto);
+    let codec = policy.output_codec.unwrap_or(OutputCodec::Auto);
     if inputs.len() != job.input_files.len() || inputs.is_empty() {
         return Err(MergeError::OperationFailed(
             "codec-aware merge requires one probed audio stream per input".into(),
@@ -377,8 +487,8 @@ pub fn resolve_merge_plan(job: &MergeJob, inputs: &[AudioStreamInfo]) -> Result<
             OutputCodec::Match => !mixed_codecs,
             OutputCodec::Usac => inputs.len() == 1 && inputs.iter().all(AudioStreamInfo::is_usac),
         };
-    let explicit_bitrate = if job.output_bitrate_kbps.is_some() {
-        job.output_bitrate_kbps.filter(|bitrate| *bitrate > 0)
+    let explicit_bitrate = if policy.output_bitrate_kbps.is_some() {
+        policy.output_bitrate_kbps.filter(|bitrate| *bitrate > 0)
     } else {
         job.target_bitrate
     };
@@ -869,18 +979,23 @@ impl Merger {
 
     /// Execute a merge job while sharing duration decisions from the caller's
     /// chapter generation scope.
-    pub(crate) fn merge_scoped(&self, job: &MergeJob, scope: &DurationScope) -> Result<PathBuf> {
+    pub(crate) fn merge_scoped(
+        &self,
+        job: impl MergeJobLike,
+        scope: &DurationScope,
+    ) -> Result<PathBuf> {
         self.merge_with_progress_scoped(job, &NoOpProgressHandler, scope, &[]).map(|(path, _)| path)
     }
 
     fn merge_with_progress_scoped(
         &self,
-        job: &MergeJob,
+        job: impl MergeJobLike,
         progress_handler: &dyn ProgressHandler,
         scope: &DurationScope,
         inherited_fds: &[i32],
     ) -> Result<(PathBuf, MergeMode)> {
-        let prepared = self.prepare_scoped(job, scope)?;
+        let prepared = self.prepare_scoped(job.clone(), scope)?;
+        let job = job.merge_job();
         let mode = prepared.mode();
         info!(
             "Starting merge: {} files -> {} (mode: {:?}, bitrate: {:?})",
@@ -899,12 +1014,18 @@ impl Merger {
     /// staging an output.
     pub(crate) fn prepare_scoped(
         &self,
-        job: &MergeJob,
+        job: impl MergeJobLike,
         scope: &DurationScope,
     ) -> Result<PreparedMerge> {
+        let policy = job.codec_policy();
+        let structured = policy.output_codec.is_some() || policy.output_bitrate_kbps.is_some();
+        let job = job.merge_job().clone();
+        let resolver_job = StructuredMergeJob::from_job_and_codec(
+            job.clone(),
+            policy.output_codec,
+            policy.output_bitrate_kbps,
+        );
         job.validate()?;
-
-        let structured = job.output_codec.is_some() || job.output_bitrate_kbps.is_some();
         let (inputs, resolved_plan) = if job.input_files.len() == 1 {
             let file = &job.input_files[0];
             let pinned =
@@ -913,7 +1034,7 @@ impl Merger {
                 let (probe_path, probe_fd) = pinned.probe_target();
                 let info = self.probe_stream_info_pinned(probe_path, probe_fd, &file.path)?;
                 pinned.check.verify().map_err(MergeError::FFmpeg)?;
-                Some(resolve_merge_plan(job, &[info])?)
+                Some(resolve_merge_plan(resolver_job, &[info])?)
             } else {
                 None
             };
@@ -932,7 +1053,7 @@ impl Merger {
                     inputs.push(self.probe_stream_info_pinned(probe_path, probe_fd, &file.path)?);
                 }
                 verify_pinned_inputs(&pinned.checks).map_err(MergeError::FFmpeg)?;
-                Some(resolve_merge_plan(job, &inputs)?)
+                Some(resolve_merge_plan(resolver_job, &inputs)?)
             } else {
                 None
             };
@@ -940,7 +1061,7 @@ impl Merger {
         };
 
         let mode = resolved_plan.as_ref().map_or(job.mode, |plan| plan.mode);
-        let target_bitrate = self.resolve_target_bitrate(job, mode, resolved_plan.as_ref());
+        let target_bitrate = self.resolve_target_bitrate(&job, mode, resolved_plan.as_ref());
         Ok(PreparedMerge { mode, target_bitrate, resolved_plan, inputs })
     }
 
@@ -1430,8 +1551,6 @@ impl MergeJobBuilder {
             target_bitrate: self.target_bitrate,
             num_threads: self.num_threads,
             output_format: None,
-            output_codec: None,
-            output_bitrate_kbps: None,
         })
     }
 }
@@ -1488,9 +1607,8 @@ mod tests {
     fn usac_transcode_without_a_target_still_uses_the_encoder_path() {
         let temp_dir = TempDir::new().unwrap();
         let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
-        let mut job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"));
-        job.output_codec = Some(OutputCodec::Usac);
-        job.output_bitrate_kbps = None;
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Usac, None);
 
         let plan = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap();
 
@@ -1503,8 +1621,8 @@ mod tests {
     fn auto_explicit_target_keeps_copy_candidate_as_copy() {
         let temp_dir = TempDir::new().unwrap();
         let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
-        let mut job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"));
-        job.output_bitrate_kbps = Some(96);
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_bitrate(Some(96));
 
         let plan = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap();
 
@@ -1516,8 +1634,8 @@ mod tests {
     fn auto_explicit_target_applies_to_transcode_path() {
         let temp_dir = TempDir::new().unwrap();
         let input = create_test_audio_file(&temp_dir, "input.mp3", b"input");
-        let mut job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"));
-        job.output_bitrate_kbps = Some(96);
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_bitrate(Some(96));
         let stream = AudioStreamInfo {
             codec: "mp3".into(),
             bitrate_bps: Some(62_800),
@@ -1540,8 +1658,8 @@ mod tests {
     fn auto_copy_candidate_with_target_uses_legacy_copy_path() {
         let temp_dir = TempDir::new().unwrap();
         let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
-        let mut job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"));
-        job.output_bitrate_kbps = Some(96);
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_bitrate(Some(96));
 
         let plan = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap();
 
@@ -1553,9 +1671,8 @@ mod tests {
     fn explicit_usac_target_forces_transcode_when_copy_cannot_meet_it() {
         let temp_dir = TempDir::new().unwrap();
         let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
-        let mut job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"));
-        job.output_codec = Some(OutputCodec::Usac);
-        job.output_bitrate_kbps = Some(96);
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Usac, Some(96));
 
         let plan = resolve_merge_plan(&job, &[aac_stream(true)]).unwrap();
 
@@ -1686,8 +1803,8 @@ mod tests {
     fn auto_explicit_target_accepts_missing_and_multichannel_layout_evidence() {
         let temp_dir = TempDir::new().unwrap();
         let input = create_test_audio_file(&temp_dir, "input.mp3", b"input");
-        let mut job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"));
-        job.output_bitrate_kbps = Some(96);
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_bitrate(Some(96));
 
         let mut missing = aac_stream(false);
         missing.channels = None;
@@ -1775,7 +1892,7 @@ mod tests {
         let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
         let mut job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
             .with_output_codec(OutputCodec::Usac, Some(0));
-        job.target_bitrate = Some(128);
+        job.job.target_bitrate = Some(128);
         let plan = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap();
         assert_eq!(plan.bitrate_kbps, Some(64));
 
@@ -1979,8 +2096,6 @@ mod tests {
             target_bitrate: None,
             num_threads: None,
             output_format: None,
-            output_codec: None,
-            output_bitrate_kbps: None,
         };
         assert!(matches!(job.validate(), Err(MergeError::NoInputFiles)));
     }
@@ -2334,7 +2449,8 @@ mod tests {
         let usac_output = temp_dir.path().join("usac.m4b");
         let usac_job = MergeJob::new(vec![AudioFile::new(input.clone()).unwrap()], usac_output)
             .with_output_codec(OutputCodec::Usac, Some(64));
-        merger.merge(&usac_job).unwrap();
+        let scope = DurationScope::new();
+        merger.merge_scoped(&usac_job, &scope).unwrap();
         let usac_args = std::fs::read_to_string(&arguments).unwrap();
         assert!(usac_args.contains("-c:a libfdk_xhe_aac"), "{usac_args}");
         assert!(usac_args.contains("-vbr -1"), "{usac_args}");
@@ -2346,7 +2462,7 @@ mod tests {
         let aac_output = temp_dir.path().join("aac.m4b");
         let aac_job = MergeJob::new(vec![AudioFile::new(input).unwrap()], aac_output)
             .with_output_codec(OutputCodec::Match, Some(128));
-        merger.merge(&aac_job).unwrap();
+        merger.merge_scoped(&aac_job, &scope).unwrap();
         let aac_args = std::fs::read_to_string(&arguments).unwrap();
         assert!(aac_args.contains("-c:a aac"), "{aac_args}");
         assert!(aac_args.contains("-b:a 128k"), "{aac_args}");
@@ -2388,7 +2504,8 @@ mod tests {
             output,
         )
         .with_output_codec(OutputCodec::Usac, Some(64));
-        merger.merge(&job).unwrap();
+        let scope = DurationScope::new();
+        merger.merge_scoped(&job, &scope).unwrap();
 
         let args = std::fs::read_to_string(&arguments).unwrap();
         assert!(args.contains("-f concat"), "{args}");
