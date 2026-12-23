@@ -1688,10 +1688,45 @@ impl FFmpeg {
         Ok(codecs)
     }
 
-    /// Check if a codec is available
+    /// Get information about all available audio encoders.
+    pub fn get_audio_encoders(&self) -> Result<Vec<String>> {
+        let output = Command::new(&self.ffmpeg_path)
+            .args(["-encoders", "-hide_banner"])
+            .output()
+            .map_err(|e| FFmpegError::ExecutionFailed(e.to_string()))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(FFmpegError::NonZeroExit {
+                code: output.status.code().unwrap_or(-1),
+                stderr: stderr.to_string(),
+            });
+        }
+
+        let stdout = String::from_utf8(output.stdout)?;
+        let mut encoders = Vec::new();
+        for line in stdout.lines() {
+            // FFmpeg's encoder flags put the audio flag in column 1.
+            if line.len() > 8 && line.starts_with(' ') && line.chars().nth(1) == Some('A') {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    encoders.push(parts[1].to_string());
+                }
+            }
+        }
+        Ok(encoders)
+    }
+
+    /// Check if a codec is available.
     pub fn has_codec(&self, codec: &str) -> Result<bool> {
         let codecs = self.get_audio_codecs()?;
         Ok(codecs.iter().any(|c| c == codec))
+    }
+
+    /// Check if an audio encoder is available.
+    pub fn has_encoder(&self, encoder: &str) -> Result<bool> {
+        let encoders = self.get_audio_encoders()?;
+        Ok(encoders.iter().any(|candidate| candidate == encoder))
     }
 }
 
@@ -2253,7 +2288,7 @@ mod tests {
         check.verify().unwrap();
 
         let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
-        file.write_all(b"changed").unwrap();
+        file.write_all(b"rewritten in place").unwrap();
         let error = check.verify().unwrap_err();
         assert!(
             matches!(&error, FFmpegError::ExecutionFailed(message) if message.contains("changed")),

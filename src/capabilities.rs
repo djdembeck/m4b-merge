@@ -6,8 +6,11 @@
 //! vocabulary instead of maintaining their own registry, and to reject
 //! protocol/resolver versions they do not understand.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
+use crate::audio::ffmpeg::FFmpeg;
 use crate::job::SCHEMA_VERSION;
 use crate::path_resolver::{RESOLVER_VERSION, TokenKind};
 
@@ -33,8 +36,42 @@ pub struct Capabilities {
     /// The extra-atom policies a job can select: what happens to every
     /// mp4ameta-named atom the engine does not own.
     pub extra_atom_policies: ExtraAtomPolicies,
-    /// The named processing-stamp presets accepted by a job.
-    pub processing_stamps: Vec<&'static str>,
+    /// Audio output policy, encoder availability, and supported bitrate ranges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_codecs: Option<OutputCodecCapabilities>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutputCodecCapabilities {
+    pub modes: Vec<&'static str>,
+    pub encoders: BTreeMap<&'static str, EncoderCapability>,
+    pub usac: USACCapabilities,
+    pub bitrate_bounds: Vec<AudioBitrateBound>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EncoderCapability {
+    pub name: &'static str,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct USACCapabilities {
+    pub rate_control: &'static str,
+    pub sample_rates: Vec<u32>,
+    pub channel_layouts: Vec<&'static str>,
+    pub bitrate_step_kbps: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AudioBitrateBound {
+    pub codec: &'static str,
+    pub channels: u32,
+    pub sample_rate: u32,
+    pub min_kbps: u32,
+    pub max_kbps: u32,
 }
 
 /// One supported path token and what it substitutes.
@@ -70,10 +107,31 @@ pub struct ExtraAtomPolicies {
     pub constraint: &'static str,
 }
 
+/// The opt-in capability document for the CLI machine protocol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MachineCapabilitiesDocument<'a> {
+    #[serde(flatten)]
+    capabilities: &'a Capabilities,
+    /// Named processor-stamp presets accepted by machine job files.
+    pub processing_stamps: [&'static str; 1],
+    /// Whether machine job files can request an engine stamp.
+    pub engine_stamp: bool,
+    /// Whether machine job files can request custom freeform stamps.
+    pub custom_stamps: bool,
+}
+
+impl MachineCapabilitiesDocument<'_> {
+    /// Serialize the CLI machine capability document as compact JSON.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("capabilities are fully serializable")
+    }
+}
+
 impl Capabilities {
     /// Build the capability document for this build.
     pub fn build() -> Self {
         Self {
+            output_codecs: Some(output_codec_capabilities()),
             schema_version: SCHEMA_VERSION,
             resolver_version: RESOLVER_VERSION,
             default_path_format: crate::path_resolver::DEFAULT_TEMPLATE,
@@ -109,26 +167,76 @@ impl Capabilities {
                 variants: vec!["preserve", "clear"],
                 constraint: "clear removes every mp4ameta-named atom the engine does not own; the freeform processing stamps are kept",
             },
-            processing_stamps: vec!["bragibooks_v1"],
         }
     }
 
-    /// The stable JSON document, for `--capabilities`.
-    pub fn to_json(&self) -> String {
-        #[derive(Serialize)]
-        struct Document<'a> {
-            #[serde(flatten)]
-            capabilities: &'a Capabilities,
-            engine_stamp: bool,
-            custom_stamps: bool,
-        }
-
-        serde_json::to_string(&Document {
+    /// Build the opt-in machine capability document used by `--capabilities`.
+    pub fn machine_document(&self) -> MachineCapabilitiesDocument<'_> {
+        MachineCapabilitiesDocument {
             capabilities: self,
+            processing_stamps: ["bragibooks_v1"],
             engine_stamp: true,
             custom_stamps: true,
-        })
-        .expect("capabilities are fully serializable")
+        }
+    }
+
+    /// The stable library capability JSON document without machine options.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("capabilities are fully serializable")
+    }
+}
+
+fn output_codec_capabilities() -> OutputCodecCapabilities {
+    let encoder =
+        |name: &'static str, available: bool, diagnostic: Option<String>| EncoderCapability {
+            name,
+            available,
+            diagnostic: (!available)
+                .then(|| diagnostic.unwrap_or_else(|| "media tool unavailable".into())),
+        };
+    let (aac_available, aac_diagnostic) = encoder_availability("aac");
+    let (usac_available, usac_diagnostic) = encoder_availability("libfdk_xhe_aac");
+    let mut encoders = BTreeMap::new();
+    encoders.insert("aac", encoder("aac", aac_available, aac_diagnostic));
+    encoders.insert("usac", encoder("libfdk_xhe_aac", usac_available, usac_diagnostic));
+
+    let mut bitrate_bounds = Vec::new();
+    for codec in ["aac", "usac"] {
+        let max_kbps = if codec == "usac" { 160 } else { 320 };
+        for channels in [1, 2] {
+            for sample_rate in [44100, 48000] {
+                bitrate_bounds.push(AudioBitrateBound {
+                    codec,
+                    channels,
+                    sample_rate,
+                    min_kbps: 8,
+                    max_kbps,
+                });
+            }
+        }
+    }
+
+    OutputCodecCapabilities {
+        modes: vec!["auto", "match", "usac"],
+        encoders,
+        usac: USACCapabilities {
+            rate_control: "cbr",
+            sample_rates: vec![44100, 48000],
+            channel_layouts: vec!["mono", "stereo"],
+            bitrate_step_kbps: 2,
+        },
+        bitrate_bounds,
+    }
+}
+
+fn encoder_availability(encoder: &str) -> (bool, Option<String>) {
+    let ffmpeg = match FFmpeg::discover() {
+        Ok(value) => value,
+        Err(error) => return (false, Some(error.to_string())),
+    };
+    match ffmpeg.has_encoder(encoder) {
+        Ok(available) => (available, None),
+        Err(error) => (false, Some(error.to_string())),
     }
 }
 
@@ -198,13 +306,24 @@ mod tests {
     #[test]
     fn capabilities_document_is_stable_json() {
         let caps = Capabilities::build();
-        let json = caps.to_json();
+        let legacy: serde_json::Value = serde_json::to_value(&caps).unwrap();
+        assert!(legacy.get("processing_stamps").is_none());
+        assert!(legacy.get("engine_stamp").is_none());
+        assert!(legacy.get("custom_stamps").is_none());
+        let json = caps.machine_document().to_json();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&caps.to_json()).unwrap(), legacy);
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["schema_version"], 2);
         assert_eq!(parsed["resolver_version"], RESOLVER_VERSION);
         assert_eq!(parsed["processing_stamps"], serde_json::json!(["bragibooks_v1"]));
         assert_eq!(parsed["engine_stamp"], true);
         assert_eq!(parsed["custom_stamps"], true);
+        assert_eq!(parsed["output_codecs"]["modes"], serde_json::json!(["auto", "match", "usac"]));
+        assert_eq!(parsed["output_codecs"]["usac"]["rate_control"], "cbr");
+        assert_eq!(parsed["output_codecs"]["usac"]["bitrate_step_kbps"], 2);
+        assert!(parsed["output_codecs"]["encoders"]["aac"]["name"].is_string());
+        assert!(parsed["output_codecs"]["encoders"]["usac"]["name"].is_string());
+        assert!(parsed["output_codecs"]["bitrate_bounds"].as_array().unwrap().len() >= 8);
         // The resolver version is the compatibility identity callers compare
         // across runs; bump it whenever a token or substitution rule changes.
         assert_eq!(parsed["resolver_version"], "4");

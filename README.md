@@ -59,6 +59,8 @@ Requires [FFmpeg](https://ffmpeg.org/) installed and available in your PATH.
 cargo install --path .
 ```
 
+The Docker build pins FFmpeg `9.1` and Fraunhofer FDK AAC `3.0.0`, uses `--enable-nonfree`, and includes their license notices. The published image records the exact source revisions and build arguments. Binary recipients receive the corresponding source through the public repositories and release identity.
+
 ## Usage
 
 Basic CLI interaction. Use `m4b-merge --help` for all available flags.
@@ -586,4 +588,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on contributing to this pr
 
 ## License
 
-GPL-3.0
+GPL-3.0-only. The image also includes FFmpeg and Fraunhofer FDK AAC/xHE-AAC binaries and notices; see `docker/THIRD_PARTY_NOTICES.md` for redistribution, source-access, nonfree-build, and patent details.

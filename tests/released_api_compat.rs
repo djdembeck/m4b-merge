@@ -16,12 +16,8 @@ use m4b_merge::processor::ProcessingResult;
 // literals and JSON keep their released form.
 #[test]
 fn released_v2_4_0_struct_literals_still_compile() {
-    let artifact = Artifact {
-        relative_path: "Author/Book.m4b".to_owned(),
-        kind: "audio",
-        exists: true,
-        processing_stamp: None,
-    };
+    let artifact =
+        Artifact { relative_path: "Author/Book.m4b".to_owned(), kind: "audio", exists: true };
     assert_eq!(
         serde_json::to_value(&artifact).unwrap(),
         serde_json::json!({
@@ -38,7 +34,6 @@ fn released_v2_4_0_struct_literals_still_compile() {
         files_moved: false,
         artifacts: vec![PathBuf::from("output/Book.m4b")],
         publication_root: Some(PathBuf::from("output")),
-        processing_stamp: None,
     };
 
     let capabilities = Capabilities {
@@ -66,10 +61,10 @@ fn released_v2_4_0_struct_literals_still_compile() {
             variants: vec!["preserve", "clear"],
             constraint: "preserve keeps every unowned atom",
         },
-        processing_stamps: vec!["bragibooks_v1"],
+        output_codecs: None,
     };
     let serialized = serde_json::to_value(capabilities).unwrap();
-    assert_eq!(serialized["processing_stamps"], serde_json::json!(["bragibooks_v1"]));
+    assert!(serialized.get("processing_stamps").is_none());
     assert!(serialized.get("engine_stamp").is_none());
     assert!(serialized.get("custom_stamps").is_none());
 }

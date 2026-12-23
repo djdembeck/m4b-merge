@@ -24,6 +24,9 @@ pub enum DiscoveryError {
     #[error("Unsupported file extension: {0}")]
     UnsupportedExtension(String),
 
+    #[error("Unsupported raw USAC input: {0}; use USAC inside an MP4/M4B container")]
+    UnsupportedRawUsac(PathBuf),
+
     #[error("Path is not a file or directory: {0}")]
     InvalidPath(PathBuf),
 
@@ -159,6 +162,13 @@ impl AudioFile {
                 return Err(DiscoveryError::PermissionDenied(path));
             }
             Err(e) => return Err(DiscoveryError::IoError(e)),
+        }
+
+        if matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("usac" | "xhe") | Some("USAC" | "XHE")
+        ) {
+            return Err(DiscoveryError::UnsupportedRawUsac(path));
         }
 
         // Detect format from extension
@@ -608,6 +618,15 @@ mod tests {
         let path = PathBuf::from("/nonexistent/file.mp3");
         let result = AudioFile::new(path);
         assert!(matches!(result, Err(DiscoveryError::FileNotFound(_))));
+    }
+
+    #[test]
+    fn test_raw_usac_inputs_are_rejected() {
+        let temp_dir = TempDir::new().unwrap();
+        for name in ["track.usac", "track.xhe"] {
+            let path = create_test_file(&temp_dir, name, b"raw usac");
+            assert!(matches!(AudioFile::new(path), Err(DiscoveryError::UnsupportedRawUsac(_))));
+        }
     }
 
     #[test]
