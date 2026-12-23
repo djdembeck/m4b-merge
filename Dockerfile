@@ -63,11 +63,16 @@ RUN apk add --no-cache build-base cmake pkgconf curl tar xz ca-certificates bash
 # =============================================================================
 FROM alpine:3.24 AS runtime
 
-# Accept the version arg for image metadata
+# Accept the version and media build args for image metadata
 ARG VERSION=dev
 ARG GIT_COMMIT=unknown
+ARG FDK_AAC_VERSION=3.0.0
+ARG FFMPEG_VERSION=9.1
 LABEL org.opencontainers.image.version=$VERSION \
-      org.opencontainers.image.revision=$GIT_COMMIT
+      org.opencontainers.image.revision=$GIT_COMMIT \
+      com.bragibooks.fdk-aac.version=$FDK_AAC_VERSION \
+      com.bragibooks.ffmpeg.version=$FFMPEG_VERSION \
+      com.bragibooks.ffmpeg.configure="--prefix=/usr/local --disable-doc --disable-debug --disable-x86asm --disable-autodetect --disable-shared --enable-static --enable-gpl --enable-version3 --enable-nonfree --enable-libfdk-xhe-aac --extra-ldflags=\"-static\""
 
 # Install runtime dependencies, create the non-root user, and prepare directories.
 RUN apk add --no-cache ca-certificates && \
@@ -80,7 +85,7 @@ COPY --from=builder /usr/local/bin/m4b-merge /usr/local/bin/m4b-merge
 COPY --from=ffmpeg-builder /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg
 COPY --from=ffmpeg-builder /usr/local/bin/ffprobe /usr/local/bin/ffprobe
 COPY LICENSE /usr/local/share/bragibooks/LICENSE
-COPY docker/FDK_AAC_NOTICE docker/FFMPEG_LICENSE.md docker/FFMPEG_COPYING.LGPLv2.1 docker/FFMPEG_COPYING.GPLv2 docker/FFMPEG_COPYING.GPLv3 docker/THIRD_PARTY_NOTICES.md /usr/local/share/bragibooks/licenses/
+COPY docker/FDK_AAC_NOTICE docker/FDK_XHE_AAC_NOTICE docker/FFMPEG_LICENSE.md docker/FFMPEG_COPYING.LGPLv2.1 docker/FFMPEG_COPYING.GPLv2 docker/FFMPEG_COPYING.GPLv3 docker/THIRD_PARTY_NOTICES.md /usr/local/share/bragibooks/licenses/
 
 # Fail the image build if the pinned USAC encoder is unavailable.
 RUN /usr/local/bin/ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libfdk_xhe_aac && \

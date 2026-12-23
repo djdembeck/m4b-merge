@@ -198,6 +198,8 @@ pub struct ProcessingResult {
     pub artifacts: Vec<PathBuf>,
     /// Canonical output root validated when the finished media was published.
     pub publication_root: Option<PathBuf>,
+    /// Requested historical stamp for the published audio artifact only.
+    pub processing_stamp: Option<crate::job::ProcessingStampResult>,
 }
 
 /// The internal publication details returned by a job's no-replace publish.
@@ -752,6 +754,8 @@ impl Processor {
         config: Config,
         stamp_options: crate::job::MachineStampOptions,
     ) -> Result<Self> {
+        let mut stamp_options = stamp_options;
+        stamp_options.processing_stamp = stamp_options.processing_stamp.or(job.processing_stamp);
         // Only a provider job constructs a metadata client. A supplied job is
         // fully offline: a `source` object, if present, is irrelevant and must
         // not build a client. The preview path builds the client the same way.
@@ -1121,9 +1125,9 @@ impl Processor {
             (true, String::new())
         };
 
-        let run_outcome = RunOutcome { results, outcomes, complete, detail };
+        let mut run_outcome = RunOutcome { results, outcomes, complete, detail };
         let stamp_report =
-            Self::finalize_published_audio_stamp(&run_outcome, published_audio_pin.as_ref())
+            Self::finalize_published_audio_stamp(&mut run_outcome, published_audio_pin.as_ref())
                 .and_then(|audio_action| {
                     let pin = published_audio_pin.as_ref()?;
                     let relative_path = pin.relative_path.clone()?;
@@ -1260,6 +1264,7 @@ impl Processor {
                 artifacts: Vec::new(),
                 files_moved: false,
                 publication_root: None,
+                processing_stamp: None,
             });
         }
 
@@ -1435,6 +1440,7 @@ impl Processor {
             files_moved,
             artifacts,
             publication_root: None,
+            processing_stamp: None,
         })
     }
 
@@ -1478,6 +1484,7 @@ impl Processor {
                 files_moved: false,
                 artifacts: Vec::new(),
                 publication_root: None,
+                processing_stamp: None,
             });
         }
 
@@ -1630,11 +1637,31 @@ impl Processor {
             Some((effective.output_codec, effective.output_bitrate_kbps)),
             duration_scope,
         )?;
+        if merge_mode != crate::merge::MergeMode::Copy
+            && (effective.preserve_chapters_requires_single_input()
+                || effective.preserve_cover_requires_single_input())
+        {
+            let policy = if effective.preserve_chapters_requires_single_input() {
+                "chapters"
+            } else {
+                "cover"
+            };
+            return Err(ProcessorError::RetainedStaged {
+                path: staged_path.clone(),
+                source: Box::new(ProcessorError::Job(crate::job::JobError::Invalid(format!(
+                    "{policy} policy 'preserve' requires a native copy; the resolved merge transcoded "
+                )))),
+            });
+        }
         let audio_action = match merge_mode {
             crate::merge::MergeMode::Copy => crate::job::AudioAction::StreamCopy,
             crate::merge::MergeMode::Transcode => crate::job::AudioAction::Transcode,
         };
         let processing_stamp_requested = self.stamp_options.processing_stamp.is_some();
+        let processing_stamp = self
+            .stamp_options
+            .processing_stamp
+            .map(|_| crate::job::ProcessingStampResult::bragibooks_v1(audio_action));
         // Refuse a replaced staging entry even when the merge safely wrote
         // the reserved inode rather than the attacker's symlink target.
         self.verify_output_in_root(&staged_path).map_err(|source| {
@@ -1905,13 +1932,14 @@ impl Processor {
         // media publication is validated to lie inside the root; an invalid
         // mapping is a diagnosed failure (the machine contract forbids an
         // invented fallback path), not a fabricated artifact.
-        let audio_artifact = crate::job::Artifact::from_absolute(&publication_root, &output_path)
+        let mut audio_artifact = crate::job::Artifact::from_absolute(&publication_root, &output_path)
             .ok_or_else(|| {
                 ProcessorError::OutputDirCreation(format!(
                     "Published output {} no longer maps inside the job output root; refusing to report it",
                     output_path.display()
                 ))
             })?;
+        audio_artifact.processing_stamp = processing_stamp;
         if let Some(pin) = published_audio_pin.as_mut() {
             pin.relative_path = Some(audio_artifact.relative_path.clone());
         }
@@ -1996,6 +2024,7 @@ impl Processor {
             files_moved,
             artifacts,
             publication_root: Some(publication_root),
+            processing_stamp,
         })
     }
 
@@ -2255,11 +2284,27 @@ impl Processor {
     }
 
     fn finalize_published_audio_stamp(
-        run: &RunOutcome,
+        run: &mut RunOutcome,
         pin: Option<&PublishedAudioPin>,
     ) -> Option<crate::job::AudioAction> {
         let pin = pin?;
         if !pin.matches_path(&pin.output_path) {
+            for result in &mut run.results {
+                if result.output_file == pin.output_path {
+                    result.processing_stamp = None;
+                }
+            }
+            if let Some(relative_path) = pin.relative_path.as_deref() {
+                for artifact in
+                    run.outcomes.iter_mut().flat_map(|outcome| outcome.artifacts.iter_mut()).filter(
+                        |artifact| {
+                            artifact.kind == "audio" && artifact.relative_path == relative_path
+                        },
+                    )
+                {
+                    artifact.processing_stamp = None;
+                }
+            }
             return None;
         }
 
@@ -3106,7 +3151,12 @@ impl Processor {
             .artifacts
             .iter()
             .filter_map(|path| {
-                let artifact = crate::job::Artifact::from_absolute(root, path);
+                let mut artifact = crate::job::Artifact::from_absolute(root, path);
+                if let Some(audio) = artifact.as_mut() {
+                    if audio.kind == "audio" && audio.exists && path == &result.output_file {
+                        audio.processing_stamp = result.processing_stamp;
+                    }
+                }
                 if artifact.is_none() {
                     warn!(
                         "Produced artifact {} is outside its publication-time output root; omitted",
@@ -5642,6 +5692,7 @@ mod tests {
             relative_path: relative_path.to_owned(),
             kind,
             exists,
+            processing_stamp: None,
         };
         let ineligible_artifacts = [
             (Vec::new(), Vec::new()),
@@ -5669,7 +5720,7 @@ mod tests {
                 detail: "no reportable audio artifact".to_owned(),
             };
             assert!(
-                Processor::finalize_published_audio_stamp(&run, Some(&pin)).is_none(),
+                Processor::finalize_published_audio_stamp(&mut run, Some(&pin)).is_none(),
                 "invalid artifacts must not receive engine attribution"
             );
         }
@@ -5692,7 +5743,7 @@ mod tests {
             detail: String::new(),
         };
         assert!(
-            Processor::finalize_published_audio_stamp(&run, Some(&pin)).is_none(),
+            Processor::finalize_published_audio_stamp(&mut run, Some(&pin)).is_none(),
             "a matching pin without a reportable relative path has no attribution"
         );
     }
@@ -5901,6 +5952,7 @@ mod tests {
             files_moved: false,
             artifacts: vec![output],
             publication_root: Some(publication.root),
+            processing_stamp: None,
         };
         let artifacts = processor.artifacts_for_result(&result);
         assert_eq!(artifacts.len(), 1, "root retargeting must not erase a successful publication");
@@ -7029,6 +7081,113 @@ mod tests {
             "expected the single-transcoded-input chapter-preserve rejection, got {err}"
         );
         assert!(!output_root.join("A/P.m4b").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn strict_preservation_rejects_resolved_transcode_and_retains_stage() {
+        let temp = TempDir::new().unwrap();
+        for (index, policy) in ["chapters", "cover"].into_iter().enumerate() {
+            let input = create_test_m4b(&temp.path().join(format!("Book{index}")), 2);
+            let output_root = temp.path().join(format!("out{index}"));
+            let job: crate::job::Job = serde_json::from_value(serde_json::json!({
+                "schema_version": 2,
+                "inputs": [input],
+                "input_supplied": { "title": "P", "authors": ["A"] },
+                "output_root": output_root,
+                "path_format": "{author}/{title}",
+                "output_codec": "match",
+                "output_bitrate_kbps": 96,
+                policy: "preserve"
+            }))
+            .unwrap();
+            let mut processor = Processor::for_job(
+                job,
+                job_config(&temp, &temp.path().join(format!("cfg{index}"))),
+            )
+            .unwrap();
+            let run = processor.run(vec![input.clone()], &NoOpProgressHandler).await.unwrap();
+
+            assert!(!run.complete, "{policy} preserve must reject a transcode");
+            let error = run.outcomes[0].error.as_deref().unwrap();
+            assert!(error.contains("resolved merge transcoded"), "{policy}: {error}");
+            assert_eq!(run.outcomes[0].preserved_artifacts.len(), 1, "{policy}: stage retained");
+            assert!(!output_root.join("A/P.m4b").exists(), "{policy}: no final output");
+            assert!(input.exists(), "{policy}: source retained");
+        }
+    }
+
+    #[cfg(all(target_os = "linux", unix))]
+    #[tokio::test]
+    async fn strict_preservation_rejects_single_aac_usac_transcode() {
+        let temp = TempDir::new().unwrap();
+        let input = create_test_m4b(&temp.path().join("Book"), 2);
+        let real_ffmpeg = FFmpeg::discover().unwrap();
+        let arguments = temp.path().join("ffmpeg-arguments");
+        let ffmpeg = temp.path().join("ffmpeg-wrapper");
+        std::fs::write(
+            &ffmpeg,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nfor output in \"$@\"; do :; done\nprintf 'synthetic USAC transcode for preservation regression' > \"$output\"\nexit 0\n",
+                arguments.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&ffmpeg).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&ffmpeg, permissions).unwrap();
+        }
+        let ffprobe = temp.path().join("ffprobe-wrapper");
+        std::fs::write(
+            &ffprobe,
+            format!("#!/bin/sh\nexec '{}' \"$@\"\n", real_ffmpeg.ffprobe_path().display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&ffprobe).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&ffprobe, permissions).unwrap();
+        }
+        let ffmpeg = Arc::new(FFmpeg::new(&ffmpeg, &ffprobe).unwrap());
+
+        for (index, policy) in ["chapters", "cover"].into_iter().enumerate() {
+            let output_root = temp.path().join(format!("out-{index}"));
+            let job: crate::job::Job = serde_json::from_value(serde_json::json!({
+                "schema_version": 2,
+                "inputs": [input],
+                "input_supplied": { "title": "P", "authors": ["A"] },
+                "output_root": output_root,
+                "path_format": "{author}/{title}",
+                "output_codec": "usac",
+                "output_bitrate_kbps": 64,
+                policy: "preserve"
+            }))
+            .unwrap();
+            let mut processor = Processor::for_job(
+                job,
+                job_config(&temp, &temp.path().join(format!("cfg-{index}"))),
+            )
+            .unwrap();
+            processor.ffmpeg = ffmpeg.clone();
+            processor.merger = Merger::new(ffmpeg.clone());
+            let run = processor.run(vec![input.clone()], &NoOpProgressHandler).await.unwrap();
+
+            assert!(!run.complete, "{policy} preserve must reject a transcode");
+            let error = run.outcomes[0].error.as_deref().unwrap();
+            assert!(error.contains("resolved merge transcoded"), "{policy}: {error}");
+            assert_eq!(run.outcomes[0].preserved_artifacts.len(), 1, "{policy}: stage retained");
+            assert!(!output_root.join("A/P.m4b").exists(), "{policy}: no final output");
+            assert!(input.exists(), "{policy}: source retained");
+        }
+        let arguments = std::fs::read_to_string(arguments).unwrap();
+        assert!(arguments.contains("libfdk_xhe_aac"), "{arguments}");
+        assert!(arguments.contains("-ar 44100"), "{arguments}");
+        assert!(arguments.contains("-ac 1"), "{arguments}");
     }
 
     #[test]

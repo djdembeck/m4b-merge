@@ -18,6 +18,15 @@ use tracing::{debug, info, trace};
 /// Default AAC bitrate in kbps
 const DEFAULT_AAC_BITRATE_KBPS: u32 = 128;
 
+pub(crate) const AAC_SAMPLE_RATES: &[u32] =
+    &[7350, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000];
+pub(crate) const USAC_SAMPLE_RATES: &[u32] = &[44100, 48000];
+pub(crate) const MAX_AAC_CHANNELS: u32 = 16;
+pub(crate) const MIN_BITRATE_KBPS: u32 = 8;
+pub(crate) const USAC_MIN_BITRATE_KBPS: u32 = 40;
+pub(crate) const AAC_MAX_BITRATE_KBPS: u32 = 320;
+pub(crate) const USAC_MAX_BITRATE_KBPS: u32 = 160;
+
 /// Errors that can occur during merge operations
 #[derive(Error, Debug)]
 pub enum MergeError {
@@ -130,7 +139,7 @@ impl AudioStreamInfo {
 
     pub fn is_supported_layout(&self) -> bool {
         let Some(channels) = self.channels else { return false };
-        if !(1..=8).contains(&channels) {
+        if !(1..=MAX_AAC_CHANNELS).contains(&channels) {
             return false;
         }
         let Some(layout) = self.channel_layout.as_deref() else { return true };
@@ -142,26 +151,44 @@ impl AudioStreamInfo {
             "3.0(back)",
             "4.0",
             "quad",
+            "quad(side)",
+            "3.1",
+            "4.1",
             "5.0",
             "5.0(side)",
             "5.1",
             "5.1(side)",
+            "6.0",
+            "6.0(front)",
+            "3.1.2",
+            "hexagonal",
             "6.1",
+            "6.1(back)",
             "6.1(front)",
             "7.0",
             "7.0(front)",
             "7.1",
             "7.1(wide)",
             "7.1(wide-side)",
+            "5.1.2",
             "octagonal",
-            "hexagonal",
+            "cube",
+            "5.1.4",
+            "7.1.2",
+            "7.1.4",
+            "7.2.3",
+            "9.1.4",
+            "hexadecagonal",
             "downmix",
+            "22.2",
         ];
         LAYOUTS.iter().any(|supported| layout.eq_ignore_ascii_case(supported))
     }
 
     pub fn bitrate_kbps(&self) -> Option<u32> {
-        self.bitrate_bps.map(|bps| ((bps + 500) / 1000).min(u32::MAX as u64) as u32)
+        self.bitrate_bps
+            .map(|bps| ((bps + 500) / 1000).min(u32::MAX as u64) as u32)
+            .filter(|bps| *bps > 0)
     }
 }
 
@@ -300,13 +327,6 @@ pub fn resolve_merge_plan(job: &MergeJob, inputs: &[AudioStreamInfo]) -> Result<
     if inputs.iter().any(|input| input.codec.eq_ignore_ascii_case("usac") && !input.is_usac()) {
         return Err(MergeError::OperationFailed("unsupported raw USAC input".into()));
     }
-    if inputs.iter().any(|input| !input.is_supported_layout()) {
-        return Err(MergeError::OperationFailed(format!(
-            "unsupported audio channel layout: expected mono or stereo, got {:?}",
-            inputs.iter().map(|input| (&input.channels, &input.channel_layout)).collect::<Vec<_>>()
-        )));
-    }
-
     let all_mp4 = inputs.iter().all(AudioStreamInfo::is_mp4);
     let all_aac_or_usac =
         inputs.iter().all(|input| input.codec.eq_ignore_ascii_case("aac") || input.is_usac());
@@ -320,10 +340,12 @@ pub fn resolve_merge_plan(job: &MergeJob, inputs: &[AudioStreamInfo]) -> Result<
     });
     let mixed_codecs =
         inputs.iter().any(|input| input.is_usac()) && inputs.iter().any(|input| !input.is_usac());
-    let matched_codec = if mixed_codecs || !all_mp4 || !all_aac_or_usac || !same_profile {
+    let matched_codec = if mixed_codecs || !all_mp4 || !all_aac_or_usac {
         OutputCodec::Auto
-    } else if inputs[0].is_usac() {
+    } else if inputs.iter().all(AudioStreamInfo::is_usac) {
         OutputCodec::Usac
+    } else if codec == OutputCodec::Match && same_profile {
+        OutputCodec::Match
     } else {
         OutputCodec::Auto
     };
@@ -343,16 +365,32 @@ pub fn resolve_merge_plan(job: &MergeJob, inputs: &[AudioStreamInfo]) -> Result<
         && match codec {
             OutputCodec::Auto => true,
             OutputCodec::Match => !mixed_codecs,
-            OutputCodec::Usac => inputs.iter().all(AudioStreamInfo::is_usac),
+            OutputCodec::Usac => inputs.len() == 1 && inputs.iter().all(AudioStreamInfo::is_usac),
         };
-    let explicit_bitrate = job.output_bitrate_kbps.or(job.target_bitrate);
-    let preserved_bitrate = if codec == OutputCodec::Auto {
-        None
+    let explicit_bitrate = if job.output_bitrate_kbps.is_some() {
+        job.output_bitrate_kbps.filter(|bitrate| *bitrate > 0)
     } else {
-        resolve_input_bitrate(inputs).ok().flatten()
+        job.target_bitrate
     };
-    let target_differs = explicit_bitrate
-        .is_some_and(|target| preserved_bitrate.is_none_or(|preserved| target != preserved));
+    let preserved_bitrate =
+        if codec == OutputCodec::Auto || (copy_compatible && explicit_bitrate.is_none()) {
+            // A verified stream copy does not need an audio bitrate target.
+            None
+        } else {
+            match resolve_input_bitrate(inputs) {
+                Ok(bitrate) => bitrate,
+                Err(_) if explicit_bitrate.is_some() => None,
+                Err(error) => return Err(error),
+            }
+        };
+    let target_differs = explicit_bitrate.is_some_and(|target| {
+        let target =
+            if requested == OutputCodec::Usac { round_usac_bitrate(target) } else { target };
+        let preserved = preserved_bitrate.map(|bitrate| {
+            if requested == OutputCodec::Usac { round_usac_bitrate(bitrate) } else { bitrate }
+        });
+        preserved.is_none_or(|preserved| target != preserved)
+    });
     let force_transcode = matches!(codec, OutputCodec::Match | OutputCodec::Usac) && target_differs;
     let mode = if codec == OutputCodec::Auto {
         if legacy_copy_candidate && !force_transcode {
@@ -367,16 +405,21 @@ pub fn resolve_merge_plan(job: &MergeJob, inputs: &[AudioStreamInfo]) -> Result<
     };
 
     let (sample_rate, channels) = if requested == OutputCodec::Usac {
+        if mode == MergeMode::Transcode && inputs.iter().any(|input| !input.is_supported_layout()) {
+            return Err(MergeError::OperationFailed(format!(
+                "unsupported input audio channel layout for USAC output: got {:?}",
+                inputs
+                    .iter()
+                    .map(|input| (&input.channels, &input.channel_layout))
+                    .collect::<Vec<_>>()
+            )));
+        }
         let rate =
             if inputs.iter().all(|input| input.sample_rate == Some(48000)) { 48000 } else { 44100 };
         let channels = if inputs.iter().all(|input| input.channels == Some(1)) { 1 } else { 2 };
         (Some(rate), Some(channels))
-    } else if requested == OutputCodec::Auto || matched_codec == OutputCodec::Auto {
-        (
-            inputs.first().and_then(|input| input.sample_rate),
-            inputs.first().and_then(|input| input.channels),
-        )
     } else {
+        // AAC and legacy Auto retain the first input's native output layout.
         (
             inputs.first().and_then(|input| input.sample_rate),
             inputs.first().and_then(|input| input.channels),
@@ -403,19 +446,24 @@ pub fn resolve_merge_plan(job: &MergeJob, inputs: &[AudioStreamInfo]) -> Result<
                     channels,
                 });
             };
-            let validation_channels = channels.unwrap_or(2);
-            let validation_sample_rate = sample_rate.unwrap_or(44100);
-            if requested == OutputCodec::Usac {
-                validate_bitrate_range(
-                    requested,
+            let bitrate =
+                if requested == OutputCodec::Usac { round_usac_bitrate(bitrate) } else { bitrate };
+            if codec == OutputCodec::Auto {
+                // Auto keeps the legacy transcode path even when ffprobe
+                // cannot provide a complete output layout.
+                validate_codec_bitrate(requested, bitrate)?;
+            } else {
+                let validation_channels = channels.unwrap_or(2);
+                let validation_sample_rate = sample_rate.unwrap_or(44100);
+                let validation_codec =
+                    if requested == OutputCodec::Auto { OutputCodec::Match } else { requested };
+                validate_bitrate(
+                    validation_codec,
                     bitrate,
                     validation_channels,
                     validation_sample_rate,
                 )?;
             }
-            let bitrate =
-                if requested == OutputCodec::Usac { round_usac_bitrate(bitrate) } else { bitrate };
-            validate_bitrate(requested, bitrate, validation_channels, validation_sample_rate)?;
             Some(bitrate)
         }
     };
@@ -427,12 +475,16 @@ pub fn resolve_merge_plan(job: &MergeJob, inputs: &[AudioStreamInfo]) -> Result<
 /// incomplete and therefore require an explicit target.
 fn resolve_input_bitrate(inputs: &[AudioStreamInfo]) -> Result<Option<u32>> {
     if let [input] = inputs {
-        return Ok(input.bitrate_kbps());
+        return input.bitrate_kbps().map(Some).ok_or_else(|| {
+            MergeError::OperationFailed(
+                "missing audio bitrate evidence; set output_bitrate_kbps".into(),
+            )
+        });
     }
     let mut weighted_bps = 0u64;
     let mut total_duration = Duration::ZERO;
     for input in inputs {
-        let bitrate = input.bitrate_bps.ok_or_else(|| {
+        let bitrate = input.bitrate_bps.filter(|bps| *bps > 0).ok_or_else(|| {
             MergeError::OperationFailed(
                 "missing audio bitrate evidence; set output_bitrate_kbps".into(),
             )
@@ -455,17 +507,37 @@ fn resolve_input_bitrate(inputs: &[AudioStreamInfo]) -> Result<Option<u32>> {
 }
 
 fn round_usac_bitrate(bitrate: u32) -> u32 {
-    bitrate.div_ceil(2) * 2
+    bitrate.checked_add(1).map_or(u32::MAX, |value| value / 2 * 2)
 }
 
 fn bitrate_bounds(codec: OutputCodec, channels: u32, sample_rate: u32) -> Result<(u32, u32)> {
-    match (codec, channels, sample_rate) {
-        (OutputCodec::Usac, 1 | 2, 44100 | 48000) => Ok((8, 160)),
-        (OutputCodec::Auto | OutputCodec::Match, 1 | 2, 44100 | 48000) => Ok((8, 320)),
+    match codec {
+        OutputCodec::Usac
+            if matches!(channels, 1 | 2) && USAC_SAMPLE_RATES.contains(&sample_rate) =>
+        {
+            Ok((USAC_MIN_BITRATE_KBPS, USAC_MAX_BITRATE_KBPS))
+        }
+        OutputCodec::Auto | OutputCodec::Match
+            if (1..=MAX_AAC_CHANNELS).contains(&channels)
+                && AAC_SAMPLE_RATES.contains(&sample_rate) =>
+        {
+            Ok((MIN_BITRATE_KBPS, AAC_MAX_BITRATE_KBPS))
+        }
         _ => Err(MergeError::UnsupportedOutputBitrate(format!(
             "unsupported codec/layout/rate combination: {codec:?}, {channels} channels, {sample_rate} Hz"
         ))),
     }
+}
+
+fn validate_codec_bitrate(codec: OutputCodec, bitrate: u32) -> Result<()> {
+    let max_kbps =
+        if codec == OutputCodec::Usac { USAC_MAX_BITRATE_KBPS } else { AAC_MAX_BITRATE_KBPS };
+    if !(MIN_BITRATE_KBPS..=max_kbps).contains(&bitrate) {
+        return Err(MergeError::UnsupportedOutputBitrate(format!(
+            "bitrate {bitrate} kbps is outside the supported 8..={max_kbps} kbps range for {codec:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_bitrate_range(
@@ -511,7 +583,9 @@ fn append_codec_args(
             cmd.arg("-c").arg("copy");
         }
         MergeMode::Transcode => {
-            let bitrate = target_bitrate.unwrap_or(DEFAULT_AAC_BITRATE_KBPS);
+            let bitrate = target_bitrate
+                .or_else(|| plan.and_then(|plan| plan.bitrate_kbps))
+                .unwrap_or(DEFAULT_AAC_BITRATE_KBPS);
             if plan.is_some_and(|plan| plan.codec == OutputCodec::Usac) {
                 // FFmpeg's xHE-AAC wrapper selects CBR when -vbr is -1.
                 cmd.arg("-c:a")
@@ -930,7 +1004,7 @@ impl Merger {
             resolved_plan,
             target_bitrate,
         );
-        if resolved_plan.is_some_and(|plan| plan.mode == MergeMode::Transcode) {
+        if resolved_plan.map_or(job.mode, |plan| plan.mode) == MergeMode::Transcode {
             cmd.arg("-vn");
         }
 
@@ -1394,7 +1468,52 @@ mod tests {
     }
 
     #[test]
-    fn match_different_usac_layouts_falls_back_to_aac_and_transcodes() {
+    fn explicit_usac_target_forces_transcode_when_copy_cannot_meet_it() {
+        let temp_dir = TempDir::new().unwrap();
+        let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
+        let mut job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"));
+        job.output_codec = Some(OutputCodec::Usac);
+        job.output_bitrate_kbps = Some(96);
+
+        let plan = resolve_merge_plan(&job, &[aac_stream(true)]).unwrap();
+
+        assert_eq!(plan.mode, MergeMode::Transcode);
+        assert_eq!(plan.codec, OutputCodec::Usac);
+        assert_eq!(plan.bitrate_kbps, Some(96));
+    }
+
+    #[test]
+    fn multi_input_usac_policy_always_transcodes() {
+        let temp_dir = TempDir::new().unwrap();
+        let first = create_test_audio_file(&temp_dir, "first.m4a", b"first");
+        let second = create_test_audio_file(&temp_dir, "second.m4a", b"second");
+        let job = MergeJob::new(vec![first, second], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Usac, None);
+
+        let plan = resolve_merge_plan(&job, &[aac_stream(true), aac_stream(true)]).unwrap();
+
+        assert_eq!(plan.mode, MergeMode::Transcode);
+        assert_eq!(plan.codec, OutputCodec::Usac);
+        assert_eq!(plan.bitrate_kbps, Some(64));
+    }
+
+    #[test]
+    fn match_compatible_multi_input_usac_stream_copies() {
+        let temp_dir = TempDir::new().unwrap();
+        let first = create_test_audio_file(&temp_dir, "first.m4b", b"first");
+        let second = create_test_audio_file(&temp_dir, "second.m4b", b"second");
+        let job = MergeJob::new(vec![first, second], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Match, None);
+
+        let plan = resolve_merge_plan(&job, &[aac_stream(true), aac_stream(true)]).unwrap();
+
+        assert_eq!(plan.mode, MergeMode::Copy);
+        assert_eq!(plan.codec, OutputCodec::Usac);
+        assert_eq!(plan.bitrate_kbps, None);
+    }
+
+    #[test]
+    fn match_different_usac_layouts_transcodes_as_usac() {
         let temp_dir = TempDir::new().unwrap();
         let first = create_test_audio_file(&temp_dir, "first.m4b", b"first");
         let second = create_test_audio_file(&temp_dir, "second.m4b", b"second");
@@ -1407,8 +1526,8 @@ mod tests {
         let plan = resolve_merge_plan(&job, &[aac_stream(true), stereo]).unwrap();
 
         assert_eq!(plan.mode, MergeMode::Transcode);
-        assert_eq!(plan.codec, OutputCodec::Auto);
-        assert_eq!(plan.channels, Some(1));
+        assert_eq!(plan.codec, OutputCodec::Usac);
+        assert_eq!(plan.channels, Some(2));
     }
 
     #[test]
@@ -1421,8 +1540,10 @@ mod tests {
         let mut usac = aac_stream(true);
         usac.channels = Some(2);
         usac.channel_layout = Some("stereo".into());
+        let mut first_usac = aac_stream(true);
+        first_usac.profile = Some("LC".into());
 
-        let plan = resolve_merge_plan(&job, &[aac_stream(false), usac]).unwrap();
+        let plan = resolve_merge_plan(&job, &[first_usac, usac]).unwrap();
 
         assert_eq!(plan.mode, MergeMode::Transcode);
         assert_eq!(plan.codec, OutputCodec::Auto);
@@ -1459,6 +1580,180 @@ mod tests {
 
         assert_eq!(plan.mode, MergeMode::Transcode);
         assert_eq!(plan.codec, OutputCodec::Usac);
+    }
+
+    #[test]
+    fn auto_explicit_target_accepts_missing_and_multichannel_layout_evidence() {
+        let temp_dir = TempDir::new().unwrap();
+        let input = create_test_audio_file(&temp_dir, "input.mp3", b"input");
+        let mut job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"));
+        job.output_bitrate_kbps = Some(96);
+
+        let mut missing = aac_stream(false);
+        missing.channels = None;
+        missing.channel_layout = None;
+        missing.sample_rate = None;
+        let plan = resolve_merge_plan(&job, &[missing]).unwrap();
+        assert_eq!(plan.mode, MergeMode::Transcode);
+        assert_eq!(plan.bitrate_kbps, Some(96));
+
+        let mut multichannel = aac_stream(false);
+        multichannel.channels = Some(6);
+        multichannel.channel_layout = Some("5.1".into());
+        multichannel.sample_rate = Some(32_000);
+        let plan = resolve_merge_plan(&job, &[multichannel]).unwrap();
+        assert_eq!(plan.mode, MergeMode::Transcode);
+        assert_eq!(plan.channels, Some(6));
+        assert_eq!(plan.sample_rate, Some(32_000));
+    }
+
+    #[test]
+    fn match_and_usac_apply_constrained_layout_only_to_usac_output() {
+        let temp_dir = TempDir::new().unwrap();
+        let first = create_test_audio_file(&temp_dir, "first.m4b", b"first");
+        let second = create_test_audio_file(&temp_dir, "second.m4b", b"second");
+        let mut usac = aac_stream(true);
+        usac.channels = Some(6);
+        usac.channel_layout = Some("5.1".into());
+        let match_job =
+            MergeJob::new(vec![first.clone(), second.clone()], temp_dir.path().join("out.m4b"))
+                .with_output_codec(OutputCodec::Match, Some(64));
+        let plan = resolve_merge_plan(&match_job, &[aac_stream(true), usac.clone()]).unwrap();
+        assert_eq!(plan.codec, OutputCodec::Usac);
+        assert_eq!(plan.channels, Some(2));
+
+        let usac_job = MergeJob::new(vec![first, second], temp_dir.path().join("out.m4b"))
+            .with_output_codec(OutputCodec::Usac, Some(64));
+        let mut unsupported = aac_stream(false);
+        unsupported.channels = Some(24);
+        unsupported.channel_layout = Some("22.2".into());
+        let error = resolve_merge_plan(&usac_job, &[aac_stream(false), unsupported]).unwrap_err();
+        assert!(error.to_string().contains("unsupported input audio channel layout"), "{error}");
+    }
+
+    #[test]
+    fn codec_arguments_cover_aac_usac_layout_and_copy() {
+        let aac = ResolvedMergePlan {
+            mode: MergeMode::Transcode,
+            codec: OutputCodec::Auto,
+            bitrate_kbps: Some(96),
+            sample_rate: Some(32_000),
+            channels: Some(6),
+        };
+        let mut command = Command::new("ffmpeg");
+        append_codec_args(&mut command, MergeMode::Transcode, Some(&aac), Some(96));
+        let args: Vec<String> =
+            command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["-c:a", "aac", "-b:a", "96k", "-ar", "32000", "-ac", "6"]);
+
+        let usac = ResolvedMergePlan {
+            mode: MergeMode::Transcode,
+            codec: OutputCodec::Usac,
+            bitrate_kbps: Some(64),
+            sample_rate: Some(48_000),
+            channels: Some(2),
+        };
+        let mut command = Command::new("ffmpeg");
+        append_codec_args(&mut command, MergeMode::Transcode, Some(&usac), Some(64));
+        let args: Vec<String> =
+            command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            args,
+            ["-c:a", "libfdk_xhe_aac", "-vbr", "-1", "-b:a", "64k", "-ar", "48000", "-ac", "2"]
+        );
+
+        let mut command = Command::new("ffmpeg");
+        append_codec_args(&mut command, MergeMode::Copy, None, Some(96));
+        let args: Vec<String> =
+            command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["-c", "copy"]);
+    }
+
+    #[test]
+    fn zero_target_preserves_bitrate_and_missing_evidence_is_diagnosed() {
+        let temp_dir = TempDir::new().unwrap();
+        let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
+        let mut job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Usac, Some(0));
+        job.target_bitrate = Some(128);
+        let plan = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap();
+        assert_eq!(plan.bitrate_kbps, Some(64));
+
+        let input = create_test_audio_file(&temp_dir, "missing.m4a", b"input");
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Usac, None);
+        let mut missing = aac_stream(false);
+        missing.bitrate_bps = None;
+        let error = resolve_merge_plan(&job, &[missing]).unwrap_err();
+        assert!(error.to_string().contains("missing audio bitrate evidence"), "{error}");
+
+        let first = create_test_audio_file(&temp_dir, "first.mp3", b"first");
+        let second = create_test_audio_file(&temp_dir, "second.mp3", b"second");
+        let job = MergeJob::new(vec![first, second], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Match, None);
+        let mut missing = aac_stream(false);
+        missing.bitrate_bps = None;
+        missing.container_format = Some("mp3".into());
+        let error = resolve_merge_plan(&job, &[missing.clone(), missing]).unwrap_err();
+        assert!(error.to_string().contains("missing audio bitrate evidence"), "{error}");
+    }
+
+    #[test]
+    fn usac_bitrate_is_validated_after_grid_rounding() {
+        let temp_dir = TempDir::new().unwrap();
+        let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Usac, Some(39));
+        let plan = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap();
+        assert_eq!(plan.bitrate_kbps, Some(40));
+
+        let input = create_test_audio_file(&temp_dir, "second.m4a", b"input");
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Usac, Some(161));
+        let error = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap_err();
+        assert!(error.to_string().contains("162 kbps"), "{error}");
+
+        let input = create_test_audio_file(&temp_dir, "low.m4a", b"input");
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Usac, Some(38));
+        let error = resolve_merge_plan(&job, &[aac_stream(false)]).unwrap_err();
+        assert!(error.to_string().contains("38 kbps"), "{error}");
+
+        let input = create_test_audio_file(&temp_dir, "stereo.m4a", b"input");
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Usac, Some(38));
+        let mut stereo = aac_stream(false);
+        stereo.channels = Some(2);
+        stereo.channel_layout = Some("stereo".into());
+        let error = resolve_merge_plan(&job, &[stereo]).unwrap_err();
+        assert!(error.to_string().contains("38 kbps"), "{error}");
+    }
+
+    #[test]
+    fn verified_copy_does_not_require_bitrate_evidence() {
+        let temp_dir = TempDir::new().unwrap();
+        let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Match, None);
+        let mut stream = aac_stream(false);
+        stream.bitrate_bps = None;
+        let plan = resolve_merge_plan(&job, &[stream]).unwrap();
+        assert_eq!(plan.mode, MergeMode::Copy);
+        assert_eq!(plan.bitrate_kbps, None);
+    }
+
+    #[test]
+    fn verified_usac_copy_does_not_require_transcode_layout() {
+        let temp_dir = TempDir::new().unwrap();
+        let input = create_test_audio_file(&temp_dir, "input.m4a", b"input");
+        let job = MergeJob::new(vec![input], temp_dir.path().join("output.m4b"))
+            .with_output_codec(OutputCodec::Usac, None);
+        let mut stream = aac_stream(true);
+        stream.channels = Some(24);
+        stream.channel_layout = Some("22.2".into());
+        let plan = resolve_merge_plan(&job, &[stream]).unwrap();
+        assert_eq!(plan.mode, MergeMode::Copy);
+        assert_eq!(plan.bitrate_kbps, None);
     }
 
     #[test]

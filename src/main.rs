@@ -169,9 +169,14 @@ async fn main() {
     let matches = Args::command().try_get_matches().unwrap_or_else(|e| e.exit());
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
-    // --capabilities is self-contained: no FFmpeg, no job, no network.
+    // The library builder is self-contained. The CLI probes FFmpeg once for
+    // encoder availability, without loading a job or using the network.
     if args.capabilities {
-        println!("{}", m4b_merge::capabilities::Capabilities::build().machine_document().to_json());
+        let capabilities = m4b_merge::capabilities::Capabilities::build();
+        let document = capabilities
+            .machine_document()
+            .with_output_codecs(m4b_merge::capabilities::output_codec_capabilities());
+        println!("{}", document.to_json());
         std::process::exit(0);
     }
 
