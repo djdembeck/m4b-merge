@@ -494,15 +494,26 @@ fn resolve_input_bitrate(inputs: &[AudioStreamInfo]) -> Result<Option<u32>> {
                 "missing audio duration evidence; set output_bitrate_kbps".into(),
             )
         })?;
+        let duration_micros = duration.as_micros();
+        if duration_micros == 0 {
+            return Err(MergeError::OperationFailed(
+                "audio duration evidence is too small; set output_bitrate_kbps".into(),
+            ));
+        }
+        let duration_micros = u64::try_from(duration_micros)
+            .map_err(|_| MergeError::OperationFailed("bitrate evidence overflow".into()))?;
         weighted_bps = weighted_bps
-            .checked_add(bitrate.saturating_mul(duration.as_millis() as u64))
+            .checked_add(bitrate.saturating_mul(duration_micros))
             .ok_or_else(|| MergeError::OperationFailed("bitrate evidence overflow".into()))?;
         total_duration += duration;
     }
-    if total_duration.is_zero() {
+    let total_duration_micros = total_duration.as_micros();
+    if total_duration_micros == 0 {
         return Ok(None);
     }
-    let average_bps = weighted_bps / total_duration.as_millis() as u64;
+    let total_duration_micros = u64::try_from(total_duration_micros)
+        .map_err(|_| MergeError::OperationFailed("bitrate evidence overflow".into()))?;
+    let average_bps = weighted_bps / total_duration_micros;
     Ok(Some(((average_bps + 500) / 1000).min(u32::MAX as u64) as u32))
 }
 
@@ -688,6 +699,20 @@ struct PinnedConcatList {
     checks: Vec<PinnedInputCheck>,
 }
 
+fn probe_duration(stream: &serde_json::Value, format: &serde_json::Value) -> Option<Duration> {
+    stream
+        .get("duration")
+        .and_then(|value| value.as_str().and_then(|text| text.parse::<f64>().ok()))
+        .or_else(|| {
+            format
+                .get("duration")
+                .and_then(|value| value.as_str())
+                .and_then(|text| text.parse::<f64>().ok())
+        })
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .map(Duration::from_secs_f64)
+}
+
 /// Manages audio file merging operations
 #[derive(Clone)]
 pub struct Merger {
@@ -715,20 +740,12 @@ impl Merger {
                 value.as_u64().or_else(|| value.as_str().and_then(|text| text.parse().ok()))
             })
         };
-        let duration = stream
-            .get("duration")
-            .and_then(|value| value.as_str().and_then(|text| text.parse::<f64>().ok()))
-            .or_else(|| {
-                format
-                    .get("duration")
-                    .and_then(|value| value.as_str())
-                    .and_then(|text| text.parse::<f64>().ok())
-            });
+        let duration = probe_duration(stream, &format);
         Ok(AudioStreamInfo {
             codec: text("codec_name").unwrap_or_default(),
             profile: text("profile"),
             bitrate_bps: number("bit_rate"),
-            duration: duration.map(Duration::from_secs_f64),
+            duration,
             sample_rate: number("sample_rate").map(|rate| rate as u32),
             channels: number("channels").map(|channels| channels as u32),
             channel_layout: text("channel_layout"),
@@ -1696,6 +1713,29 @@ mod tests {
         missing.container_format = Some("mp3".into());
         let error = resolve_merge_plan(&job, &[missing.clone(), missing]).unwrap_err();
         assert!(error.to_string().contains("missing audio bitrate evidence"), "{error}");
+    }
+
+    #[test]
+    fn probe_duration_rejects_invalid_values() {
+        for value in ["-1", "NaN", "inf", "not-a-number"] {
+            let stream = serde_json::json!({"duration": value});
+            let format = serde_json::json!({});
+            assert_eq!(probe_duration(&stream, &format), None, "{value}");
+        }
+
+        let stream = serde_json::json!({"duration": "1.5"});
+        let format = serde_json::json!({});
+        assert_eq!(probe_duration(&stream, &format), Some(Duration::from_secs_f64(1.5)));
+    }
+
+    #[test]
+    fn sub_millisecond_duration_evidence_uses_precise_average() {
+        let mut short = aac_stream(false);
+        short.duration = Some(Duration::from_micros(125));
+
+        let bitrate = resolve_input_bitrate(&[short.clone(), short]).unwrap();
+
+        assert_eq!(bitrate, Some(64));
     }
 
     #[test]
