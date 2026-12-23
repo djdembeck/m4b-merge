@@ -118,19 +118,24 @@ const RESERVED_FREEFORM_NAMES: &[&str] = &[
     "M4B_MERGE_AUDIO_ACTION",
 ];
 
-/// Additional stamp requests read from a machine job file.
+/// Machine-only job options read from a machine job file.
 ///
 /// Load this value with [`Job::load_with_machine_stamp_options`] and pass it
 /// to [`crate::processor::Processor::for_job_with_machine_stamp_options`].
 #[derive(Default, Clone)]
 pub struct MachineStampOptions {
+    pub(crate) processing_stamp: Option<ProcessingStampPreset>,
     pub(crate) engine_stamp: bool,
     pub(crate) custom_stamps: Vec<CustomStamp>,
+    /// Optional output codec policy. Omitted preserves legacy Auto behavior.
+    pub(crate) output_codec: Option<crate::merge::OutputCodec>,
+    /// Optional explicit output bitrate in kbps.
+    pub(crate) output_bitrate_kbps: Option<u32>,
 }
 
 impl MachineStampOptions {
     pub(crate) fn has_writes(&self) -> bool {
-        self.engine_stamp || !self.custom_stamps.is_empty()
+        self.processing_stamp.is_some() || self.engine_stamp || !self.custom_stamps.is_empty()
     }
 }
 
@@ -156,6 +161,46 @@ pub struct EngineStampResult {
 impl EngineStampResult {
     pub(crate) const fn new(audio_action: AudioAction) -> Self {
         Self { processor: ENGINE_STAMP_PROCESSOR, version: crate::VERSION, audio_action }
+    }
+}
+
+/// Optional attribution for the audio artifact published by a machine job.
+///
+/// This report supplies machine-only engine attribution while the released
+/// processing-stamp fields remain on [`crate::processor::ProcessingResult`]
+/// and [`Artifact`] for downstream struct literals.
+#[derive(Debug, Clone, Default)]
+pub struct MachineStampReport {
+    audio_relative_path: Option<String>,
+    processing_stamp: Option<ProcessingStampResult>,
+    engine_stamp: Option<EngineStampResult>,
+}
+
+impl MachineStampReport {
+    pub(crate) fn for_published_audio(
+        relative_path: String,
+        audio_action: AudioAction,
+        options: &MachineStampOptions,
+    ) -> Self {
+        Self {
+            audio_relative_path: Some(relative_path),
+            processing_stamp: options.processing_stamp.map(|preset| match preset {
+                ProcessingStampPreset::BragibooksV1 => {
+                    ProcessingStampResult::bragibooks_v1(audio_action)
+                }
+            }),
+            engine_stamp: options.engine_stamp.then(|| EngineStampResult::new(audio_action)),
+        }
+    }
+
+    /// Return historical preset attribution when it passed final publication checks.
+    pub fn processing_stamp(&self) -> Option<&ProcessingStampResult> {
+        self.processing_stamp.as_ref()
+    }
+
+    /// Return engine attribution when it passed final publication checks.
+    pub fn engine_stamp(&self) -> Option<&EngineStampResult> {
+        self.engine_stamp.as_ref()
     }
 }
 
@@ -727,10 +772,10 @@ pub struct Job {
 }
 
 impl Job {
-    /// Read a machine job file, including its optional stamp requests.
+    /// Read a machine job file, including its optional machine-only options.
     ///
-    /// The returned [`MachineStampOptions`] contains the validated stamp
-    /// requests without changing the public [`Job`] data shape.
+    /// The returned [`MachineStampOptions`] contains the validated stamp and
+    /// output codec options without changing the public [`Job`] data shape.
     pub fn load_with_machine_stamp_options(
         path: &std::path::Path,
     ) -> Result<(Self, MachineStampOptions)> {
@@ -743,7 +788,9 @@ impl Job {
         Ok((job, options))
     }
 
-    /// Read and parse a job file, then validate it.
+    /// Read and parse a job file, then validate it. Codec policy belongs to
+    /// the explicit machine loader because this released loader rejects
+    /// unknown fields instead of silently dropping machine-only state.
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
         let job: Self = serde_json::from_str(&raw)
@@ -1065,6 +1112,10 @@ struct MachineJobWire {
     overrides: Option<OverrideFields>,
     output_root: PathBuf,
     #[serde(default)]
+    output_codec: Option<crate::merge::OutputCodec>,
+    #[serde(default)]
+    output_bitrate_kbps: Option<u32>,
+    #[serde(default)]
     path_format: String,
     #[serde(default)]
     completed_directory: Option<PathBuf>,
@@ -1115,6 +1166,8 @@ impl MachineJobWire {
             input_supplied,
             overrides,
             output_root,
+            output_codec,
+            output_bitrate_kbps,
             path_format,
             completed_directory,
             processing_stamp,
@@ -1163,7 +1216,13 @@ impl MachineJobWire {
                 cover,
                 chapters,
             },
-            MachineStampOptions { engine_stamp, custom_stamps },
+            MachineStampOptions {
+                processing_stamp,
+                engine_stamp,
+                custom_stamps,
+                output_codec,
+                output_bitrate_kbps,
+            },
         )
     }
 }
@@ -1577,6 +1636,89 @@ impl Artifact {
     }
 }
 
+/// Machine-job result document with opt-in attribution on the eligible audio.
+///
+/// [`JobResult`] and [`Artifact`] retain their released Serde shapes. The CLI
+/// uses this document when it has machine-stamp report data to attach.
+#[derive(Debug, Clone, Serialize)]
+pub struct MachineJobResult {
+    schema_version: u32,
+    resolver_version: &'static str,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    groups: Vec<MachineGroupResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MachineGroupResult {
+    group: String,
+    outcome: GroupOutcome,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    input_files: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    artifacts: Vec<MachineArtifact>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    preserved_artifacts: Vec<Artifact>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    incomplete_artifacts: Vec<Artifact>,
+    files_moved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MachineArtifact {
+    #[serde(flatten)]
+    artifact: Artifact,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engine_stamp: Option<EngineStampResult>,
+}
+
+impl MachineJobResult {
+    /// Build the opt-in CLI document without changing [`JobResult`] serialization.
+    pub fn from_result(result: JobResult, stamps: &MachineStampReport) -> Self {
+        let groups = result
+            .groups
+            .into_iter()
+            .map(|group| MachineGroupResult {
+                group: group.group,
+                outcome: group.outcome,
+                input_files: group.input_files,
+                artifacts: group
+                    .artifacts
+                    .into_iter()
+                    .map(|mut artifact| {
+                        let matches_report = artifact.kind == "audio"
+                            && artifact.exists
+                            && stamps.audio_relative_path.as_deref()
+                                == Some(artifact.relative_path.as_str());
+                        let engine_stamp = if matches_report { stamps.engine_stamp } else { None };
+                        if matches_report && stamps.processing_stamp.is_some() {
+                            artifact.processing_stamp = stamps.processing_stamp;
+                        }
+                        MachineArtifact { artifact, engine_stamp }
+                    })
+                    .collect(),
+                preserved_artifacts: group.preserved_artifacts,
+                incomplete_artifacts: group.incomplete_artifacts,
+                files_moved: group.files_moved,
+                error: group.error,
+                warnings: group.warnings,
+            })
+            .collect();
+        Self {
+            schema_version: result.schema_version,
+            resolver_version: result.resolver_version,
+            status: result.status,
+            error: result.error,
+            groups,
+        }
+    }
+}
+
 fn relative_in_root(root: &std::path::Path, path: &std::path::Path) -> Option<String> {
     if !path.is_absolute() {
         return None;
@@ -1730,9 +1872,8 @@ mod tests {
     #[test]
     fn current_api_job_schema_2_literal_compiles() {
         // The schema-2 `Job` shape, including the `language` and `isbn` policy
-        // fields the schema-2 cutover added. The released-compatibility fixture
-        // no longer carries a `Job` literal (its shape changed), so this is the
-        // current-API coverage for the new public shape.
+        // fields the schema-2 cutover added. Codec policy lives in the machine
+        // options, so the public struct stays at the released v2.5.0 shape.
         let _job = Job {
             schema_version: SCHEMA_VERSION,
             inputs: vec![std::path::PathBuf::from("input.m4b")],
@@ -1775,34 +1916,135 @@ mod tests {
         let omitted_path = temp.path().join("omitted.json");
         std::fs::write(&omitted_path, serde_json::to_vec(&omitted_job).unwrap())
             .expect("write omitted job");
-        let omitted = Job::load(&omitted_path).expect("load omitted job");
+        let (omitted, omitted_options) =
+            Job::load_with_machine_stamp_options(&omitted_path).expect("load omitted job");
 
-        let mut null_job = omitted_job;
+        let mut null_job = omitted_job.clone();
         null_job["processing_stamp"] = serde_json::Value::Null;
         let null_path = temp.path().join("null.json");
         std::fs::write(&null_path, serde_json::to_vec(&null_job).unwrap()).expect("write null job");
-        let explicit_null = Job::load(&null_path).expect("load null job");
+        let (explicit_null, null_options) = Job::load_with_machine_stamp_options(&null_path)
+            .expect("load null machine stamp option");
 
         assert_eq!(omitted.processing_stamp, None);
-        assert_eq!(explicit_null.processing_stamp, omitted.processing_stamp);
+        assert_eq!(omitted_options.processing_stamp, None);
+        assert_eq!(null_options.processing_stamp, omitted_options.processing_stamp);
+        assert_eq!(explicit_null.processing_stamp, None);
         assert_eq!(explicit_null.inputs, omitted.inputs);
         assert_eq!(explicit_null.output_root, omitted.output_root);
+
+        // The released loader accepts the documented processing_stamp field.
+        let legacy = Job::load(&null_path).expect("Job::load accepts null processing_stamp");
+        assert_eq!(legacy.processing_stamp, None);
+
+        let mut stamped_job = omitted_job;
+        stamped_job["processing_stamp"] = serde_json::json!("bragibooks_v1");
+        let stamped_path = temp.path().join("stamped.json");
+        std::fs::write(&stamped_path, serde_json::to_vec(&stamped_job).unwrap())
+            .expect("write stamped job");
+        let stamped = Job::load(&stamped_path).expect("load stamped job");
+        assert_eq!(stamped.processing_stamp, Some(ProcessingStampPreset::BragibooksV1));
+        let (machine_stamped, stamped_options) =
+            Job::load_with_machine_stamp_options(&stamped_path).expect("load machine stamped job");
+        assert_eq!(machine_stamped.processing_stamp, Some(ProcessingStampPreset::BragibooksV1));
+        assert_eq!(stamped_options.processing_stamp, Some(ProcessingStampPreset::BragibooksV1));
     }
 
     #[test]
-    fn processing_stamp_rejects_invalid_and_repeated_fields() {
-        let invalid_values = [
-            r#"{"schema_version":2,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":"future_preset"}"#,
-            r#"{"schema_version":2,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":7}"#,
-        ];
-        for raw in invalid_values {
-            assert!(serde_json::from_str::<Job>(raw).is_err());
-            assert!(serde_json::from_str::<MachineJobWire>(raw).is_err());
+    fn processing_stamp_rejects_invalid_and_repeated_fields_without_echoing_values() {
+        let secret = "PRIVATE_PRESET_VALUE";
+        let invalid = format!(
+            r#"{{"schema_version":2,"inputs":["in.m4b"],"input_supplied":{{"title":"T"}},"output_root":"out","processing_stamp":"{secret}"}}"#
+        );
+        let error = match serde_json::from_str::<MachineJobWire>(&invalid) {
+            Ok(_) => panic!("invalid preset must be rejected"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("processing_stamp"), "{error}");
+        assert!(!error.contains(secret), "invalid preset value leaked: {error}");
+        let error = match serde_json::from_str::<Job>(&invalid) {
+            Ok(_) => panic!("invalid preset must be rejected by Job"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("processing_stamp"), "{error}");
+        assert!(!error.contains(secret), "invalid preset value leaked: {error}");
+
+        let wrong_type = r#"{"schema_version":2,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":123456789}"#;
+        for error in [
+            match serde_json::from_str::<MachineJobWire>(wrong_type) {
+                Ok(_) => panic!("invalid preset type must be rejected"),
+                Err(error) => error.to_string(),
+            },
+            match serde_json::from_str::<Job>(wrong_type) {
+                Ok(_) => panic!("invalid preset type must be rejected by Job"),
+                Err(error) => error.to_string(),
+            },
+        ] {
+            assert!(!error.contains("123456789"), "type error echoed the supplied value: {error}");
         }
 
+        let valid = r#"{"schema_version":2,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":"bragibooks_v1"}"#;
+        let (job, options) = serde_json::from_str::<MachineJobWire>(valid).unwrap().into_parts();
+        assert_eq!(job.processing_stamp, Some(ProcessingStampPreset::BragibooksV1));
+        assert_eq!(options.processing_stamp, Some(ProcessingStampPreset::BragibooksV1));
+        let parsed_job: Job = serde_json::from_str(valid).unwrap();
+        assert_eq!(parsed_job.processing_stamp, Some(ProcessingStampPreset::BragibooksV1));
+
         let duplicate = r#"{"schema_version":2,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"out","processing_stamp":null,"processing_stamp":"bragibooks_v1"}"#;
-        assert!(serde_json::from_str::<Job>(duplicate).is_err());
         assert!(serde_json::from_str::<MachineJobWire>(duplicate).is_err());
+        assert!(serde_json::from_str::<Job>(duplicate).is_err());
+    }
+
+    #[test]
+    fn output_codec_and_bitrate_load_from_job_file() {
+        let temp = tempfile::tempdir().expect("create job fixture directory");
+        let output_root = temp.path().join("output").to_string_lossy().into_owned();
+        let job_json = serde_json::json!({
+            "schema_version": 2,
+            "inputs": ["synthetic.m4b"],
+            "input_supplied": { "title": "Fixture Book" },
+            "output_root": output_root,
+            "processing_stamp": "bragibooks_v1",
+            "output_codec": "usac",
+            "output_bitrate_kbps": 96
+        });
+        let job_path = temp.path().join("codec.json");
+        std::fs::write(&job_path, serde_json::to_vec(&job_json).unwrap()).expect("write codec job");
+
+        // Job's released deny-unknown-fields contract rejects machine-only keys.
+        let error = Job::load(&job_path).unwrap_err();
+        assert!(error.to_string().contains("unknown field `output_bitrate_kbps`"), "{error}");
+        let (machine_job, options) =
+            Job::load_with_machine_stamp_options(&job_path).expect("load machine codec job");
+        assert_eq!(machine_job.processing_stamp, Some(ProcessingStampPreset::BragibooksV1));
+        assert_eq!(options.processing_stamp, Some(ProcessingStampPreset::BragibooksV1));
+        assert_eq!(options.output_codec, Some(crate::merge::OutputCodec::Usac));
+        assert_eq!(options.output_bitrate_kbps, Some(96));
+
+        // Omitted fields keep the legacy defaults.
+        let mut omitted = job_json;
+        let object = omitted.as_object_mut().unwrap();
+        object.remove("output_codec");
+        object.remove("output_bitrate_kbps");
+        let omitted_path = temp.path().join("omitted.json");
+        std::fs::write(&omitted_path, serde_json::to_vec(&omitted).unwrap())
+            .expect("write omitted job");
+        let (parsed, parsed_options) =
+            Job::load_with_machine_stamp_options(&omitted_path).expect("load omitted codec job");
+        assert_eq!(parsed.processing_stamp, Some(ProcessingStampPreset::BragibooksV1));
+        assert_eq!(parsed_options.output_codec, None);
+        assert_eq!(parsed_options.output_bitrate_kbps, None);
+        assert_eq!(Job::load(&omitted_path).unwrap().schema_version, 2);
+
+        // Unknown codec names stay strict on both loaders.
+        let invalid = temp.path().join("invalid-codec.json");
+        std::fs::write(
+            &invalid,
+            r#"{"schema_version":2,"inputs":["in.m4b"],"input_supplied":{"title":"T"},"output_root":"/o","output_codec":"opus"}"#,
+        )
+        .expect("write invalid codec job");
+        assert!(Job::load(&invalid).is_err());
+        assert!(Job::load_with_machine_stamp_options(&invalid).is_err());
     }
 
     #[test]
@@ -2700,6 +2942,56 @@ mod tests {
         assert!(
             json["groups"][0].get("incomplete_artifacts").is_none(),
             "a run without an incomplete copy omits the field"
+        );
+    }
+
+    #[test]
+    fn machine_result_preserves_released_processing_stamp() {
+        let artifact = Artifact {
+            relative_path: "A/Pub.m4b".into(),
+            kind: "audio",
+            exists: true,
+            processing_stamp: Some(ProcessingStampResult::bragibooks_v1(AudioAction::StreamCopy)),
+        };
+        let result = JobResult {
+            schema_version: 2,
+            resolver_version: crate::path_resolver::RESOLVER_VERSION,
+            status: "succeeded",
+            error: None,
+            groups: vec![GroupResult {
+                group: "A/Pub".into(),
+                outcome: GroupOutcome::Succeeded,
+                input_files: Vec::new(),
+                artifacts: vec![artifact],
+                preserved_artifacts: Vec::new(),
+                incomplete_artifacts: Vec::new(),
+                files_moved: false,
+                error: None,
+                warnings: Vec::new(),
+            }],
+        };
+        let document =
+            MachineJobResult::from_result(result.clone(), &MachineStampReport::default());
+        let json = serde_json::to_value(document).unwrap();
+        assert_eq!(
+            json["groups"][0]["artifacts"][0]["processing_stamp"]["audio_action"],
+            "stream_copy"
+        );
+
+        let engine_report = MachineStampReport {
+            audio_relative_path: Some("A/Pub.m4b".into()),
+            processing_stamp: None,
+            engine_stamp: Some(EngineStampResult::new(AudioAction::StreamCopy)),
+        };
+        let document = MachineJobResult::from_result(result, &engine_report);
+        let json = serde_json::to_value(document).unwrap();
+        assert_eq!(
+            json["groups"][0]["artifacts"][0]["processing_stamp"]["audio_action"], "stream_copy",
+            "an engine-only report must not erase the released field"
+        );
+        assert_eq!(
+            json["groups"][0]["artifacts"][0]["engine_stamp"]["audio_action"],
+            "stream_copy"
         );
     }
 

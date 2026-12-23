@@ -103,6 +103,45 @@ fn read_output_chapters(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Read an output M4B's duration and chapter start times using ffprobe.
+fn read_output_timeline(path: &Path) -> (f64, Vec<f64>) {
+    let output = Command::new("ffprobe")
+        .args(["-v", "quiet", "-print_format", "json", "-show_format", "-show_chapters"])
+        .arg(path)
+        .output()
+        .expect("Failed to run ffprobe");
+
+    assert!(output.status.success(), "ffprobe failed on {}", path.display());
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("ffprobe output should be JSON");
+
+    let duration = json
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|d| d.as_str())
+        .and_then(|d| d.parse::<f64>().ok())
+        .unwrap_or_default();
+
+    let chapter_starts = json
+        .get("chapters")
+        .and_then(|c| c.as_array())
+        .map(|chapters| {
+            chapters
+                .iter()
+                .filter_map(|chapter| {
+                    chapter
+                        .get("start_time")
+                        .and_then(|s| s.as_str())
+                        .and_then(|s| s.parse::<f64>().ok())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    (duration, chapter_starts)
+}
+
 #[test]
 fn test_cli_help() {
     let output = Command::new(bin_path()).arg("--help").output().expect("Failed to run m4b-merge");
@@ -400,6 +439,91 @@ fn test_multiple_mp3_merge() {
     assert!(sidecar_content.contains("00:00:00.000 Chapter 01"), "{}", sidecar_content);
     assert!(sidecar_content.contains("Chapter 02"), "{}", sidecar_content);
     assert!(sidecar_content.contains("Chapter 03"), "{}", sidecar_content);
+}
+
+/// Headerless VBR MP3s only expose a bitrate estimate as container duration.
+/// The merged timeline and generated chapters must follow the measured packet
+/// timeline, matching the same frames remuxed with a Xing header.
+#[test]
+fn test_xingless_vbr_mp3_timeline_and_chapters() {
+    if !ffmpeg_available() {
+        return;
+    }
+
+    let temp_dir = TempDir::new().unwrap();
+    let input_dir = temp_dir.path().join("input/audiobook");
+    let output_dir = temp_dir.path().join("output");
+    std::fs::create_dir_all(&input_dir).unwrap();
+    std::fs::create_dir(&output_dir).unwrap();
+
+    for n in 1..=3 {
+        let input_file = input_dir.join(format!("part{}.mp3", n));
+        let status = Command::new("ffmpeg")
+            .args(&[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("anoisesrc=r=44100:d=2:seed={}", n),
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=mono:d=8",
+                "-filter_complex",
+                "[0:a][1:a]concat=n=2:v=0:a=1",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "0",
+                "-write_xing",
+                "0",
+                "-y",
+            ])
+            .arg(&input_file)
+            .status()
+            .expect("Failed to run FFmpeg");
+        assert!(status.success(), "FFmpeg should generate headerless VBR MP3");
+    }
+
+    let output = Command::new(bin_path())
+        .args([
+            "-i",
+            input_dir.to_str().unwrap(),
+            "-o",
+            output_dir.to_str().unwrap(),
+            "--api-url",
+            "http://127.0.0.1:1",
+        ])
+        .output()
+        .expect("Failed to run m4b-merge");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "m4b-merge should succeed, stdout: {stdout} stderr: {stderr}");
+
+    let output_file = std::fs::read_dir(&output_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().map(|e| e == "m4b").unwrap_or(false))
+        .expect("Output M4B file should be created");
+
+    let (duration, chapter_starts) = read_output_timeline(&output_file);
+    assert!(
+        (duration - 30.03).abs() < 0.5,
+        "duration should follow decoded audio (~30s), got {}",
+        duration
+    );
+    assert_eq!(chapter_starts.len(), 3, "one generated chapter per input track");
+    for (index, start) in chapter_starts.iter().enumerate() {
+        let expected = index as f64 * 10.0;
+        assert!(
+            (start - expected).abs() < 0.5,
+            "chapter {} should start near {}s, got {}",
+            index + 1,
+            expected,
+            start
+        );
+    }
 }
 
 #[test]
